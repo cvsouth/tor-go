@@ -21,9 +21,6 @@ const (
 	// each stream starts this time again, because a rendezvous is expensive for
 	// the service and the network too.
 	circuitReuse = 10 * time.Minute
-	// maxConnecting is how many services a Client connects to at the same time.
-	// C Tor has the same limit on circuits being built (MaxClientCircuitsPending).
-	maxConnecting = 32
 	// maxUnused is how many services without open streams a Client remembers. How
 	// many have open streams is up to the caller.
 	maxUnused = 64
@@ -36,7 +33,7 @@ type Client struct {
 	consensus func() *directory.Consensus
 	logger    *slog.Logger
 	reuse     time.Duration // circuitReuse, or 0 to give each stream a circuit of its own
-	slots     chan struct{} // Holds a value for each service that is being connected to
+	builds    buildQueue
 	ctx       context.Context
 	cancel    context.CancelFunc // Called by Close, with mu held
 
@@ -87,7 +84,7 @@ func NewClient(builder CircuitBuilder, consensus func() *directory.Consensus, lo
 		consensus: consensus,
 		logger:    logger,
 		reuse:     circuitReuse,
-		slots:     make(chan struct{}, maxConnecting),
+		builds:    buildQueue{interval: buildInterval},
 		services:  make(map[serviceKey]*service),
 	}
 }
@@ -199,7 +196,7 @@ func (c *Client) circuit(ctx context.Context, key serviceKey) (*sharedCircuit, e
 // connect makes circ ready. known is the descriptor of an earlier connection, if
 // there was one.
 func (c *Client) connect(key serviceKey, circ *sharedCircuit, known *ConnectResult) {
-	built, desc, err := c.rendezvous(key.pubkey, known)
+	built, desc, err := c.rendezvous(key, known)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -301,13 +298,13 @@ func (c *Client) forgetUnused() {
 
 // rendezvous builds a circuit to a service, and returns it with the descriptor
 // that it used. It takes no longer than connectTimeout.
-func (c *Client) rendezvous(pubkey [32]byte, known *ConnectResult) (*BuiltCircuit, *ConnectResult, error) {
+func (c *Client) rendezvous(key serviceKey, known *ConnectResult) (*BuiltCircuit, *ConnectResult, error) {
 	ctx, giveUp := context.WithCancel(context.Background())
 	timer := time.AfterFunc(connectTimeout, giveUp)
 	// Not a child of c.ctx: once this has succeeded, ctx must not end, or the circuit
 	// would be closed under its streams.
 	detach := context.AfterFunc(c.ctx, giveUp)
-	built, desc, err := c.tryRendezvous(ctx, pubkey, known)
+	built, desc, err := c.tryRendezvous(ctx, key, known)
 	if !detach() {
 		timer.Stop()
 		return nil, nil, errClientClosed
@@ -321,16 +318,20 @@ func (c *Client) rendezvous(pubkey [32]byte, known *ConnectResult) (*BuiltCircui
 	return nil, nil, fmt.Errorf("gave up after %v: %w", connectTimeout, err)
 }
 
-func (c *Client) tryRendezvous(ctx context.Context, pubkey [32]byte, known *ConnectResult) (*BuiltCircuit, *ConnectResult, error) {
-	select {
-	case c.slots <- struct{}{}:
-		defer func() { <-c.slots }()
-	case <-ctx.Done():
-		return nil, nil, errors.New("too many onion services are being connected to")
+func (c *Client) tryRendezvous(ctx context.Context, key serviceKey, known *ConnectResult) (*BuiltCircuit, *ConnectResult, error) {
+	builder := &timedBuilder{ctx: ctx, builder: c.builder, queue: &c.builds, isolation: key.isolation}
+	for {
+		consensus := c.consensus()
+		built, desc, err := c.tryConsensus(consensus, key.pubkey, known, builder)
+		if err == nil || TimePeriodFromConsensus(c.consensus()) == TimePeriodFromConsensus(consensus) {
+			return built, desc, err
+		}
+		// The computer was suspended or offline for so long that the consensus was out of
+		// date. Now there is a new one, with other HSDirs for the service.
 	}
+}
 
-	builder := &timedBuilder{ctx, c.builder}
-	consensus := c.consensus()
+func (c *Client) tryConsensus(consensus *directory.Consensus, pubkey [32]byte, known *ConnectResult, builder CircuitBuilder) (*BuiltCircuit, *ConnectResult, error) {
 	blindedKey, err := blindForPeriod(pubkey, consensus)
 	if err != nil {
 		return nil, nil, err

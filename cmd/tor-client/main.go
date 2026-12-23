@@ -603,22 +603,36 @@ const defaultSlowAttempt = 3 * time.Second
 // vanguards-lite has for clients: guard, second-layer relay, rendezvous point; or
 // guard, second-layer relay, middle, target.
 func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
+	if c := cb.currentConsensus(); !c.ReasonablyLive() {
+		return nil, fmt.Errorf("%w: %w", onion.ErrNoEntry, checkClock(c))
+	}
 	if target == nil {
 		return cb.build(circuitAttempts{left: buildAttempts}, func() (*unfinishedCircuit, error) {
-			return cb.beginCircuit(cb.selectOnionPath(nil))
+			return cb.beginOnionCircuit(nil)
 		})
 	}
 	// The part that the target has no influence on is built first, with attempts of its
-	// own.
+	// own. But if a guard fails, this returns at once, and onion.Client tries again. If
+	// this took long instead, onion.Client would think that the target does not answer.
+	toMiddle := circuitAttempts{left: buildAttempts, beginFailures: buildFailures - 1}
 	return cb.build(toTarget, func() (*unfinishedCircuit, error) {
-		built, err := cb.build(circuitAttempts{left: buildAttempts}, func() (*unfinishedCircuit, error) {
-			return cb.beginCircuit(cb.selectOnionPath(&target.NodeID))
+		built, err := cb.build(toMiddle, func() (*unfinishedCircuit, error) {
+			return cb.beginOnionCircuit(&target.NodeID)
 		})
 		if err != nil {
 			return nil, err
 		}
 		return &unfinishedCircuit{built, []*descriptor.RelayInfo{target}}, nil
 	})
+}
+
+// beginOnionCircuit has a guard create a circuit with a path from selectOnionPath.
+func (cb *circuitBuilder) beginOnionCircuit(target *[20]byte) (*unfinishedCircuit, error) {
+	c, err := cb.beginCircuit(cb.selectOnionPath(target))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", onion.ErrNoEntry, err)
+	}
+	return c, nil
 }
 
 // toTarget is for the attempts to extend a circuit to a target. If the part before the

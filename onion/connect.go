@@ -246,21 +246,48 @@ type CircuitBuilder interface {
 	// circuit ends at a random relay that can be the rendezvous point. The circuit's
 	// read loop must not be running yet: the introduction and rendezvous messages are
 	// read with ReceiveRelaySetup, which cannot be used once it is.
+	//
+	// The error should wrap ErrNoEntry if it says nothing about the target.
 	BuildCircuit(target *descriptor.RelayInfo) (*BuiltCircuit, error)
 }
+
+// ErrNoEntry means that a CircuitBuilder did not get past the first relay, for example
+// because the computer is offline. A Client then builds the circuit again until that
+// works or the time for the connection is up, and does not blame the target.
+var ErrNoEntry = errors.New("cannot enter the Tor network")
 
 // timedBuilder is a CircuitBuilder that stops at the end of ctx: a build in
 // progress is abandoned and every circuit it has built is closed, which ends
 // whatever is waiting on one. A build to a target is abandoned after targetTimeout.
+// Each build waits for its turn in the queue. It is for one connection, which builds
+// one circuit at a time.
 type timedBuilder struct {
-	ctx     context.Context
-	builder CircuitBuilder
+	ctx       context.Context
+	builder   CircuitBuilder
+	queue     *buildQueue
+	isolation string
+
+	// Guarded by queue.mu.
+	arrival int           // 1 for the first connection in the queue, and so on
+	builds  int           // How many it has begun
+	probe   bool          // The current one is for buildQueue.probing
+	turn    chan struct{} // Closed when the next one may begin
 }
 
 func (b *timedBuilder) BuildCircuit(target *descriptor.RelayInfo) (*BuiltCircuit, error) {
-	if err := b.ctx.Err(); err != nil {
-		return nil, fmt.Errorf("build circuit: %w", err)
+	for {
+		if err := b.queue.wait(b); err != nil {
+			return nil, fmt.Errorf("build circuit: %w", err)
+		}
+		built, err := b.build(target)
+		b.queue.done(b, err)
+		if !errors.Is(err, ErrNoEntry) {
+			return built, err
+		}
 	}
+}
+
+func (b *timedBuilder) build(target *descriptor.RelayInfo) (*BuiltCircuit, error) {
 	ctx := b.ctx
 	if target != nil {
 		var cancel context.CancelFunc

@@ -542,22 +542,10 @@ func TestClientFailure(t *testing.T) {
 }
 
 // TestClientLimits checks that many connections, each with a circuit of its own,
-// do not have too many circuits built or left open.
+// do not leave too many circuits open.
 func TestClientLimits(t *testing.T) {
 	testClient(t, 3, func(c *clientTest) {
-		var mu sync.Mutex
-		building, most := 0, 0
-		c.network.build = func(string) error {
-			mu.Lock()
-			building++
-			most = max(most, building)
-			mu.Unlock()
-			time.Sleep(time.Second)
-			mu.Lock()
-			building--
-			mu.Unlock()
-			return nil
-		}
+		c.builds.interval = 0 // TestBuildLimit covers this one
 		const conns = maxUnused + maxLingering + 20
 		var wg sync.WaitGroup
 		for i := range conns {
@@ -571,9 +559,6 @@ func TestClientLimits(t *testing.T) {
 			})
 		}
 		wg.Wait()
-		if most != maxConnecting {
-			t.Errorf("built %d circuits at the same time, want %d", most, maxConnecting)
-		}
 		c.checkOpen(maxUnused + maxLingering)
 		if n := len(c.services); n != maxUnused {
 			t.Errorf("remembers %d services, want %d", n, maxUnused)
