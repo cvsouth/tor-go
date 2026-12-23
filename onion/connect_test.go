@@ -3,6 +3,7 @@ package onion
 import (
 	"bytes"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -123,22 +124,22 @@ func TestFetchFromHSDirAlwaysUsesCircuitBuilder(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error with nil builder even when DirPort is set")
 	}
-	if got := err.Error(); got != fmt.Sprintf("no circuit builder available to fetch from HSDir %s", relay.Address) {
+	if got := err.Error(); got != "no circuit builder available to fetch from HSDir" {
 		t.Fatalf("unexpected error message: %s", got)
 	}
 }
 
-// TestFetchFromHSDirErrorMessageContainsAddress verifies the error includes
-// the HSDir address for debugging.
-func TestFetchFromHSDirErrorMessageContainsAddress(t *testing.T) {
+// TestFetchFromHSDirErrorMessageOmitsAddress verifies the error, which callers log,
+// does not name the HSDir: which ones are asked depends on the service.
+func TestFetchFromHSDirErrorMessageOmitsAddress(t *testing.T) {
 	relay := &directory.Relay{Address: "198.51.100.42", ORPort: 443}
 	var blindedKey [32]byte
 	_, err := fetchFromHSDir(relay, blindedKey, nil)
 	if err == nil {
 		t.Fatal("expected error")
 	}
-	if got := err.Error(); !strings.Contains(got, "198.51.100.42") {
-		t.Fatalf("error should contain HSDir address, got: %s", got)
+	if got := err.Error(); strings.Contains(got, "198.51.100.42") {
+		t.Fatalf("error should not contain the HSDir address, got: %s", got)
 	}
 }
 
@@ -578,11 +579,22 @@ func TestMeetOnionServiceSkipsUnusable(t *testing.T) {
 // TestConnectOnionServiceDoesNotLogService checks that neither the logs nor an
 // error, which callers log, show which service was visited.
 func TestConnectOnionServiceDoesNotLogService(t *testing.T) {
-	for name, desc := range map[string]string{"success": "", "failure": "404"} {
+	for name, fail := range map[string]func(*simNet){
+		"success":       nil,
+		"no descriptor": func(n *simNet) { n.hsdir = func(int) string { return "" } },
+		"no introduction": func(n *simNet) {
+			n.build = func(addr string) error {
+				if strings.HasPrefix(addr, "10.2.") {
+					return errors.New("relay is down")
+				}
+				return nil
+			}
+		},
+	} {
 		t.Run(name, func(t *testing.T) {
 			svc, network, consensus := simulate(t)
-			if desc != "" {
-				network.hsdir = func(int) string { return "" }
+			if fail != nil {
+				fail(network)
 			}
 			var logs bytes.Buffer
 			logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -592,12 +604,18 @@ func TestConnectOnionServiceDoesNotLogService(t *testing.T) {
 			} else {
 				_ = conn.Close()
 			}
-			if (err != nil) != (desc != "") || logs.Len() == 0 {
+			if (err != nil) != (fail != nil) || logs.Len() == 0 {
 				t.Fatalf("unexpected result: %v, logs %q", err, logs.String())
 			}
+			if fail == nil && strings.Contains(logs.String(), "level=INFO") {
+				t.Errorf("a normal visit is logged above debug level:\n%s", logs.String())
+			}
 			for what, secret := range map[string]string{
-				"address":     strings.TrimSuffix(svc.addr, ".onion"),
-				"blinded key": base64.RawStdEncoding.EncodeToString(svc.blinded[:]),
+				"address":            strings.TrimSuffix(svc.addr, ".onion"),
+				"blinded key":        base64.RawStdEncoding.EncodeToString(svc.blinded[:]),
+				"directories":        "10.1.0.", // all relays in the consensus
+				"introduction point": "10.2.0.1",
+				"rendezvous point":   "10.9.9.9",
 			} {
 				if strings.Contains(logs.String(), secret) {
 					t.Errorf("logs contain the service's %s:\n%s", what, logs.String())
