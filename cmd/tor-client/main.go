@@ -394,41 +394,14 @@ func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.Bui
 }
 
 func (cb *circuitBuilder) tryBuildCircuit(target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
-	// Select path. If target is provided, use it as the last hop.
-	var lastHopRelay *directory.Relay
-	var guard, middle *directory.Relay
-
-	if target != nil {
-		// Find a relay in the consensus matching the target, or create a synthetic one.
-		// For intro/rend points, we extend to them using their RelayInfo directly.
-		// We still need guard and middle from path selection.
-		// Use a dummy exit for path selection constraints, then replace it.
-		exit, err := pathselect.SelectExit(cb.consensus)
-		if err != nil {
-			return nil, fmt.Errorf("select exit for path: %w", err)
-		}
-		g, err := pathselect.SelectGuard(cb.consensus, exit)
-		if err != nil {
-			return nil, fmt.Errorf("select guard: %w", err)
-		}
-		m, err := pathselect.SelectMiddle(cb.consensus, g, exit)
-		if err != nil {
-			return nil, fmt.Errorf("select middle: %w", err)
-		}
-		guard = g
-		middle = m
-	} else {
-		path, err := pathselect.SelectPath(cb.consensus)
-		if err != nil {
-			return nil, fmt.Errorf("select path: %w", err)
-		}
-		guard = &path.Guard
-		middle = &path.Middle
-		lastHopRelay = &path.Exit
+	path, err := selectPath(cb.consensus, target)
+	if err != nil {
+		return nil, fmt.Errorf("select path: %w", err)
 	}
+	guard, middle := &path.Guard, &path.Middle
 
-	// Connect to guard.
-	l, err := link.Handshake(fmt.Sprintf("%s:%d", guard.Address, guard.ORPort), cb.logger)
+	// Connect to guard, and make sure that it is the guard.
+	l, err := link.HandshakeWithPinning(fmt.Sprintf("%s:%d", guard.Address, guard.ORPort), guard.Ed25519ID[:], cb.logger)
 	if err != nil {
 		return nil, fmt.Errorf("guard handshake: %w", err)
 	}
@@ -454,7 +427,7 @@ func (cb *circuitBuilder) tryBuildCircuit(target *descriptor.RelayInfo) (*onion.
 	if target != nil {
 		lastHopInfo = target
 	} else {
-		lastHopInfo = relayInfoFromConsensus(lastHopRelay)
+		lastHopInfo = relayInfoFromConsensus(&path.Exit)
 	}
 	if err := c.Extend(lastHopInfo, cb.logger); err != nil {
 		_ = l.Close()
@@ -469,6 +442,34 @@ func (cb *circuitBuilder) tryBuildCircuit(target *descriptor.RelayInfo) (*onion.
 		LinkCloser: l,
 		LastHop:    lastHopInfo,
 	}, nil
+}
+
+// selectPath selects a path that ends at the target, or at a random exit if the
+// target is nil.
+func selectPath(consensus *directory.Consensus, target *descriptor.RelayInfo) (*pathselect.Path, error) {
+	if target == nil {
+		return pathselect.SelectPath(consensus)
+	}
+
+	// Introduction points come from the onion service, so the consensus may not
+	// list the target. What the service says about it is all we have then.
+	lastHop := &directory.Relay{Identity: target.NodeID, Address: target.Address}
+	for i := range consensus.Relays {
+		if consensus.Relays[i].Identity == target.NodeID {
+			lastHop = &consensus.Relays[i]
+			break
+		}
+	}
+
+	guard, err := pathselect.SelectGuard(consensus, lastHop)
+	if err != nil {
+		return nil, fmt.Errorf("select guard: %w", err)
+	}
+	middle, err := pathselect.SelectMiddle(consensus, guard, lastHop)
+	if err != nil {
+		return nil, fmt.Errorf("select middle: %w", err)
+	}
+	return &pathselect.Path{Guard: *guard, Middle: *middle, Exit: *lastHop}, nil
 }
 
 // multiHandler fans out slog records to multiple handlers.

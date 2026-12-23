@@ -255,7 +255,7 @@ func TestFetchMissingMicrodescriptorsAsksUntilEnough(t *testing.T) {
 			supply = 297
 		}
 		for i := range relays[:supply] {
-			relays[i].HasNtorKey = true
+			relays[i].HasNtorKey, relays[i].HasEd25519 = true, true
 		}
 		return nil
 	}
@@ -279,7 +279,7 @@ func TestFetchMissingMicrodescriptorsTooFew(t *testing.T) {
 				return errors.New("unreachable")
 			}
 			for i := range relays[:supply] {
-				relays[i].HasNtorKey = true
+				relays[i].HasNtorKey, relays[i].HasEd25519 = true, true
 			}
 			return nil
 		}
@@ -297,7 +297,7 @@ func TestFetchMissingMicrodescriptorsTooFew(t *testing.T) {
 func TestFetchMissingMicrodescriptorsAuthoritiesDown(t *testing.T) {
 	consensus := microdescTestConsensus(300)
 	for i := range consensus.Relays[:290] {
-		consensus.Relays[i].HasNtorKey = true
+		consensus.Relays[i].HasNtorKey, consensus.Relays[i].HasEd25519 = true, true
 	}
 	fetch := func(*directory.DirAuthority, []directory.Relay, *slog.Logger) error {
 		return errors.New("unreachable")

@@ -39,6 +39,46 @@ func ParseMicrodescriptor(text string) (ntorKey [32]byte, ed25519Key [32]byte, h
 	return
 }
 
+// applyMicrodescriptor sets the relay's fields that come from its
+// microdescriptor. It returns false if the microdescriptor has no ntor key.
+func (r *Relay) applyMicrodescriptor(text string) bool {
+	ntorKey, ed25519Key, hasNtor, hasEd := ParseMicrodescriptor(text)
+	if !hasNtor {
+		return false
+	}
+	r.NtorOnionKey, r.HasNtorKey = ntorKey, true
+	if hasEd && !r.Flags.NoEdConsensus {
+		r.Ed25519ID, r.HasEd25519 = ed25519Key, true
+	}
+
+	r.ExitPolicy = "reject 1-65535" // what a missing "p" line means
+	for line := range strings.Lines(text) {
+		keyword, args, _ := strings.Cut(strings.TrimSpace(line), " ")
+		switch keyword {
+		case "family":
+			r.Family = parseFamily(args)
+		case "family-ids":
+			r.FamilyIDs = strings.Fields(args)
+		case "p":
+			r.ExitPolicy = args
+		}
+	}
+	return true
+}
+
+// parseFamily returns the relays in a family list that are named by identity. It
+// drops nicknames, which anyone can use.
+func parseFamily(args string) []string {
+	const length = 1 + 40 // "$" and a hex SHA-1, which "=name" or "~name" may follow
+	var family []string
+	for _, member := range strings.Fields(args) {
+		if len(member) >= length && member[0] == '$' {
+			family = append(family, strings.ToUpper(member[:length]))
+		}
+	}
+	return family
+}
+
 // UpdateRelaysWithMicrodescriptors fetches microdescriptors for those of the
 // given relays that have no ntor key yet, via BEGIN_DIR streams on the provided
 // circuit, and updates their ntor keys and Ed25519 identities.
@@ -92,18 +132,9 @@ func UpdateRelaysWithMicrodescriptors(circ *circuit.Circuit, relays []Relay) err
 				continue
 			}
 
-			ntorKey, ed25519Key, hasNtor, hasEd := ParseMicrodescriptor(entry)
-			if !hasNtor {
-				continue
+			if relays[idx].applyMicrodescriptor(entry) {
+				populated++
 			}
-
-			relays[idx].NtorOnionKey = ntorKey
-			relays[idx].HasNtorKey = true
-			if hasEd {
-				relays[idx].Ed25519ID = ed25519Key
-				relays[idx].HasEd25519 = true
-			}
-			populated++
 		}
 	}
 
@@ -121,7 +152,9 @@ const MinPathFraction = 0.6
 // PathFraction returns the fraction of bandwidth-weighted paths through the
 // consensus that can be built from the relays whose ntor keys are known. It is
 // the product of the known fractions of guard, middle and exit bandwidth, each
-// counted over the relays that pathselect considers for that position.
+// counted over the relays that pathselect considers for that position. A relay
+// that turns out not to qualify, such as a guard whose microdescriptor has no
+// Ed25519 identity, is left out, but until then it counts as one that is missing.
 func PathFraction(c *Consensus) float64 {
 	weight := func(position, class string) float64 {
 		if w, ok := c.BandwidthWeights["W"+position+class]; ok {
@@ -136,17 +169,23 @@ func PathFraction(c *Consensus) float64 {
 			continue
 		}
 		class := relayClass(r.Flags)
-		if r.Flags.Guard && r.Flags.Fast {
+		if r.mayBeGuard() {
 			guards.add(r, weight("g", class))
 		}
 		if r.Flags.Fast {
 			middles.add(r, weight("m", class))
 		}
-		if r.Flags.Exit && !r.Flags.BadExit {
+		if r.Flags.Exit && !r.Flags.BadExit && r.AllowsPort(80) && r.AllowsPort(443) {
 			exits.add(r, weight("e", class))
 		}
 	}
 	return guards.fraction() * middles.fraction() * exits.fraction()
+}
+
+// mayBeGuard reports whether the relay is one that pathselect uses as a guard, or
+// could be once its microdescriptor is known.
+func (r *Relay) mayBeGuard() bool {
+	return r.Flags.Guard && r.Flags.Fast && !r.Flags.NoEdConsensus && (r.HasEd25519 || !r.HasNtorKey)
 }
 
 // relayClass returns the letter that bandwidth-weights use for a relay's flags.

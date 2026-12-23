@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -61,6 +62,53 @@ func TestParseMicrodescriptorNoKeys(t *testing.T) {
 	}
 	if hasEd {
 		t.Fatal("should not have ed25519 key")
+	}
+}
+
+func TestApplyMicrodescriptor(t *testing.T) {
+	const (
+		key  = "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+		text = "onion-key\n" +
+			"ntor-onion-key " + key + "\n" +
+			"family $AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA $bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb=name nickname $CC\n" +
+			"family-ids ed25519:first other:second\n" +
+			"p accept 80,443\n" +
+			"p6 accept 22\n" +
+			"id ed25519 " + key + "\n"
+	)
+
+	var relay Relay
+	if !relay.applyMicrodescriptor(text) {
+		t.Fatal("microdescriptor was not applied")
+	}
+	want := Relay{
+		NtorOnionKey: [32]byte{1}, HasNtorKey: true, Ed25519ID: [32]byte{1}, HasEd25519: true,
+		Family:     []string{"$" + strings.Repeat("A", 40), "$" + strings.Repeat("B", 40)},
+		FamilyIDs:  []string{"ed25519:first", "other:second"},
+		ExitPolicy: "accept 80,443",
+	}
+	if !reflect.DeepEqual(relay, want) {
+		t.Errorf("got  %+v\nwant %+v", relay, want)
+	}
+
+	// A relay that allows no ports has no "p" line.
+	relay = Relay{Flags: RelayFlags{Exit: true}}
+	if !relay.applyMicrodescriptor("onion-key\nntor-onion-key " + key + "\n") {
+		t.Fatal("microdescriptor without optional lines was not applied")
+	}
+	if relay.AllowsPort(80) {
+		t.Error("a relay without an exit policy summary should allow no ports")
+	}
+
+	// dir-spec: the identity must be ignored if the authorities do not agree on it.
+	relay = Relay{}
+	parseFlags(&relay, "s Fast NoEdConsensus Running")
+	if !relay.applyMicrodescriptor(text) || relay.HasEd25519 {
+		t.Error("the Ed25519 identity of a relay with the NoEdConsensus flag should be ignored")
+	}
+
+	if relay = (Relay{}); relay.applyMicrodescriptor("onion-key\np accept 80\n") || relay.HasNtorKey {
+		t.Error("a microdescriptor without an ntor key should not be applied")
 	}
 }
 
@@ -370,8 +418,13 @@ func TestPathFraction(t *testing.T) {
 	guardExit.Exit, badExit.BadExit, stopped.Running = true, true, false
 
 	relay := func(flags RelayFlags, bandwidth int64, known bool) Relay {
-		return Relay{Flags: flags, Bandwidth: bandwidth, HasNtorKey: known}
+		return Relay{Flags: flags, Bandwidth: bandwidth, HasNtorKey: known, HasEd25519: known}
 	}
+	noIdentity := Relay{Flags: guardExit, Bandwidth: 5, HasNtorKey: true}
+	noWeb := relay(exit, 5, true)
+	noWeb.ExitPolicy = "accept 443"
+	noEdConsensus := relay(guard, 5, false)
+	noEdConsensus.Flags.NoEdConsensus = true
 	tests := []struct {
 		name    string
 		weights map[string]int64
@@ -395,6 +448,10 @@ func TestPathFraction(t *testing.T) {
 			[]Relay{relay(guardExit, 0, true), relay(guardExit, 0, false)}, 0.125},
 		{"unusable relays do not count", map[string]int64{"Wme": 0},
 			[]Relay{relay(guardExit, 5, true), relay(badExit, 5, false), relay(stopped, 5, false)}, 1},
+		{"relays known not to qualify do not count", map[string]int64{"Wmg": 0},
+			[]Relay{relay(guard, 5, true), relay(exit, 5, true), noIdentity, noWeb, noEdConsensus}, 1},
+		{"no guard has an identity", nil, []Relay{noIdentity, relay(exit, 5, true)}, 0},
+		{"no exit allows the web ports", nil, []Relay{relay(guard, 5, true), noWeb}, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
