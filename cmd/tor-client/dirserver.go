@@ -3,7 +3,9 @@ package main
 import (
 	"fmt"
 	"io"
+	"iter"
 	"log/slog"
+	"time"
 
 	"github.com/cvsouth/tor-go/circuit"
 	"github.com/cvsouth/tor-go/directory"
@@ -14,6 +16,10 @@ import (
 // client gives up or turns to the directory authorities.
 const maxDirCaches = 3
 
+// authorityPatience is how long the client waits for a directory authority to
+// answer before it also tries the next one.
+const authorityPatience = 3 * time.Second
+
 // dirServer is a directory authority or a directory cache. What it sends is
 // verified in the same way for both.
 type dirServer struct {
@@ -23,6 +29,8 @@ type dirServer struct {
 	connect func() (*circuit.Circuit, io.Closer, error)
 	// oneRequest is set if the server may refuse a second request on a circuit.
 	oneRequest bool
+	// authority is set if it is a directory authority.
+	authority bool
 }
 
 // request runs f with a circuit to the server.
@@ -31,8 +39,72 @@ func (s dirServer) request(f func(*circuit.Circuit) error) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = circ.Destroy(); _ = l.Close() }()
+	defer disconnect(circ, l)
 	return f(circ)
+}
+
+func disconnect(circ *circuit.Circuit, l io.Closer) {
+	_ = circ.Destroy()
+	_ = l.Close()
+}
+
+// inTurn yields the servers in order, for a loop that asks each until one gives it
+// what it wants. The directory authorities, which come last, are yielded in the
+// order in which they accept a circuit or fail to. Normally that is the first one,
+// and no other is contacted. But one that is overloaded or blocked may not answer at
+// all, so each time authorityPatience passes the next one is tried as well.
+func inTurn(servers []dirServer) iter.Seq[dirServer] {
+	return func(yield func(dirServer) bool) {
+		for i, server := range servers {
+			if server.authority {
+				yieldConnected(servers[i:], yield)
+				return
+			}
+			if !yield(server) {
+				return
+			}
+		}
+	}
+}
+
+// yieldConnected yields the servers as they get connected or fail to. The connect
+// function of each returns that result. It closes the connections that are not used.
+func yieldConnected(servers []dirServer, yield func(dirServer) bool) {
+	results := make(chan dirServer)
+	done := make(chan struct{})
+	defer close(done)
+	connect := func(server dirServer) {
+		circ, l, err := server.connect()
+		server.connect = func() (*circuit.Circuit, io.Closer, error) { return circ, l, err }
+		select {
+		case results <- server:
+		case <-done:
+			if err == nil {
+				disconnect(circ, l)
+			}
+		}
+	}
+
+	connecting := 0
+	var patience <-chan time.Time // nil if it is time to try the next server
+	for connecting > 0 || len(servers) > 0 {
+		if patience == nil && len(servers) > 0 {
+			go connect(servers[0])
+			servers = servers[1:]
+			connecting++
+			patience = time.After(authorityPatience)
+		}
+		select {
+		case server := <-results:
+			connecting--
+			patience = nil
+			if !yield(server) {
+				return
+			}
+		case <-patience:
+			patience = nil
+		}
+	}
 }
 
 // directoryAuthorities returns all directory authorities in random order, to be
@@ -42,7 +114,7 @@ func directoryAuthorities(logger *slog.Logger) []dirServer {
 	servers := make([]dirServer, len(auths))
 	for i := range auths {
 		auth := &auths[i]
-		servers[i] = dirServer{name: "authority " + auth.Nickname, connect: func() (*circuit.Circuit, io.Closer, error) {
+		servers[i] = dirServer{name: "authority " + auth.Nickname, authority: true, connect: func() (*circuit.Circuit, io.Closer, error) {
 			relayInfo, err := directory.FetchAuthorityDescriptor(auth)
 			if err != nil {
 				return nil, nil, fmt.Errorf("fetch descriptor: %w", err)

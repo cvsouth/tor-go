@@ -182,7 +182,7 @@ func fetchNewerConsensus(
 	fmt.Println("Fetching consensus...")
 	best, expired := current, 0
 	var bestData *bootstrapData
-	for _, server := range servers {
+	for server := range inTurn(servers) {
 		data, consensus, err := fetchVerified(server, fetch, verify)
 		if err != nil {
 			logger.Warn("consensus fetch failed", "directory", server.name, "error", err)
@@ -351,15 +351,21 @@ func askForMicrodescriptors(
 	fetch func(dirServer, []directory.Relay) error, servers []dirServer,
 	consensus *directory.Consensus, enough func() bool, logger *slog.Logger,
 ) {
-	for _, server := range servers {
-		if countMissingNtorKeys(consensus.Relays) == 0 || enough != nil && enough() {
-			return
-		}
+	done := func() bool {
+		return countMissingNtorKeys(consensus.Relays) == 0 || enough != nil && enough()
+	}
+	if done() {
+		return
+	}
+	for server := range inTurn(servers) {
 		if err := fetch(server, consensus.Relays); err != nil {
 			logger.Warn("microdescriptor fetch failed", "directory", server.name, "error", err)
 			continue
 		}
 		logger.Info("fetched microdescriptors", "directory", server.name, "still_missing", countMissingNtorKeys(consensus.Relays))
+		if done() {
+			return
+		}
 	}
 }
 
