@@ -289,6 +289,9 @@ type simNet struct {
 	// simStall no reply at all, and simTrickle one that never ends. If nil, every
 	// HSDir serves the service's descriptor.
 	hsdir func(n int) string
+	// establish returns whether the nth relay asked (from 1) becomes a rendezvous
+	// point. One that does not ends the circuit. If nil, all do.
+	establish func(n int) bool
 	// introduce returns what becomes of the nth introduction (from 1). If nil,
 	// all are delivered.
 	introduce func(n int) simDelivery
@@ -303,12 +306,12 @@ type simNet struct {
 	build func(addr string) error
 
 	mu     sync.Mutex
-	built  []string // address of each circuit's target, "" for a rendezvous point
+	built  []string // address of each circuit's target, "" for a rendezvous point or none yet
 	peers  []*simPeer
 	hsdirs int
-	rends  map[[20]byte]chan simRendezvous
-	intros [][]byte // decrypted introductions, in order
-	begins [][]byte // BEGIN messages the service received
+	rends  map[[20]byte]chan simRendezvous // by cookie
+	intros [][]byte                        // decrypted introductions, in order
+	begins [][]byte                        // BEGIN messages the service received
 }
 
 const (
@@ -392,7 +395,7 @@ func (n *simNet) BuildCircuit(target *descriptor.RelayInfo) (*BuiltCircuit, erro
 
 	pr, pw := io.Pipe()
 	p := &simPeer{
-		t: n.t, id: id, pr: pr, r: cell.NewReader(bufio.NewReader(pr)),
+		t: n.t, id: id, addr: addr, pr: pr, r: cell.NewReader(bufio.NewReader(pr)),
 		toClient: make(chan cell.Cell, 256), done: make(chan struct{}), hops: []simHop{hop()},
 	}
 	n.mu.Lock()
@@ -404,29 +407,49 @@ func (n *simNet) BuildCircuit(target *descriptor.RelayInfo) (*BuiltCircuit, erro
 	circ.AddHop(circuit.NewHop(h.kf, h.kb, h.df, h.db))
 
 	go func() {
-		if err := n.serve(p, addr); err != nil {
-			n.t.Errorf("simulated relay %q: %v", addr, err)
+		if err := n.serve(p); err != nil {
+			n.t.Errorf("simulated relay %q: %v", p.addr, err)
 		}
 		_, _ = io.Copy(io.Discard, pr) // so that the client's writes never block
 	}()
 	return &BuiltCircuit{Circuit: circ, LinkCloser: p, LastHop: last}, nil
 }
 
-// serve plays the last hop of a circuit until the client closes it.
-func (n *simNet) serve(p *simPeer, addr string) error {
-	if addr == "" {
-		return n.serveRendezvous(p)
-	}
-	for _, in := range n.svc.intros {
-		if in.ip == addr {
-			return n.serveIntro(p, in)
+func (n *simNet) ExtendCircuit(built *BuiltCircuit, target *descriptor.RelayInfo) (*BuiltCircuit, error) {
+	p := built.LinkCloser.(*simPeer)
+	n.mu.Lock()
+	p.addr = target.Address
+	n.built[p.id&^0x80000000-1] = target.Address
+	n.mu.Unlock()
+	if n.build != nil {
+		if err := n.build(target.Address); err != nil {
+			_ = p.Close()
+			return nil, err
 		}
 	}
-	n.serveHSDir(p)
+	built.LastHop = target
+	return built, nil
+}
+
+// serve plays the last hop of a circuit until the client closes it.
+func (n *simNet) serve(p *simPeer) error {
+	m, ok := p.recv() // The circuit is not extended after that
+	if !ok {
+		return nil
+	}
+	if p.addr == "" {
+		return n.serveRendezvous(p, m)
+	}
+	for _, in := range n.svc.intros {
+		if in.ip == p.addr {
+			return n.serveIntro(p, in, m)
+		}
+	}
+	n.serveHSDir(p, m)
 	return nil
 }
 
-func (n *simNet) serveHSDir(p *simPeer) {
+func (n *simNet) serveHSDir(p *simPeer, begin simMessage) {
 	n.mu.Lock()
 	n.hsdirs++
 	nth := n.hsdirs
@@ -443,10 +466,6 @@ func (n *simNet) serveHSDir(p *simPeer) {
 		resp = "HTTP/1.0 404 Not found\r\n\r\n"
 	}
 
-	begin, ok := p.recv()
-	if !ok {
-		return
-	}
 	p.send(circuit.RelayConnected, begin.streamID, nil)
 	if _, ok := p.recv(); !ok { // the GET request
 		return
@@ -470,11 +489,7 @@ func (n *simNet) serveHSDir(p *simPeer) {
 	p.send(circuit.RelayEnd, begin.streamID, []byte{6})
 }
 
-func (n *simNet) serveIntro(p *simPeer, in simIntro) error {
-	m, ok := p.recv()
-	if !ok {
-		return nil
-	}
+func (n *simNet) serveIntro(p *simPeer, in simIntro, m simMessage) error {
 	if m.cmd != circuit.RelayIntroduce1 {
 		return fmt.Errorf("got relay command %d, want INTRODUCE1", m.cmd)
 	}
@@ -512,11 +527,7 @@ func (n *simNet) serveIntro(p *simPeer, in simIntro) error {
 
 // serveRendezvous plays the rendezvous point and, once the service has answered,
 // the service, which echoes what it receives.
-func (n *simNet) serveRendezvous(p *simPeer) error {
-	m, ok := p.recv()
-	if !ok {
-		return nil
-	}
+func (n *simNet) serveRendezvous(p *simPeer, m simMessage) error {
 	if m.cmd != circuit.RelayEstablishRendezvous || len(m.data) != 20 {
 		return fmt.Errorf("got relay command %d, want ESTABLISH_RENDEZVOUS", m.cmd)
 	}
@@ -526,7 +537,12 @@ func (n *simNet) serveRendezvous(p *simPeer) error {
 		n.rends = make(map[[20]byte]chan simRendezvous)
 	}
 	n.rends[[20]byte(m.data)] = answer
+	nth := len(n.rends)
 	n.mu.Unlock()
+	if n.establish != nil && !n.establish(nth) {
+		p.toClient <- cell.NewFixedCell(p.id, cell.CmdDestroy)
+		return nil
+	}
 	p.send(circuit.RelayRendezvousEstablished, 0, nil)
 
 	select {
@@ -586,6 +602,7 @@ func simSHA1(seed []byte) hash.Hash {
 type simPeer struct {
 	t        *testing.T
 	id       uint32
+	addr     string // of the last hop, "" for a rendezvous point or none yet; set before the client sends anything
 	hops     []simHop
 	toClient chan cell.Cell
 	pr       *io.PipeReader

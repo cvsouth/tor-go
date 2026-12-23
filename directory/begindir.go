@@ -56,7 +56,7 @@ func fetchViaBeginDir(
 	if circ == nil {
 		return nil, fmt.Errorf("circuit is nil")
 	}
-	s, err := stream.BeginDir(circ)
+	s, err := stream.BeginDirEarly(circ)
 	if err != nil {
 		return nil, fmt.Errorf("begin dir: %w", err)
 	}
