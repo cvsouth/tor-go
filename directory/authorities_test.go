@@ -254,6 +254,46 @@ func TestFetchAuthorityDescriptorPinnedIdentity(t *testing.T) {
 	}
 }
 
+// TestFetchAuthorityDescriptorRequest compares the request, which is not encrypted,
+// with what C Tor sends when a relay asks a directory port.
+func TestFetchAuthorityDescriptorRequest(t *testing.T) {
+	desc, fingerprint := buildAuthorityDescriptor(t, [32]byte{1}, [32]byte{2})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	got := make(chan string, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		request := make([]byte, 0, 1024)
+		for !bytes.HasSuffix(request, []byte("\r\n\r\n")) {
+			n, err := conn.Read(request[len(request):cap(request)])
+			if err != nil {
+				break
+			}
+			request = request[:len(request)+n]
+		}
+		got <- string(request)
+		_, _ = conn.Write([]byte("HTTP/1.0 200 OK\r\n\r\n" + desc))
+	}()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	auth := &DirAuthority{Nickname: "test", Address: "127.0.0.1", DirPort: uint16(port), Fingerprint: fingerprint}
+	if _, err := FetchAuthorityDescriptor(auth); err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("GET /tor/server/authority HTTP/1.0\r\nHost: 127.0.0.1:%d\r\n"+
+		"Accept-Encoding: deflate, gzip, identity\r\n\r\n", port)
+	if request := <-got; request != want {
+		t.Errorf("client sent\n%q, want\n%q", request, want)
+	}
+}
+
 // TestFetchAuthorityDescriptorImpostor serves a valid descriptor that an
 // on-path attacker has made with a relay identity of their own.
 func TestFetchAuthorityDescriptorImpostor(t *testing.T) {
