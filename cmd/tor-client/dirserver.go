@@ -140,16 +140,15 @@ func directoryCaches(cb *circuitBuilder, n int) []dirServer {
 	if consensus == nil || !consensus.ReasonablyLive() {
 		return nil
 	}
+	if _, err := pathselect.SelectDirCache(consensus); err != nil {
+		cb.logger.Warn("cannot use directory caches", "error", err)
+		return nil
+	}
 	var servers []dirServer
 	for range n {
-		relay, err := pathselect.SelectDirCache(consensus)
-		if err != nil {
-			cb.logger.Warn("cannot use directory caches", "error", err)
-			return nil
-		}
-		servers = append(servers, dirServer{name: "cache " + relay.Nickname, oneRequest: true, connect: func() (*circuit.Circuit, io.Closer, error) {
-			built, _, err := cb.buildOrdinaryCircuit(buildFailures, func(*directory.Consensus) (*directory.Relay, error) {
-				return relay, nil
+		servers = append(servers, dirServer{name: "cache", oneRequest: true, connect: func() (*circuit.Circuit, io.Closer, error) {
+			built, _, err := cb.buildOrdinaryCircuit(buildFailures, func(consensus *directory.Consensus, guard *directory.Relay) (*directory.Relay, error) {
+				return pathselect.SelectDirCache(consensus, guard)
 			})
 			if err != nil {
 				return nil, nil, err
@@ -178,10 +177,12 @@ func consensusServers(cb *circuitBuilder) []dirServer {
 	return servers
 }
 
-// fetchDocuments fetches a consensus. It returns it with the given key certs,
-// which come from the cache, or with new ones if verify fails with those.
+// fetchDocuments fetches a consensus that is newer than the one held, if that is not
+// nil. It returns it with the given key certs, which come from the cache, or with new
+// ones if verify fails with those.
 func fetchDocuments(
-	server dirServer, keyCerts []directory.KeyCert, verify func(string, []directory.KeyCert) error,
+	server dirServer, held *directory.Consensus, keyCerts []directory.KeyCert,
+	verify func(string, []directory.KeyCert) error,
 ) (*bootstrapData, error) {
 	data := &bootstrapData{keyCerts: keyCerts}
 	fetchCerts := func(circ *circuit.Circuit) (err error) {
@@ -194,10 +195,10 @@ func fetchDocuments(
 
 	needCerts := false
 	err := server.request(func(circ *circuit.Circuit) (err error) {
-		if data.consensusText, err = directory.FetchConsensus(circ); err != nil {
+		if data.consensusText, err = directory.FetchNewerConsensus(circ, held); err != nil {
 			return fmt.Errorf("fetch consensus: %w", err)
 		}
-		fmt.Printf("  Fetched consensus from directory %s (%d bytes)\n", server.name, len(data.consensusText))
+		fmt.Printf("  Fetched consensus from directory %s (%d bytes in full)\n", server.name, len(data.consensusText))
 		needCerts = verify(data.consensusText, data.keyCerts) != nil
 		if needCerts && !server.oneRequest {
 			needCerts = false

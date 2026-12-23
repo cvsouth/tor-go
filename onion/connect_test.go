@@ -1,20 +1,26 @@
 package onion
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/cvsouth/tor-go/cell"
+	"github.com/cvsouth/tor-go/circuit"
 	"github.com/cvsouth/tor-go/descriptor"
 	"github.com/cvsouth/tor-go/directory"
+	"github.com/cvsouth/tor-go/link"
 )
 
 func TestTimePeriodFromConsensusDeterministic(t *testing.T) {
@@ -631,5 +637,79 @@ func TestConnectOnionServiceDoesNotLogService(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestIntroPointExtend2 checks the EXTEND2 that leads to an introduction point. Whatever
+// link specifiers the service lists, it has those that C Tor sends, in C Tor's order (see
+// hs_get_extend_info_from_lspecs in its src/feature/hs/hs_common.c).
+func TestIntroPointExtend2(t *testing.T) {
+	spec := func(kind byte, data ...byte) []byte { return append([]byte{kind, byte(len(data))}, data...) }
+	ipv4, ipv6 := spec(0, 192, 0, 2, 1, 0x23, 0x29), spec(1, bytes.Repeat([]byte{0x20}, 18)...)
+	rsa, ed25519ID := spec(2, bytes.Repeat([]byte{7}, 20)...), spec(3, bytes.Repeat([]byte{8}, 32)...)
+	allSpecs := slices.Concat([]byte{3}, ipv4, rsa, ed25519ID)
+
+	for name, tc := range map[string]struct{ listed, want []byte }{
+		"C Tor's order":       {slices.Concat([]byte{4}, ipv4, rsa, ed25519ID, ipv6), allSpecs},
+		"another order":       {slices.Concat([]byte{4}, ipv6, ed25519ID, rsa, ipv4), allSpecs},
+		"unknown type":        {slices.Concat([]byte{4}, spec(0xf0, make([]byte, 200)...), ed25519ID, rsa, ipv4), allSpecs},
+		"another address":     {slices.Concat([]byte{4}, ipv4, spec(0, 192, 0, 2, 2, 0, 80), rsa, ed25519ID), allSpecs},
+		"wrong length":        {slices.Concat([]byte{4}, ipv4, rsa, ed25519ID, spec(3, 1, 2)), allSpecs},
+		"no Ed25519 identity": {slices.Concat([]byte{2}, rsa, ipv4), slices.Concat([]byte{2}, ipv4, rsa)},
+		"many":                {slices.Concat([]byte{255}, bytes.Repeat(ipv6, 252), ipv4, rsa, ed25519ID), allSpecs},
+	} {
+		relay, err := introPointRelay(IntroPoint{LinkSpecifiers: tc.listed, OnionKey: [32]byte{9}, AuthKey: [32]byte{1}, EncKey: [32]byte{1}})
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+
+		pr, pw := io.Pipe()
+		keys := simHop{simCTR(make([]byte, 16)), simCTR(make([]byte, 16)), simSHA1(nil), simSHA1(nil)}
+		p := &simPeer{t: t, id: 1, pr: pr, r: cell.NewReader(bufio.NewReader(pr)), toClient: make(chan cell.Cell, 1), done: make(chan struct{}), hops: []simHop{keys}}
+		circ := circuit.NewTestCircuit(p.id, &link.CircuitReceiver{Cells: p.toClient, Done: p.done})
+		circ.Link = &link.Link{Writer: cell.NewWriter(pw)}
+		circ.ExtendByEd25519ID = true
+		circ.AddHop(circuit.NewHop(simCTR(make([]byte, 16)), simCTR(make([]byte, 16)), simSHA1(nil), simSHA1(nil)))
+		extended := make(chan error, 1)
+		go func() { extended <- circ.Extend(relay, simLogger) }()
+
+		m, _ := p.recv()
+		p.toClient <- cell.NewFixedCell(p.id, cell.CmdDestroy) // It does not reach the relay
+		if m.cmd != circuit.RelayExtend2 || len(m.data) < 88 {
+			t.Fatalf("%s: got relay command %d with %d bytes, want EXTEND2", name, m.cmd, len(m.data))
+		}
+		if got := m.data[:len(m.data)-88]; !bytes.Equal(got, tc.want) {
+			t.Errorf("%s: link specifiers\n%x, want\n%x", name, got, tc.want)
+		}
+		// The handshake is for the relay that the specifiers name, and with its key.
+		if got, want := m.data[len(m.data)-84:][:52], slices.Concat(rsa[2:], relay.NtorOnionKey[:]); !bytes.Equal(got, want) {
+			t.Errorf("%s: handshake for\n%x, want\n%x", name, got, want)
+		}
+		if err := <-extended; err == nil {
+			t.Errorf("%s: Extend returned no error although the relay closed the circuit", name)
+		}
+		_ = p.Close()
+	}
+}
+
+// TestClientAuthorization checks the error for a service that only lets in certain clients.
+// Their key is in the secret input of the inner layer (rend-spec, "Second layer of encryption").
+func TestClientAuthorization(t *testing.T) {
+	svc, _, _ := simulate(t)
+	inner, err := encryptDescriptorLayer([]byte(svc.introText()), append(slices.Clone(svc.blinded[:]), make([]byte, 16)...), svc.subcred[:], svc.revision, "hsdir-encrypted-data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	middle := "desc-auth-type x25519\nencrypted\n" + string(pem.EncodeToMemory(&pem.Block{Type: "MESSAGE", Bytes: inner}))
+	_, err = openDescriptor(svc.signDescriptor(svc.outerLayer(t, svc.signingCert(), middle)), svc.blinded, svc.subcred)
+	if err == nil || !strings.Contains(err.Error(), "may need client authorization, which is not supported") {
+		t.Errorf("error is %v", err)
+	}
+
+	// The subcredential is in the keys of the outer layer too, so that is another matter.
+	_, err = openDescriptor(svc.descriptor(t), svc.blinded, [32]byte{})
+	if err == nil || strings.Contains(err.Error(), "client authorization") {
+		t.Errorf("wrong subcredential: error is %v", err)
 	}
 }
