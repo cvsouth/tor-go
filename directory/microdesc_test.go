@@ -166,15 +166,15 @@ func TestSplitMicrodescriptorsSingle(t *testing.T) {
 }
 
 func TestUpdateRelaysWithMicrodescriptorsNilCircuitTwoBatches(t *testing.T) {
-	// Use 93 relays to exercise the batching boundary (batch size = 92),
-	// ensuring two batches are attempted and both fail with nil circuit.
-	relays := make([]Relay, 93)
+	// Use one relay more than fits in a batch, ensuring two batches are
+	// attempted and both fail with nil circuit.
+	relays := make([]Relay, MicrodescsPerRequest+1)
 	for i := range relays {
 		relays[i] = Relay{MicrodescDigest: fmt.Sprintf("digest-%d", i)}
 	}
 	err := UpdateRelaysWithMicrodescriptors(nil, relays)
 	if err == nil {
-		t.Fatal("expected error for nil circuit with 93 relays (2 batches)")
+		t.Fatal("expected error for nil circuit with 2 batches of relays")
 	}
 	if !strings.Contains(err.Error(), "all microdescriptor batches failed") {
 		t.Fatalf("expected all-batches-failed error, got: %v", err)
@@ -377,12 +377,12 @@ func TestUpdateRelaysWithMicrodescriptorsTimeLimits(t *testing.T) {
 		known int
 	}{
 		{"silent", time.Hour, fetchIdleTimeout, 0},
-		{"slow", 45 * time.Second, fetchTimeout, 13 * 92}, // 13 batches fit in 10 minutes
+		{"slow", 45 * time.Second, fetchTimeout, 13 * MicrodescsPerRequest}, // 13 batches fit in 10 minutes
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				relays, microdescs := testMicrodescRelays(100 * 92)
+				relays, microdescs := testMicrodescRelays(15 * MicrodescsPerRequest)
 				serve := serveMicrodescs(microdescs)
 				circ, _ := newFakeDirectory(t, func(path string, w io.Writer) {
 					time.Sleep(tt.delay)
@@ -407,6 +407,18 @@ func TestUpdateRelaysWithMicrodescriptorsTimeLimits(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestMinPathFraction(t *testing.T) {
+	if got := (&Consensus{}).MinPathFraction(); got != 0.6 {
+		t.Errorf("without the parameter: %v, want 0.6", got)
+	}
+	for percent, want := range map[int64]float64{80: 0.8, 25: 0.25, 95: 0.95, 24: 0.25, -1: 0.25, 0: 0.25, 100: 0.95} {
+		c := &Consensus{Params: map[string]int64{"min_paths_for_circs_pct": percent}}
+		if got := c.MinPathFraction(); got != want {
+			t.Errorf("%d%%: %v, want %v", percent, got, want)
+		}
 	}
 }
 

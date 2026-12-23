@@ -211,6 +211,36 @@ func TestSelectGuard(t *testing.T) {
 	}
 }
 
+// TestSelectDirCache checks that only usable directory caches are selected, by
+// the weights for directory requests.
+func TestSelectDirCache(t *testing.T) {
+	v2dir := directory.RelayFlags{V2Dir: true}
+	guard := testRelay(1, huge, directory.RelayFlags{V2Dir: true, Guard: true})
+	cache := testRelay(2, 1, v2dir)
+	noDir := testRelay(3, huge, directory.RelayFlags{})
+	stopped := testRelay(4, huge, v2dir)
+	stopped.Flags.Running = false
+	noKey := testRelay(5, huge, v2dir)
+	noKey.HasNtorKey = false
+
+	c := &directory.Consensus{Relays: []directory.Relay{guard, cache, noDir, stopped, noKey}}
+	for wbg, want := range map[int64]*directory.Relay{10000: &guard, 0: &cache} {
+		c.BandwidthWeights = map[string]int64{"Wbg": wbg}
+		got, err := SelectDirCache(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Identity != want.Identity {
+			t.Errorf("Wbg=%d: selected relay %d, want %d", wbg, got.Identity[0], want.Identity[0])
+		}
+	}
+
+	c.Relays = c.Relays[2:]
+	if got, err := SelectDirCache(c); err == nil {
+		t.Errorf("selected relay %d, which cannot be used", got.Identity[0])
+	}
+}
+
 func TestSelectMiddle(t *testing.T) {
 	c := testConsensus()
 	guard := &c.Relays[1] // Guard2

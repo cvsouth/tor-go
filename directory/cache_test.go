@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -53,6 +54,72 @@ func TestCacheLoadConsensusExpired(t *testing.T) {
 	_, ok := cache.LoadConsensus()
 	if ok {
 		t.Fatal("LoadConsensus returned true for expired cache")
+	}
+}
+
+func TestCacheLoadRecentConsensus(t *testing.T) {
+	cache := &Cache{Dir: t.TempDir()}
+	if err := cache.SaveConsensus("test", time.Now().Add(-3*time.Hour), time.Now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if text, ok := cache.LoadRecentConsensus(2 * time.Hour); !ok || text != "test" {
+		t.Errorf("expired 1 hour ago, 2 allowed: got %q, %v", text, ok)
+	}
+	if _, ok := cache.LoadRecentConsensus(30 * time.Minute); ok {
+		t.Error("expired 1 hour ago, 30 minutes allowed: got it")
+	}
+}
+
+// TestCacheSaveNewestConsensus verifies that an older consensus does not replace
+// a newer one, unless that one is not valid.
+func TestCacheSaveNewestConsensus(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	preamble := func(validAfter time.Time) string {
+		const layout = "2006-01-02 15:04:05"
+		return fmt.Sprintf("network-status-version 3 microdesc\nvalid-after %s\nfresh-until %s\nvalid-until %s\n",
+			validAfter.Format(layout), validAfter.Add(time.Hour).Format(layout), validAfter.Add(3*time.Hour).Format(layout))
+	}
+	older, olderCerts := signConsensus(t, preamble(now.Add(-2*time.Hour)), 5)
+	newer, newerCerts := signConsensus(t, preamble(now.Add(-time.Hour)), 5)
+	forged := strings.Replace(newer, "network-status-version 3 microdesc\n", "network-status-version 3 microdesc\nforged\n", 1)
+	certs := append(olderCerts, newerCerts...)
+
+	for _, tc := range []struct {
+		name, cached, sent, want string
+		certs                    []KeyCert
+	}{
+		{"empty cache", "", older, older, certs},
+		{"older one cached", older, newer, newer, certs},
+		{"newer one cached", newer, older, newer, certs},
+		{"newer one cached that is not signed", forged, older, older, certs},
+		{"newer one cached that the certs do not verify", newer, older, older, olderCerts},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := &Cache{Dir: t.TempDir()}
+			if tc.cached != "" {
+				if err := cache.SaveConsensus(tc.cached, now.Add(time.Hour), now.Add(2*time.Hour)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sent, err := ParseConsensus(tc.sent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := cache.SaveNewestConsensus(tc.sent, sent, tc.certs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := ParseConsensus(tc.want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !got.ValidAfter.Equal(want.ValidAfter) {
+				t.Errorf("returned the consensus of %s, want that of %s", got.ValidAfter, want.ValidAfter)
+			}
+			if text, ok := cache.LoadConsensus(); !ok || text != tc.want {
+				t.Errorf("the cache has the wrong consensus (found %v)", ok)
+			}
+		})
 	}
 }
 

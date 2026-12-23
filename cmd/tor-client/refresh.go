@@ -30,7 +30,7 @@ func refreshConsensus(ctx context.Context, cb *circuitBuilder, fetch func() (*di
 		current := cb.currentConsensus()
 		consensus, err := fetch()
 		if err == nil && !consensus.ValidAfter.After(current.ValidAfter) {
-			err = errors.New("the authority has no newer consensus")
+			err = errors.New("there is no newer consensus")
 		}
 		if err != nil {
 			retry = refreshRetry(retry)
@@ -44,6 +44,13 @@ func refreshConsensus(ctx context.Context, cb *circuitBuilder, fetch func() (*di
 		next = refreshTime(consensus)
 		cb.logger.Info("consensus refreshed", "valid_until", consensus.ValidUntil)
 	}
+}
+
+// reasonablyLive reports whether the consensus is live or expired no more than
+// maxConsensusExpired ago.
+func reasonablyLive(c *directory.Consensus) bool {
+	expired := time.Since(c.ValidUntil)
+	return directory.ValidateFreshness(c) == nil || expired > 0 && expired <= maxConsensusExpired
 }
 
 // refreshTime picks a random time to replace a consensus at, so that clients do

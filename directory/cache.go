@@ -55,6 +55,12 @@ type cachedRelay struct {
 // and true if the cache is valid (valid-until has not passed), or empty string
 // and false if no valid cache exists.
 func (c *Cache) LoadConsensus() (string, bool) {
+	return c.LoadRecentConsensus(0)
+}
+
+// LoadRecentConsensus is LoadConsensus, but also returns a consensus that
+// expired no more than maxExpired ago.
+func (c *Cache) LoadRecentConsensus(maxExpired time.Duration) (string, bool) {
 	if c.Dir == "" {
 		return "", false
 	}
@@ -66,7 +72,7 @@ func (c *Cache) LoadConsensus() (string, bool) {
 	if err := json.Unmarshal(data, &cached); err != nil {
 		return "", false
 	}
-	if time.Now().After(cached.ValidUntil) {
+	if time.Now().After(cached.ValidUntil.Add(maxExpired)) {
 		return "", false
 	}
 	return cached.Text, true
@@ -106,6 +112,20 @@ func (c *Cache) SaveConsensus(text string, freshUntil, validUntil time.Time) err
 		return fmt.Errorf("marshal consensus cache: %w", err)
 	}
 	return os.WriteFile(filepath.Join(c.Dir, "consensus.json"), data, 0600)
+}
+
+// SaveNewestConsensus saves a consensus that has been verified, given as its text
+// and parsed. If the cache already holds a newer one that is valid with the same
+// certs, it leaves that in place and returns it instead, so that a directory that
+// sends an old consensus cannot roll the client back.
+func (c *Cache) SaveNewestConsensus(text string, consensus *Consensus, certs []KeyCert) (*Consensus, error) {
+	if cachedText, ok := c.LoadConsensus(); ok && ValidateSignatures(cachedText, certs) == nil {
+		cached, err := ParseConsensus(cachedText)
+		if err == nil && cached.ValidAfter.After(consensus.ValidAfter) && ValidateFreshness(cached) == nil {
+			return cached, nil
+		}
+	}
+	return consensus, c.SaveConsensus(text, consensus.FreshUntil, consensus.ValidUntil)
 }
 
 // LoadMicrodescriptors loads cached microdescriptor data and applies it to the

@@ -17,6 +17,7 @@ type Consensus struct {
 	SharedRandPreviousValue []byte
 	Relays                  []Relay
 	BandwidthWeights        map[string]int64 // Wgg, Wgm, Wmg, Wmm, etc.
+	Params                  map[string]int64 // Network parameters from the "params" line
 }
 
 // Relay represents a router entry in the consensus.
@@ -102,5 +103,6 @@ type RelayFlags struct {
 	NoEdConsensus bool // The authorities do not agree on its Ed25519 identity
 	Running       bool
 	Stable        bool
+	V2Dir         bool // Serves directory documents to clients
 	Valid         bool
 }
