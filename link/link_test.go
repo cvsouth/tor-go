@@ -606,7 +606,7 @@ func TestServerName(t *testing.T) {
 	form := regexp.MustCompile(`^www\.[a-z2-7]{4,25}\.com$`)
 	seen := make(map[string]bool)
 	for range 5 {
-		conn, _, _, err := dialTLS(addr, newTestLogger())
+		conn, _, _, err := dialTLS(dialTCP, addr, newTestLogger())
 		if err != nil {
 			t.Fatal(err)
 		}

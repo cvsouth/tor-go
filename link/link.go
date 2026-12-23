@@ -290,12 +290,21 @@ func Handshake(addr string, logger *slog.Logger) (*Link, error) {
 // If expectedEd25519 is non-nil, the relay's Ed25519 identity key from the CERTS
 // cell is compared using constant-time comparison; a mismatch returns an error.
 func HandshakeWithPinning(addr string, expectedEd25519 []byte, logger *slog.Logger) (*Link, error) {
+	return handshake(dialTCP, addr, expectedEd25519, logger)
+}
+
+func dialTCP(addr string) (net.Conn, error) {
+	return net.DialTimeout("tcp", addr, 10*time.Second)
+}
+
+// handshake is HandshakeWithPinning over a connection that dial opens.
+func handshake(dial func(addr string) (net.Conn, error), addr string, expectedEd25519 []byte, logger *slog.Logger) (*Link, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	// Step 1: TLS connection
-	tlsConn, tcpConn, peerCertHash, err := dialTLS(addr, logger)
+	tlsConn, tcpConn, peerCertHash, err := dialTLS(dial, addr, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -413,9 +422,9 @@ func randomServerName() string {
 // dialTLS establishes a TLS connection to the given address and returns the
 // connection, the TCP connection underneath it, and the SHA-256 hash of the
 // peer's TLS certificate.
-func dialTLS(addr string, logger *slog.Logger) (*tls.Conn, *deadlineConn, [32]byte, error) {
+func dialTLS(dial func(addr string) (net.Conn, error), addr string, logger *slog.Logger) (*tls.Conn, *deadlineConn, [32]byte, error) {
 	logger.Debug("connecting", "addr", addr)
-	rawConn, err := net.DialTimeout("tcp", addr, 10*time.Second)
+	rawConn, err := dial(addr)
 	if err != nil {
 		return nil, nil, [32]byte{}, fmt.Errorf("tcp dial: %w", err)
 	}

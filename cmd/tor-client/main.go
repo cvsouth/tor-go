@@ -54,7 +54,7 @@ func main() {
 	fmt.Println()
 
 	cache := &directory.Cache{Dir: cacheDir(logger)}
-	cb := &circuitBuilder{logger: logger}
+	cb := newCircuitBuilder(logger)
 	cb.guards.Dir, cb.guards.Logger = cache.Dir, logger // before bootstrap, which may build circuits
 	startUp(func() error { return bootstrap(consensusFromCache(cache), cb, cache) }, hasNetwork)
 
@@ -529,6 +529,12 @@ type circuitBuilder struct {
 	warnings    warnlimit.Limit
 
 	slowAttempt time.Duration // defaultSlowAttempt if 0
+}
+
+func newCircuitBuilder(logger *slog.Logger) *circuitBuilder {
+	cb := &circuitBuilder{logger: logger}
+	cb.links.OnSilent = func(relay link.Relay, opened time.Time) { cb.guards.Silent(relay.Identity, opened) }
+	return cb
 }
 
 func (cb *circuitBuilder) currentConsensus() *directory.Consensus {

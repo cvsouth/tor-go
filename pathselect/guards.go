@@ -42,6 +42,13 @@ const (
 	// after the first three, used or not: otherwise letting every new guard work
 	// for a moment would keep the delay short. The spec has no delay.
 	newGuardDelay = 30 * time.Second
+	// A guard has failed if a new link to it goes silent this soon after the last one
+	// did, not counting the time that the client then stayed away from it. This is not
+	// in the spec: there, a guard that creates circuits works.
+	silentAgain = 2 * time.Minute
+	// The longest wait before trying such a guard again. It is short, as a bad connection
+	// of the client looks the same. C Tor starts with this for its primary guards.
+	maxSilentDelay = 10 * time.Minute
 )
 
 // ErrNoGuard means that every guard that suits the circuit has failed recently, and
@@ -86,6 +93,8 @@ type guard struct {
 	failedAt     time.Time        // Last failure
 	retryDelay   time.Duration    // Wait after failedAt
 	networkWasUp bool             // Whether another guard worked around the last failure
+	silentAt     time.Time        // When a link to it last went silent
+	silentDelay  time.Duration    // retryDelay if that was a failure; Succeeded does not reset it
 }
 
 // relayID is an RSA identity, written in hex.
@@ -185,7 +194,37 @@ func (s *Guards) Failed(identity [20]byte, began time.Time) {
 	if g == nil || !began.After(g.failedAt) { // They can be equal, as some clocks tick coarsely
 		return
 	}
+	s.fail(g, time.Now())
+}
+
+// Silent reports that a link to the guard, opened at the given time, has gone silent:
+// the guard no longer answers, although the connection is open. Once, that says nothing
+// about the guard, as the connection can have died while the computer was suspended. But
+// it is a failure if the next link soon goes silent too, even if the guard created
+// circuits on it. This is meant for link.Links.OnSilent.
+func (s *Guards) Silent(identity [20]byte, opened time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g := s.find(identity)
+	if g == nil {
+		return
+	}
 	now := time.Now()
+	again := !opened.Before(g.silentAt) && now.Sub(g.silentAt) < g.silentDelay+silentAgain
+	g.silentAt = now
+	if !again {
+		g.silentDelay = 0
+		return
+	}
+	g.retryDelay = max(g.retryDelay, g.silentDelay)
+	s.fail(g, now)
+	g.retryDelay = min(g.retryDelay, maxSilentDelay)
+	g.silentDelay = g.retryDelay
+	s.logger().Info("guard went silent again on a new link, trying others first", "retry_in", g.retryDelay.Round(time.Second))
+}
+
+// fail notes a failure of the guard. Caller must hold s.mu.
+func (s *Guards) fail(g *guard, now time.Time) {
 	g.workedAt = time.Time{}
 	g.failedAt = now
 	if g.failingSince.IsZero() {
@@ -215,7 +254,11 @@ func (s *Guards) Succeeded(identity [20]byte) bool {
 	retry := false
 	for _, ahead := range s.sample[:slices.Index(s.sample, g)] {
 		if s.known(ahead) && ahead.retryDelay > 0 && !ahead.networkWasUp {
-			ahead.retryDelay = 0
+			// One that went silent creates circuits, so trying it at once would show
+			// nothing. It can wait, unless the client would have to use a new guard.
+			if !ahead.failedAt.Equal(ahead.silentAt) || !s.known(g) {
+				ahead.retryDelay = 0
+			}
 			retry = true
 		}
 	}
