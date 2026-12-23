@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -39,6 +40,8 @@ type Links struct {
 	mu      sync.Mutex
 	open    map[Relay]*sharedLink // The links that take new circuits
 	counted []countedLink         // See MayBeSecond
+
+	padding atomic.Pointer[paddingParams] // See SetParams
 
 	dial func(Relay, *slog.Logger) (*Link, error) // Set by tests; HandshakeWithPinning if nil
 }
@@ -130,6 +133,10 @@ func (ls *Links) connect(s *sharedLink, logger *slog.Logger) {
 	}
 	s.link, s.openedAt = l, time.Now()
 	ls.opened(s)
+	if l.padder != nil {
+		ls.padding.CompareAndSwap(nil, newPaddingParams(nil))
+		l.padder.params = &ls.padding
+	}
 	l.Watch(logger)
 	l.watch.onSilent = func() { ls.silent(s) }
 	l.StartReadLoop()
