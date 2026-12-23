@@ -25,6 +25,7 @@ const (
 )
 
 // Extend extends the circuit through an additional relay using EXTEND2/EXTENDED2.
+// Set ExtendByEd25519ID first.
 // The EXTEND2 is sent as a RELAY_EARLY cell (encrypted to the last hop).
 // Extend must NOT be called after StartReadLoop - the read loop owns cell reading.
 func (c *Circuit) Extend(relayInfo *descriptor.RelayInfo, logger *slog.Logger) error {
@@ -56,7 +57,7 @@ func (c *Circuit) Extend(relayInfo *descriptor.RelayInfo, logger *slog.Logger) e
 	clientData := hs.ClientData()
 
 	// Build EXTEND2 payload
-	extend2Payload := buildExtend2Payload(relayInfo, clientData)
+	extend2Payload := buildExtend2Payload(relayInfo, c.ExtendByEd25519ID, clientData)
 
 	c.Link.ExpectAnswer()
 
@@ -144,7 +145,10 @@ func (c *Circuit) receiveExtended2() ([64]byte, error) {
 	return serverData, nil
 }
 
-func buildExtend2Payload(relayInfo *descriptor.RelayInfo, clientData [84]byte) []byte {
+// buildExtend2Payload returns the body of an EXTEND2 message. The link specifiers and
+// their order are those of a C Tor client. That includes no IPv6 address: only relays
+// send one.
+func buildExtend2Payload(relayInfo *descriptor.RelayInfo, byEd25519ID bool, clientData [84]byte) []byte {
 	var specs [][]byte
 
 	// IPv4 link specifier (type 0x00, 6 bytes)
@@ -164,6 +168,11 @@ func buildExtend2Payload(relayInfo *descriptor.RelayInfo, clientData [84]byte) [
 	rsaSpec[1] = 20
 	copy(rsaSpec[2:22], relayInfo.NodeID[:])
 	specs = append(specs, rsaSpec)
+
+	// Ed25519 identity (type 0x03, 32 bytes)
+	if byEd25519ID && relayInfo.Ed25519ID != [32]byte{} {
+		specs = append(specs, append([]byte{LinkSpecEd25519, 32}, relayInfo.Ed25519ID[:]...))
+	}
 
 	// Build payload: NSPEC(1) + link_specifiers + HTYPE(2) + HLEN(2) + HDATA(84)
 	totalSpecLen := 0

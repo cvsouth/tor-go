@@ -163,6 +163,12 @@ func (c *Consensus) MinPathFraction() float64 {
 	return float64(min(max(percent, 25), 95)) / 100
 }
 
+// ExtendByEd25519ID reports whether clients are to name relays by their Ed25519 identity
+// too when they extend circuits. Without the parameter they are not, as in C Tor.
+func (c *Consensus) ExtendByEd25519ID() bool {
+	return c.Params["ExtendByEd25519ID"] > 0
+}
+
 // PathFraction returns the fraction of bandwidth-weighted paths through the
 // consensus that can be built from the relays whose ntor keys are known. It is
 // the product of the known fractions of guard, middle and exit bandwidth, each

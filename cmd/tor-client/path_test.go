@@ -128,12 +128,19 @@ func TestCircuitsAvoidRelaysNearGuard(t *testing.T) {
 }
 
 // TestCircuitBuilderChecksGuardIdentity checks that no circuit is created over a
-// link to a relay other than the guard that was selected.
+// link to a relay other than the guard that was selected. Whether the consensus has
+// clients tell relays the Ed25519 identities of others makes no difference.
 func TestCircuitBuilderChecksGuardIdentity(t *testing.T) {
+	for _, params := range []map[string]int64{nil, {"ExtendByEd25519ID": 0}, {"ExtendByEd25519ID": 1}} {
+		testChecksGuardIdentity(t, params)
+	}
+}
+
+func testChecksGuardIdentity(t *testing.T, params map[string]int64) {
 	fake := startFakeGuard(t)
 	build := func(guard directory.Relay) {
 		t.Helper()
-		cb := &circuitBuilder{logger: testLogger(), consensus: &directory.Consensus{Relays: []directory.Relay{
+		cb := &circuitBuilder{logger: testLogger(), consensus: &directory.Consensus{Params: params, Relays: []directory.Relay{
 			guard,
 			pathRelay(2, "10.2.0.1", directory.RelayFlags{}),
 			pathRelay(3, "10.3.0.1", directory.RelayFlags{Exit: true}),

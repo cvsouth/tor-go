@@ -1,8 +1,10 @@
 package circuit
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"io"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -27,7 +29,7 @@ func TestBuildExtend2Payload(t *testing.T) {
 		clientData[i] = byte(i + 100)
 	}
 
-	payload := buildExtend2Payload(info, clientData)
+	payload := buildExtend2Payload(info, false, clientData)
 
 	if payload[0] != 2 {
 		t.Fatalf("NSPEC = %d, want 2", payload[0])
@@ -37,6 +39,46 @@ func TestBuildExtend2Payload(t *testing.T) {
 	off = checkIPv4Spec(t, payload, off)
 	off = checkRSAIDSpec(t, payload, off)
 	checkHandshakeData(t, payload, off, clientData)
+}
+
+// TestBuildExtend2PayloadLikeCTor compares EXTEND2 with the cells in C Tor's
+// test_cfmt_extend_cells (src/test/test_cell_formats.c). The first is the whole
+// "minimal ntor EXTEND2 cell". The second has the specifiers of the cell "with the
+// ed25519 ID", but not the IPv6 address, which C Tor clients leave out (see
+// circuit_send_intermediate_onion_skin).
+func TestBuildExtend2PayloadLikeCTor(t *testing.T) {
+	info := &descriptor.RelayInfo{
+		Address: "18.244.0.1", ORPort: 61681,
+		NodeID:    [20]byte([]byte("anarchoindividualist")),
+		Ed25519ID: [32]byte([]byte("brownshoesdontmakeit/brownshoesd")),
+		IPv6:      netip.MustParseAddrPort("[2002::f0:c51e]:4370"),
+	}
+	withoutEd25519 := *info
+	withoutEd25519.Ed25519ID = [32]byte{}
+	var clientData [84]byte
+	_, _ = rand.Read(clientData[:])
+
+	const (
+		addrAndRSA = "\x00\x06\x12\xf4\x00\x01\xf0\xf1" + "\x02\x14" + "anarchoindividualist"
+		twoSpecs   = "\x02" + addrAndRSA
+		threeSpecs = "\x03" + addrAndRSA + "\x03\x20" + "brownshoesdontmakeit/brownshoesd"
+		handshake  = "\x00\x02\x00\x54"
+	)
+	for _, tc := range []struct {
+		name        string
+		info        *descriptor.RelayInfo
+		byEd25519ID bool
+		want        string
+	}{
+		{"parameter is 0", info, false, twoSpecs},
+		{"parameter is 1", info, true, threeSpecs},
+		{"no Ed25519 identity", &withoutEd25519, true, twoSpecs},
+	} {
+		want := tc.want + handshake + string(clientData[:])
+		if got := buildExtend2Payload(tc.info, tc.byEd25519ID, clientData); string(got) != want {
+			t.Errorf("%s: got\n%x, want\n%x", tc.name, got, want)
+		}
+	}
 }
 
 func checkIPv4Spec(t *testing.T, payload []byte, off int) int {
