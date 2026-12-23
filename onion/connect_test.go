@@ -526,23 +526,30 @@ func TestConnectOnionServiceTimeout(t *testing.T) {
 }
 
 func TestResolveOnionServiceStalledHSDir(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		svc, network, consensus := simulate(t)
-		desc := svc.descriptor(t)
-		network.hsdir = func(n int) string {
-			if n == 1 {
-				return simStall
-			}
-			return desc
-		}
-		start := time.Now()
-		if _, err := ResolveOnionService(svc.addr, consensus, network); err != nil {
-			t.Errorf("ResolveOnionService: %v", err)
-		}
-		if took := time.Since(start); network.hsdirs != 2 || took != descriptorTimeout {
-			t.Errorf("asked %d HSDirs in %v, want 2 in %v", network.hsdirs, took, descriptorTimeout)
-		}
-	})
+	for first, want := range map[string]time.Duration{
+		simStall:   20 * time.Second, // the limit in package directory
+		simTrickle: descriptorTimeout,
+	} {
+		t.Run(first, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				svc, network, consensus := simulate(t)
+				desc := svc.descriptor(t)
+				network.hsdir = func(n int) string {
+					if n == 1 {
+						return first
+					}
+					return desc
+				}
+				start := time.Now()
+				if _, err := ResolveOnionService(svc.addr, consensus, network); err != nil {
+					t.Errorf("ResolveOnionService: %v", err)
+				}
+				if took := time.Since(start); network.hsdirs != 2 || took != want {
+					t.Errorf("asked %d HSDirs in %v, want 2 in %v", network.hsdirs, took, want)
+				}
+			})
+		})
+	}
 }
 
 // TestMeetOnionServiceSkipsUnusable checks that an introduction point that lacks

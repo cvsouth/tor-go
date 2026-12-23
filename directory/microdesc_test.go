@@ -372,7 +372,7 @@ func TestUpdateRelaysWithMicrodescriptorsAsksOnlyForMissing(t *testing.T) {
 func TestUpdateRelaysWithMicrodescriptorsTimeLimits(t *testing.T) {
 	tests := []struct {
 		name  string
-		delay time.Duration // before each response
+		delay time.Duration // for each response, which comes in three parts
 		want  time.Duration
 		known int
 	}{
@@ -385,8 +385,12 @@ func TestUpdateRelaysWithMicrodescriptorsTimeLimits(t *testing.T) {
 				relays, microdescs := testMicrodescRelays(15 * MicrodescsPerRequest)
 				serve := serveMicrodescs(microdescs)
 				circ, _ := newFakeDirectory(t, func(path string, w io.Writer) {
-					time.Sleep(tt.delay)
-					serve(path, w)
+					var response bytes.Buffer
+					serve(path, &response)
+					for part := range slices.Chunk(response.Bytes(), response.Len()/3+1) {
+						time.Sleep(tt.delay / 3)
+						_, _ = w.Write(part)
+					}
 				})
 				start := time.Now()
 				err := UpdateRelaysWithMicrodescriptors(circ, relays)

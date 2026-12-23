@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cvsouth/tor-go/directory"
+	"github.com/cvsouth/tor-go/internal/atomicfile"
 )
 
 // The values that guard-spec suggests, unless noted.
@@ -535,23 +536,5 @@ func (s *Guards) write() error {
 	if err := os.MkdirAll(s.Dir, 0700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(s.Dir, "guards-*.tmp") // mode 0600
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(data)
-	if err == nil {
-		err = f.Sync()
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err == nil {
-		err = os.Rename(f.Name(), s.path())
-	}
-	if err != nil {
-		_ = os.Remove(f.Name())
-		return fmt.Errorf("write %s: %w", s.path(), err)
-	}
-	return nil
+	return atomicfile.Write(s.path(), data)
 }
