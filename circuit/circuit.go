@@ -654,7 +654,7 @@ func (c *Circuit) handleStreamCell(rc RelayCell) error {
 // serves every stream on the circuit. An error means that the circuit must be closed.
 func (sr *StreamReceiver) deliver(rc RelayCell) error {
 	switch rc.Cmd {
-	case RelayData, RelayConnected, RelayEnd:
+	case RelayData, RelayConnected, RelayEnd, RelayResolved:
 	case RelaySendMe:
 		if sr.OnSendMe == nil {
 			break
@@ -673,7 +673,7 @@ func (sr *StreamReceiver) deliver(rc RelayCell) error {
 	default:
 		return fmt.Errorf("stream %d: relay sent more than the stream window allows", rc.StreamID)
 	}
-	if rc.Cmd == RelayEnd {
+	if rc.Cmd == RelayEnd || rc.Cmd == RelayResolved { // No stream is open after either
 		sr.closeDone()
 	}
 	return nil

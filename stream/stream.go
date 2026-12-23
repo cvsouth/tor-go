@@ -106,6 +106,22 @@ func BeginDir(circ *circuit.Circuit) (*Stream, error) {
 
 // beginCommon contains the shared logic for Begin and BeginDir.
 func beginCommon(circ *circuit.Circuit, cmd uint8, payload []byte) (*Stream, error) {
+	s, err := request(circ, cmd, payload)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.waitConnected(); err != nil {
+		// Unless the relay has ended the stream itself, this tells it to: it may
+		// still be connecting, and would keep the stream open for nobody.
+		_ = s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// request sends the relay a command with a new stream ID. The answer arrives on the
+// stream that it returns.
+func request(circ *circuit.Circuit, cmd uint8, payload []byte) (*Stream, error) {
 	s := &Stream{
 		Circuit:            circ,
 		streamWindow:       initStreamWindow,
@@ -123,13 +139,6 @@ func beginCommon(circ *circuit.Circuit, cmd uint8, payload []byte) (*Stream, err
 	if err := circ.SendRelay(cmd, s.ID, payload); err != nil {
 		circ.UnregisterStream(s.ID)
 		return nil, fmt.Errorf("send relay cmd %d: %w", cmd, err)
-	}
-
-	if err := s.waitConnected(); err != nil {
-		// Unless the relay has ended the stream itself, this tells it to: it may
-		// still be connecting, and would keep the stream open for nobody.
-		_ = s.Close()
-		return nil, err
 	}
 	return s, nil
 }
@@ -166,9 +175,9 @@ func endReason(rc circuit.RelayCell) uint8 {
 // arrives on timeout or silent is closed. Both can be nil.
 func (s *Stream) nextCell(timeout <-chan time.Time, silent <-chan struct{}) (circuit.RelayCell, error) {
 	rc, err := s.receive(timeout, silent)
-	if err == nil && rc.Cmd == circuit.RelayEnd {
-		// The read loop closes Done right after it queues an END. Wait for that, so
-		// that the stream counts as ended from here on and Close sends nothing.
+	if err == nil && (rc.Cmd == circuit.RelayEnd || rc.Cmd == circuit.RelayResolved) {
+		// The read loop closes Done right after it queues one of these. Wait for that,
+		// so that the stream counts as ended from here on and Close sends nothing.
 		<-s.recv.Done
 	}
 	return rc, err
