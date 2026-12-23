@@ -40,6 +40,19 @@ func ValidateFreshness(c *Consensus) error {
 	return nil
 }
 
+// ReasonablyLiveTime is how far outside its period of validity a consensus is still
+// good enough to use. C Tor has the same limit.
+const ReasonablyLiveTime = 24 * time.Hour
+
+// ReasonablyLive reports whether the consensus is valid, or at least will be or was
+// valid within ReasonablyLiveTime. That lets a client work while its clock is wrong,
+// or while the authorities fail to make a new consensus. Relays change slowly enough
+// for that, but whoever supplies the consensus can hold back newer ones as long.
+func (c *Consensus) ReasonablyLive() bool {
+	now := time.Now()
+	return !now.Before(c.ValidAfter.Add(-ReasonablyLiveTime)) && !now.After(c.ValidUntil.Add(ReasonablyLiveTime))
+}
+
 // signatureItem starts each signature in a consensus, and the first one ends the signed content.
 const signatureItem = "\ndirectory-signature "
 

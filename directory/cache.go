@@ -122,9 +122,9 @@ func (c *Cache) SaveConsensus(text string, freshUntil, validUntil time.Time) err
 // certs, it leaves that in place and returns it instead, so that a directory that
 // sends an old consensus cannot roll the client back.
 func (c *Cache) SaveNewestConsensus(text string, consensus *Consensus, certs []KeyCert) (*Consensus, error) {
-	if cachedText, ok := c.LoadConsensus(); ok && ValidateSignatures(cachedText, certs) == nil {
+	if cachedText, ok := c.LoadRecentConsensus(ReasonablyLiveTime); ok && ValidateSignatures(cachedText, certs) == nil {
 		cached, err := ParseConsensus(cachedText)
-		if err == nil && cached.ValidAfter.After(consensus.ValidAfter) && ValidateFreshness(cached) == nil {
+		if err == nil && cached.ValidAfter.After(consensus.ValidAfter) && cached.ReasonablyLive() {
 			return cached, nil
 		}
 	}

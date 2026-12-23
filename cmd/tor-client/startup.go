@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"strconv"
 	"time"
@@ -26,9 +27,9 @@ const (
 
 // startUp calls try until it succeeds. The wait between attempts is random and
 // grows, because an attempt can ask every directory authority. It ends early if
-// the clock is set, the computer wakes up, or a missing network connection comes
-// up. clock returns the time of day, and online whether there is a connection.
-func startUp(try func() error, clock func() time.Time, online func() bool) {
+// the clock is set, the computer wakes up, or a missing network connection, as
+// reported by online, comes up.
+func startUp(try func() error, online func() bool) {
 	var retry time.Duration
 	for {
 		err := try()
@@ -44,28 +45,37 @@ func startUp(try func() error, clock func() time.Time, online func() bool) {
 			wait = retry
 		}
 		fmt.Print(notReady(err, offline, wait))
-		waitForChange(wait, clock, func() bool { return offline && online() })
+		waitForChange(wait, func() bool { return offline && online() })
 	}
 }
 
 // waitForChange waits for the given time, or until changed returns true, the clock
-// is set or the computer has been suspended. Timers and the monotonic clock stand
-// still during suspend, so that too looks like a jump of the clock.
-func waitForChange(wait time.Duration, clock func() time.Time, changed func() bool) {
-	start, startClock := time.Now(), clock()
+// is set or the computer has been suspended.
+func waitForChange(wait time.Duration, changed func() bool) {
+	watch := watchClock()
 	for {
-		elapsed := time.Since(start)
-		jump := clock().Sub(startClock) - elapsed
-		if elapsed >= wait || jump.Abs() >= clockJump || changed() {
+		left := wait - time.Since(watch.start)
+		if left <= 0 || watch.jump().Abs() >= clockJump || changed() {
 			return
 		}
-		time.Sleep(min(wait-elapsed, changeCheckInterval))
+		time.Sleep(min(left, changeCheckInterval))
 	}
 }
 
-// timeOfDay returns the time without a monotonic reading, so that the difference
-// between two results shows if the clock was set in between.
-func timeOfDay() time.Time { return time.Now().Round(0) }
+// timeOfDay reads the clock. The result has no monotonic reading, so the difference
+// between two of them shows if the clock was set in between.
+var timeOfDay = func() time.Time { return time.Now().Round(0) } // Changed by tests
+
+// clockWatch notices when the clock is set.
+type clockWatch struct{ start, clock time.Time }
+
+func watchClock() clockWatch { return clockWatch{time.Now(), timeOfDay()} }
+
+// jump returns how far the clock has been set forward, or back if it is negative.
+// That includes time during which the computer was suspended.
+func (w clockWatch) jump() time.Duration {
+	return timeOfDay().Sub(w.clock) - time.Since(w.start)
+}
 
 // hasNetwork reports whether there is a route to a directory authority. To connect
 // a UDP socket looks that up without sending anything.
@@ -104,6 +114,22 @@ type clockError struct {
 	validAfter, validUntil time.Time
 }
 
+// checkClock returns nil if the consensus, whose signatures are valid, is valid now.
+func checkClock(c *directory.Consensus) *clockError {
+	if directory.ValidateFreshness(c) == nil {
+		return nil
+	}
+	return &clockError{now: time.Now(), validAfter: c.ValidAfter, validUntil: c.ValidUntil}
+}
+
+// warnAboutClock warns the user if the consensus, which the client uses, is not
+// valid now.
+func warnAboutClock(c *directory.Consensus, logger *slog.Logger) {
+	if err := checkClock(c); err != nil {
+		logger.Warn("please check the date, the time and the time zone", "problem", err)
+	}
+}
+
 // slow reports whether the clock is slow. That is certain, as the authorities do
 // not sign a consensus long before it becomes valid. A clock that seems to be fast
 // may be right: the consensus can also be an old one.
@@ -120,18 +146,3 @@ func (e *clockError) Error() string {
 
 // clockTime formats a time like the clock that the user sees.
 func clockTime(t time.Time) string { return t.Local().Format("2006-01-02 15:04 MST") }
-
-// checkUsable returns an error if the consensus, whose signatures are valid, is not
-// live, or not newer than the current one, if any.
-func checkUsable(consensus, current *directory.Consensus) error {
-	if err := directory.ValidateFreshness(consensus); err != nil {
-		if consensus.ValidAfter.IsZero() || consensus.ValidUntil.IsZero() {
-			return err
-		}
-		return &clockError{now: time.Now(), validAfter: consensus.ValidAfter, validUntil: consensus.ValidUntil}
-	}
-	if current != nil && !consensus.ValidAfter.After(current.ValidAfter) {
-		return errors.New("it is not newer than the one in use")
-	}
-	return nil
-}

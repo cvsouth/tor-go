@@ -83,6 +83,9 @@ func TestCacheSaveNewestConsensus(t *testing.T) {
 	newer, newerCerts := signConsensus(t, preamble(now.Add(-time.Hour)), 5)
 	forged := strings.Replace(newer, "network-status-version 3 microdesc\n", "network-status-version 3 microdesc\nforged\n", 1)
 	certs := append(olderCerts, newerCerts...)
+	// These have expired, as they seem to have if the clock is fast.
+	expiredOlder, certs1 := signConsensus(t, preamble(now.Add(-12*time.Hour)), 5)
+	expiredNewer, certs2 := signConsensus(t, preamble(now.Add(-11*time.Hour)), 5)
 
 	for _, tc := range []struct {
 		name, cached, sent, want string
@@ -91,13 +94,18 @@ func TestCacheSaveNewestConsensus(t *testing.T) {
 		{"empty cache", "", older, older, certs},
 		{"older one cached", older, newer, newer, certs},
 		{"newer one cached", newer, older, newer, certs},
+		{"newer one cached, both expired", expiredNewer, expiredOlder, expiredNewer, append(certs1, certs2...)},
 		{"newer one cached that is not signed", forged, older, older, certs},
 		{"newer one cached that the certs do not verify", newer, older, older, olderCerts},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cache := &Cache{Dir: t.TempDir()}
 			if tc.cached != "" {
-				if err := cache.SaveConsensus(tc.cached, now.Add(time.Hour), now.Add(2*time.Hour)); err != nil {
+				cached, err := ParseConsensus(tc.cached)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := cache.SaveConsensus(tc.cached, cached.FreshUntil, cached.ValidUntil); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -116,7 +124,7 @@ func TestCacheSaveNewestConsensus(t *testing.T) {
 			if !got.ValidAfter.Equal(want.ValidAfter) {
 				t.Errorf("returned the consensus of %s, want that of %s", got.ValidAfter, want.ValidAfter)
 			}
-			if text, ok := cache.LoadConsensus(); !ok || text != tc.want {
+			if text, ok := cache.LoadRecentConsensus(ReasonablyLiveTime); !ok || text != tc.want {
 				t.Errorf("the cache has the wrong consensus (found %v)", ok)
 			}
 		})

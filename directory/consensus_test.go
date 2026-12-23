@@ -171,6 +171,21 @@ func TestParseConsensusIPv6(t *testing.T) {
 
 const testRouterLine = "r Test AAAAAAAAAAAAAAAAAAAAAAAAAAA 2025-01-15 11:30:00 1.2.3.4 9001 0\n"
 
+func TestReasonablyLive(t *testing.T) {
+	for _, tc := range []struct {
+		validAfter time.Duration // from now; it is valid for 3 hours
+		want       bool
+	}{
+		{-28 * time.Hour, false}, {-26 * time.Hour, true}, {-time.Hour, true}, {23 * time.Hour, true}, {25 * time.Hour, false},
+	} {
+		validAfter := time.Now().Add(tc.validAfter)
+		c := &Consensus{ValidAfter: validAfter, ValidUntil: validAfter.Add(3 * time.Hour)}
+		if got := c.ReasonablyLive(); got != tc.want {
+			t.Errorf("valid for 3 hours from %v: got %v", tc.validAfter, got)
+		}
+	}
+}
+
 func TestValidateFreshness(t *testing.T) {
 	now := time.Now().UTC()
 

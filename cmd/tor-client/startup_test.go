@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"errors"
+	"log/slog"
 	"os"
 	"os/exec"
 	"runtime"
@@ -17,7 +18,7 @@ import (
 
 // attempts runs startUp until the given number of attempts has failed and one more
 // succeeds. It returns when each was made, counted from the first.
-func attempts(failures int, clock func() time.Time, online func() bool) []time.Duration {
+func attempts(failures int, online func() bool) []time.Duration {
 	start := time.Now()
 	var made []time.Duration
 	startUp(func() error {
@@ -26,7 +27,7 @@ func attempts(failures int, clock func() time.Time, online func() bool) []time.D
 			return errors.New("no luck")
 		}
 		return nil
-	}, clock, online)
+	}, online)
 	return made
 }
 
@@ -34,7 +35,7 @@ func attempts(failures int, clock func() time.Time, online func() bool) []time.D
 // that it waits longer and longer, so that it does not flood the authorities.
 func TestStartUpBacksOff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		made := attempts(100, timeOfDay, func() bool { return true })
+		made := attempts(100, func() bool { return true })
 		if len(made) != 101 {
 			t.Fatalf("%d attempts, want 101", len(made))
 		}
@@ -62,7 +63,7 @@ func TestStartUpWaitsForNetwork(t *testing.T) {
 		const up = 5*time.Hour + 7*time.Minute
 		start := time.Now()
 		online := func() bool { return time.Since(start) >= up }
-		made := attempts(20, timeOfDay, online)
+		made := attempts(20, online)
 
 		first := slices.IndexFunc(made, func(at time.Duration) bool { return at >= up })
 		if first < 0 || made[first] > up+changeCheckInterval {
@@ -77,6 +78,20 @@ func TestStartUpWaitsForNetwork(t *testing.T) {
 	})
 }
 
+// setClockAt makes the clock differ from the time by the given amount from the
+// given moment on.
+func setClockAt(t *testing.T, at time.Time, by time.Duration) {
+	saved := timeOfDay
+	t.Cleanup(func() { timeOfDay = saved })
+	timeOfDay = func() time.Time {
+		if now := time.Now().Round(0); time.Since(at) < 0 {
+			return now
+		} else {
+			return now.Add(by)
+		}
+	}
+}
+
 // TestStartUpNoticesClock verifies that the client tries again soon after the clock
 // is set, in either direction, but not because of a small correction.
 func TestStartUpNoticesClock(t *testing.T) {
@@ -87,14 +102,8 @@ func TestStartUpNoticesClock(t *testing.T) {
 		{26 * time.Hour, true}, {-26 * time.Hour, true}, {2 * time.Second, false}, {-2 * time.Second, false},
 	} {
 		synctest.Test(t, func(t *testing.T) {
-			start := time.Now()
-			clock := func() time.Time {
-				if time.Since(start) >= 20*time.Second {
-					return timeOfDay().Add(tc.set)
-				}
-				return timeOfDay()
-			}
-			made := attempts(1, clock, func() bool { return true })
+			setClockAt(t, time.Now().Add(20*time.Second), tc.set)
+			made := attempts(1, func() bool { return true })
 			if soon := made[1] <= 20*time.Second+changeCheckInterval; soon != tc.notice {
 				t.Errorf("clock set by %v after 20s: tried again after %v", tc.set, made[1])
 			}
@@ -102,15 +111,17 @@ func TestStartUpNoticesClock(t *testing.T) {
 	}
 }
 
-// TestFetchNewerConsensusWrongClock verifies that the client recognises a wrong
-// clock, and does not go on to download the same consensus from every directory.
+// TestFetchNewerConsensusWrongClock verifies that the client uses a consensus that
+// is not valid according to its clock if there is no better one, that a single
+// server cannot make it do so, and that it does not download the same consensus
+// from every server.
 func TestFetchNewerConsensusWrongClock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		time.Sleep(48 * time.Hour)
+		time.Sleep(96 * time.Hour)
+		hours := func(h int) *directory.Consensus { return hourlyConsensus(time.Now().Add(time.Duration(h) * time.Hour)) }
+		// The names say from when each is valid. They are valid for 3 hours.
 		sent := map[string]*directory.Consensus{
-			"future":  hourlyConsensus(time.Now().Add(6 * time.Hour)),
-			"expired": hourlyConsensus(time.Now().Add(-4 * time.Hour)),
-			"good":    hourlyConsensus(time.Now().Add(-time.Hour)),
+			"+30h": hours(30), "+6h": hours(6), "-1h": hours(-1), "-8h": hours(-8), "-9h": hours(-9), "-40h": hours(-40),
 		}
 		verify := func(text string, _ []directory.KeyCert) (*directory.Consensus, error) {
 			if sent[text] == nil {
@@ -120,30 +131,59 @@ func TestFetchNewerConsensusWrongClock(t *testing.T) {
 		}
 		for _, tc := range []struct {
 			name    string
+			current string
 			servers []string
 			asked   int
-			message string // "" if a consensus is found
+			use     string
+			err     string
 		}{
-			{"slow clock", []string{"forged", "future", "good"}, 2, "clock is slow"},
-			{"fast clock", []string{"expired", "forged", "expired", "good"}, 3, "clock seems to be fast"},
-			{"one directory out of date", []string{"expired", "good"}, 2, ""},
-			{"nothing else to ask", []string{"expired", "forged"}, 2, "no directory supplied"},
+			{"slow clock", "", []string{"forged", "+6h", "-1h"}, 2, "+6h", ""},
+			{"slow clock, nothing newer", "+6h", []string{"+6h", "+6h", "-1h"}, 2, "+6h", ""},
+			{"very slow clock", "", []string{"+30h", "-1h"}, 1, "", "clock is slow"},
+			{"fast clock", "", []string{"-9h", "forged", "-8h", "-1h"}, 3, "-8h", ""},
+			{"fast clock, the first is newer", "", []string{"-8h", "-9h", "-1h"}, 2, "-8h", ""},
+			{"fast clock, newer than the current one", "-9h", []string{"-8h", "-8h", "-1h"}, 2, "-8h", ""},
+			{"fast clock, nothing newer", "-8h", []string{"-9h", "-8h", "-1h"}, 2, "-8h", ""},
+			{"very fast clock", "", []string{"-40h", "-40h", "-1h"}, 2, "", "clock seems to be fast"},
+			{"one server out of date", "", []string{"-8h", "-1h"}, 2, "-1h", ""},
+			{"only one server answers", "", []string{"forged", "-8h", "forged"}, 3, "-8h", ""},
+			{"no server answers", "-8h", []string{"forged", "forged"}, 2, "", "no directory supplied"},
+			{"current one is valid", "-1h", []string{"-8h", "-8h", "-1h"}, 2, "", "no directory supplied"},
 		} {
 			asked := 0
 			fetch := func(server dirServer) (*bootstrapData, error) {
 				asked++
 				return &bootstrapData{consensusText: server.name}, nil
 			}
-			_, err := fetchNewerConsensus(testServers(tc.servers...), fetch, verify, nil,
-				&directory.Cache{Dir: t.TempDir()}, testLogger())
-			if (err == nil) != (tc.message == "") || err != nil && !strings.Contains(err.Error(), tc.message) {
-				t.Errorf("%s: error %v, want %q", tc.name, err, tc.message)
+			cache := &directory.Cache{Dir: t.TempDir()}
+			got, err := fetchNewerConsensus(testServers(tc.servers...), fetch, verify, sent[tc.current], cache, testLogger())
+			if got != sent[tc.use] || (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) {
+				t.Errorf("%s: got %+v, %v; want that of %q, error %q", tc.name, got, err, tc.use, tc.err)
 			}
 			if asked != tc.asked {
-				t.Errorf("%s: asked %d directories, want %d", tc.name, asked, tc.asked)
+				t.Errorf("%s: asked %d servers, want %d", tc.name, asked, tc.asked)
+			}
+			cached := tc.use
+			if tc.use == tc.current {
+				cached = ""
+			}
+			if text, _ := cache.LoadRecentConsensus(directory.ReasonablyLiveTime); text != cached {
+				t.Errorf("%s: cached the consensus of %q, want that of %q", tc.name, text, cached)
 			}
 		}
 	})
+}
+
+// TestWarnAboutClock verifies that the client, when it uses a consensus that is not
+// valid according to the clock, tells the user, and otherwise does not.
+func TestWarnAboutClock(t *testing.T) {
+	for hours, want := range map[time.Duration]string{6: "clock is slow", -8: "clock seems to be fast", -1: ""} {
+		var out strings.Builder
+		warnAboutClock(hourlyConsensus(time.Now().Add(hours*time.Hour)), slog.New(slog.NewTextHandler(&out, nil)))
+		if want == "" && out.Len() > 0 || !strings.Contains(out.String(), want) {
+			t.Errorf("valid from %d hours from now: got %q, want %q", hours, out.String(), want)
+		}
+	}
 }
 
 // TestNotReady verifies that the user is told what the client waits for.
