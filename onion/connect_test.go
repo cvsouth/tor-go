@@ -280,9 +280,11 @@ func TestConnectOnionService(t *testing.T) {
 		t.Errorf("BEGIN messages %q, want one for %q", network.begins, ":80")
 	}
 	// The introduction: cookie(20) | no extensions | ntor key type and length |
-	// key(32) | the rendezvous point's IPv4 address, RSA and Ed25519 identities.
-	want := append([]byte{3, 0, 6, 10, 9, 9, 9, 0x23, 0x29, 2, 20, 9}, make([]byte, 19)...)
+	// key(32) | the rendezvous point's IPv4 address, RSA and Ed25519 identities, and
+	// IPv6 address.
+	want := append([]byte{4, 0, 6, 10, 9, 9, 9, 0x23, 0x29, 2, 20, 9}, make([]byte, 19)...)
 	want = append(append(want, 3, 32, 99), make([]byte, 31)...)
+	want = append(want, 1, 18, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0x23, 0x31)
 	if got := network.intros[0][20+1+1+2+32:][:len(want)]; !bytes.Equal(got, want) {
 		t.Errorf("introduced with link specifiers\n%x, want\n%x", got, want)
 	}

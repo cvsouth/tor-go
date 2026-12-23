@@ -27,6 +27,7 @@ type Relay struct {
 	Identity        [20]byte   // SHA-1 of RSA identity key (base64-decoded from "r" line)
 	Address         string     // IPv4 address
 	IPv6            netip.Addr // From the "a" line; zero if the relay has no IPv6 address
+	IPv6ORPort      uint16     // OR port at the IPv6 address
 	ORPort          uint16
 	DirPort         uint16
 	Flags           RelayFlags

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"math/rand"
+	"net/netip"
 	"os"
 	"os/signal"
 	"sync"
@@ -418,6 +419,7 @@ func relayInfoFromConsensus(relay *directory.Relay) *descriptor.RelayInfo {
 		NtorOnionKey: relay.NtorOnionKey,
 		Address:      relay.Address,
 		ORPort:       relay.ORPort,
+		IPv6:         netip.AddrPortFrom(relay.IPv6, relay.IPv6ORPort),
 		Ed25519ID:    relay.Ed25519ID,
 	}
 }

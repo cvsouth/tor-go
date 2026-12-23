@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -363,8 +364,10 @@ func TestCountNtorKeysEmpty(t *testing.T) {
 // maps Relay fields to RelayInfo fields.
 func TestRelayInfoFromConsensus(t *testing.T) {
 	relay := &directory.Relay{
-		Address: "1.2.3.4",
-		ORPort:  9001,
+		Address:    "1.2.3.4",
+		ORPort:     9001,
+		IPv6:       netip.MustParseAddr("2001:db8::1"),
+		IPv6ORPort: 9002,
 	}
 	relay.Identity = [20]byte{1, 2, 3}
 	relay.NtorOnionKey = [32]byte{4, 5, 6}
@@ -375,6 +378,9 @@ func TestRelayInfoFromConsensus(t *testing.T) {
 	}
 	if info.ORPort != 9001 {
 		t.Fatalf("ORPort = %d, want 9001", info.ORPort)
+	}
+	if want := netip.MustParseAddrPort("[2001:db8::1]:9002"); info.IPv6 != want {
+		t.Fatalf("IPv6 = %s, want %s", info.IPv6, want)
 	}
 	if info.NodeID != relay.Identity {
 		t.Fatal("NodeID mismatch")

@@ -145,25 +145,25 @@ func TestParseConsensusIPv6(t *testing.T) {
 		want  string
 	}{
 		"none":                      {"", ""},
-		"one":                       {"a [2001:db8::1]:9001\n", "2001:db8::1"},
-		"extra arguments and CR":    {"a [2001:db8::1]:9001 more\r\n", "2001:db8::1"},
-		"first of several":          {"a [2001:db8::1]:9001\na [2001:db8::2]:9001\n", "2001:db8::1"},
-		"after IPv4":                {"a 192.0.2.1:9001\na [2001:db8::1]:9001\n", "2001:db8::1"},
-		"after malformed":           {"a\na \na [2001:db8::/32]:9001\na [2001:db8::3]\na [2001:db8::1]:9001\n", "2001:db8::1"},
+		"one":                       {"a [2001:db8::1]:9002\n", "2001:db8::1"},
+		"extra arguments and CR":    {"a [2001:db8::1]:9002 more\r\n", "2001:db8::1"},
+		"first of several":          {"a [2001:db8::1]:9002\na [2001:db8::2]:9001\n", "2001:db8::1"},
+		"after IPv4":                {"a 192.0.2.1:9001\na [2001:db8::1]:9002\n", "2001:db8::1"},
+		"after malformed":           {"a\na \na [2001:db8::/32]:9001\na [2001:db8::3]\na [2001:db8::1]:9002\n", "2001:db8::1"},
 		"only IPv4":                 {"a 192.0.2.1:9001\n", ""},
 		"IPv4 in the form of IPv6":  {"a [::ffff:192.0.2.1]:9001\n", ""},
 		"unspecified":               {"a [::]:0\n", ""},
-		"belongs to the next relay": {testRouterLine + "a [2001:db8::1]:9001\n", ""},
+		"belongs to the next relay": {testRouterLine + "a [2001:db8::1]:9002\n", ""},
 	} {
 		c, err := ParseConsensus(testRouterLine + tc.lines + "s Fast Running Valid\n")
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		var want netip.Addr
+		var want netip.AddrPort
 		if tc.want != "" {
-			want = netip.MustParseAddr(tc.want)
+			want = netip.AddrPortFrom(netip.MustParseAddr(tc.want), 9002)
 		}
-		if got := c.Relays[0].IPv6; got != want {
+		if got := netip.AddrPortFrom(c.Relays[0].IPv6, c.Relays[0].IPv6ORPort); got != want {
 			t.Errorf("%s: IPv6 address is %v, want %v", name, got, want)
 		}
 	}

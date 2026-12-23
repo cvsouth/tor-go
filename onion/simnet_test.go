@@ -19,6 +19,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -337,8 +338,11 @@ func (n *simNet) openCircuits() int {
 	return open
 }
 
+// simRendezvousIPv6 is the IPv6 address of the rendezvous points.
+var simRendezvousIPv6 = netip.MustParseAddrPort("[2001:db8::9]:9009")
+
 func (n *simNet) BuildCircuit(target *descriptor.RelayInfo) (*BuiltCircuit, error) {
-	addr, last := "", &descriptor.RelayInfo{Address: "10.9.9.9", ORPort: 9001, NodeID: [20]byte{9}, NtorOnionKey: [32]byte{9}, Ed25519ID: [32]byte{99}}
+	addr, last := "", &descriptor.RelayInfo{Address: "10.9.9.9", ORPort: 9001, NodeID: [20]byte{9}, NtorOnionKey: [32]byte{9}, Ed25519ID: [32]byte{99}, IPv6: simRendezvousIPv6}
 	if target != nil {
 		addr, last = target.Address, target
 	}
