@@ -319,7 +319,7 @@ func TestCacheLoadKeyCertsRejected(t *testing.T) {
 		"expires":              time.Now().Add(time.Hour),
 	}})
 	entry := func(text string) []byte {
-		data, _ := json.Marshal([]cachedKeyCert{{Text: text}})
+		data, _ := json.Marshal([]cachedKeyCert{{Document: []byte(text)}})
 		return data
 	}
 
@@ -337,6 +337,78 @@ func TestCacheLoadKeyCertsRejected(t *testing.T) {
 				t.Fatalf("expected an error, loaded %d certs", len(certs))
 			}
 		})
+	}
+}
+
+// TestCacheNotUTF8 checks that documents come back byte for byte. JSON strings
+// replace bytes that are not valid UTF-8, which breaks the documents' signatures.
+func TestCacheNotUTF8(t *testing.T) {
+	cache := &Cache{Dir: t.TempDir()}
+
+	consensus := "network-status-version 3 microdesc\ncontact Andr\xe9\n"
+	if err := cache.SaveConsensus(consensus, time.Now().Add(time.Hour), time.Now().Add(3*time.Hour)); err != nil {
+		t.Fatalf("SaveConsensus: %v", err)
+	}
+	if loaded, ok := cache.LoadConsensus(); !ok || loaded != consensus {
+		t.Errorf("LoadConsensus: got %q, %v; want %q", loaded, ok, consensus)
+	}
+
+	signingKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	identityKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	fp := fingerprintFromKey(&identityKey.PublicKey)
+	registerTestFingerprint(t, fp)
+	header := "dir-key-certificate-version 3\ncontact Andr\xe9\nfingerprint " + fp + "\ndir-key-expires " +
+		time.Now().Add(time.Hour).UTC().Format("2006-01-02 15:04:05") + "\n"
+	certs, err := ParseKeyCerts(signTestKeyCert(t, header, signingKey, identityKey))
+	if err != nil || len(certs) != 1 {
+		t.Fatalf("ParseKeyCerts: %d certs, err %v", len(certs), err)
+	}
+	if err := cache.SaveKeyCerts(certs); err != nil {
+		t.Fatalf("SaveKeyCerts: %v", err)
+	}
+	loaded, err := cache.LoadKeyCerts()
+	if err != nil {
+		t.Fatalf("LoadKeyCerts: %v", err)
+	}
+	if len(loaded) != 1 || loaded[0].Text != certs[0].Text {
+		t.Error("key certificate changed in the cache")
+	}
+}
+
+// TestCacheIgnoresTextFormat checks that files from versions that stored the
+// documents as JSON strings count as missing.
+func TestCacheIgnoresTextFormat(t *testing.T) {
+	cache := &Cache{Dir: t.TempDir()}
+	signingKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	identityKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	fp := fingerprintFromKey(&identityKey.PublicKey)
+	registerTestFingerprint(t, fp)
+	keyCert := buildTestKeyCert(t, fp, time.Now().Add(time.Hour), signingKey, identityKey)
+	for file, content := range map[string]any{
+		"consensus.json": map[string]any{
+			"text":        "network-status-version 3 microdesc\n",
+			"valid_until": time.Now().Add(3 * time.Hour),
+			"fresh_until": time.Now().Add(time.Hour),
+		},
+		"keycerts.json": []map[string]any{{"text": keyCert}},
+	} {
+		data, err := json.Marshal(content)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cache.Dir, file), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if text, ok := cache.LoadConsensus(); ok {
+		t.Errorf("LoadConsensus returned %q", text)
+	}
+	if !cache.NeedsRefresh() {
+		t.Error("NeedsRefresh returned false")
+	}
+	if certs, err := cache.LoadKeyCerts(); err == nil {
+		t.Errorf("LoadKeyCerts returned %d certificates", len(certs))
 	}
 }
 

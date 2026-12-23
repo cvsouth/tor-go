@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -283,11 +284,15 @@ func TestGuardsObeyPathConstraints(t *testing.T) {
 
 		sameNetwork := exit
 		sameNetwork.Address = n.relay(first).Address
+		n.relay(first).IPv6 = netip.MustParseAddr("2001:db8:1::1")
+		sameIPv6Network := exit
+		sameIPv6Network.IPv6 = netip.MustParseAddr("2001:db8:2::1")
 		n.relay(first).FamilyIDs = []string{"ed25519:x"}
 		sameFamily := exit
 		sameFamily.FamilyIDs = []string{"ed25519:x"}
 		for name, lastHop := range map[string]*directory.Relay{
-			"the guard itself": n.relay(first), "its /16": &sameNetwork, "its family": &sameFamily,
+			"the guard itself": n.relay(first), "its /16": &sameNetwork,
+			"its IPv6 /32": &sameIPv6Network, "its family": &sameFamily,
 		} {
 			if id, _ := n.connect(lastHop); id != second {
 				t.Errorf("last hop is %s: client connected to %x, want the second guard %x", name, id[:2], second[:2])
