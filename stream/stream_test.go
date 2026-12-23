@@ -8,6 +8,7 @@ import (
 	"errors"
 	"hash"
 	"io"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -178,8 +179,8 @@ func TestStreamReadWhenClosed(t *testing.T) {
 	}
 	s.closed.Store(true)
 	_, err := s.Read(make([]byte, 10))
-	if err != io.EOF {
-		t.Fatalf("expected io.EOF reading from closed stream, got %v", err)
+	if !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected net.ErrClosed reading from closed stream, got %v", err)
 	}
 }
 
@@ -867,9 +868,9 @@ func TestReadDrainsBufferedCellsBeforeDone(t *testing.T) {
 	}
 }
 
-func TestReadClosedStreamReturnsEOF(t *testing.T) {
-	// Verify that Read returns io.EOF (not a generic error) when the stream
-	// is closed, matching the io.Reader contract.
+func TestReadClosedStreamIsNotEOF(t *testing.T) {
+	// io.EOF would tell the caller that it has read everything, when it closed
+	// the stream before the end, for example because of a time limit.
 	s := &Stream{
 		ID:     1,
 		doneCh: make(chan struct{}),
@@ -878,8 +879,8 @@ func TestReadClosedStreamReturnsEOF(t *testing.T) {
 
 	buf := make([]byte, 10)
 	_, err := s.Read(buf)
-	if err != io.EOF {
-		t.Fatalf("expected io.EOF, got %v", err)
+	if !errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
+		t.Fatalf("expected net.ErrClosed, got %v", err)
 	}
 }
 
