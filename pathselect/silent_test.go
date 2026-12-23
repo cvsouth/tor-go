@@ -68,7 +68,7 @@ func (n *silentNet) run(d time.Duration) {
 // waitFor returns how long it takes until the client uses the guard.
 func (n *silentNet) waitFor(want [20]byte) time.Duration {
 	n.t.Helper()
-	for start := time.Now(); time.Since(start) < 24*time.Hour; time.Sleep(time.Second) {
+	for start := time.Now(); time.Since(start) < 2*time.Hour; time.Sleep(time.Second) {
 		if id, used := n.circuit(); used && id == want {
 			return time.Since(start)
 		}

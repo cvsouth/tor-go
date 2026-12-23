@@ -235,6 +235,26 @@ func TestStallingGuardIsLeft(t *testing.T) {
 	}
 }
 
+// TestSilenceIsNoticedBeforeTimeout checks that the guard has been blamed for a silent
+// link by the time that a circuit on the link fails, so that the next one can get
+// another guard.
+func TestSilenceIsNoticedBeforeTimeout(t *testing.T) {
+	testWithStallNet(t, func(t *testing.T, n *stallNet) {
+		built, err := n.cb.BuildCircuit(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.stall(func(string, time.Duration) bool { return true })
+		l, start := built.Circuit.Link, time.Now()
+		l.ExpectAnswer()
+		<-l.Silent()
+		if took := time.Since(start); took >= reusedLinkTimeout {
+			t.Errorf("the link counted as silent after %v, but the wait for a circuit ends after %v", took, reusedLinkTimeout)
+		}
+		_ = built.LinkCloser.Close()
+	})
+}
+
 // TestStallingConnection checks that the client stays with its first guard if the
 // client's own connection stalls once, and soon returns to it after an outage.
 func TestStallingConnection(t *testing.T) {
