@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/cvsouth/tor-go/circuit"
 	"github.com/cvsouth/tor-go/directory"
 )
 
@@ -186,7 +188,7 @@ func TestFetchFromAuthoritiesBadDocuments(t *testing.T) {
 			keyCerts:      []directory.KeyCert{{IdentityFingerprint: "A", SigningKeyDigest: "B"}},
 		}, nil
 	}
-	servers := directoryAuthorities(testLogger())
+	servers := unconnectedAuthorities()
 	if consensus, err := fetchNewerConsensus(servers, fetch, verifyConsensus, nil, cache, testLogger()); err == nil {
 		t.Fatalf("accepted an unsigned consensus: %+v", consensus)
 	}
@@ -244,6 +246,16 @@ func microdescTestConsensus(relays int) *directory.Consensus {
 
 func noServers() []dirServer { return nil }
 
+// unconnectedAuthorities returns the directory authorities for use with a function
+// that only pretends to fetch from them. They are not contacted.
+func unconnectedAuthorities() []dirServer {
+	servers := directoryAuthorities(testLogger())
+	for i := range servers {
+		servers[i].connect = func() (*circuit.Circuit, io.Closer, error) { return nil, nil, errors.New("not connected in tests") }
+	}
+	return servers
+}
+
 // TestFetchMissingMicrodescriptorsAsksUntilEnough verifies that an authority
 // that supplies only the relays of its choice does not decide the client's paths.
 func TestFetchMissingMicrodescriptorsAsksUntilEnough(t *testing.T) {
@@ -263,7 +275,7 @@ func TestFetchMissingMicrodescriptorsAsksUntilEnough(t *testing.T) {
 		}
 		return nil
 	}
-	if err := fetchMissingMicrodescriptors(fetch, noServers, directoryAuthorities(testLogger()), consensus, testLogger()); err != nil {
+	if err := fetchMissingMicrodescriptors(fetch, noServers, unconnectedAuthorities(), consensus, testLogger()); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 3 {
@@ -287,7 +299,7 @@ func TestFetchMissingMicrodescriptorsTooFew(t *testing.T) {
 			}
 			return nil
 		}
-		if err := fetchMissingMicrodescriptors(fetch, noServers, directoryAuthorities(testLogger()), consensus, testLogger()); err == nil {
+		if err := fetchMissingMicrodescriptors(fetch, noServers, unconnectedAuthorities(), consensus, testLogger()); err == nil {
 			t.Errorf("%d of 300 relays: expected an error", supply)
 		}
 		if calls != len(directory.DirAuthorities) {
@@ -306,7 +318,7 @@ func TestFetchMissingMicrodescriptorsAuthoritiesDown(t *testing.T) {
 	fetch := func(dirServer, []directory.Relay) error {
 		return errors.New("unreachable")
 	}
-	if err := fetchMissingMicrodescriptors(fetch, noServers, directoryAuthorities(testLogger()), consensus, testLogger()); err != nil {
+	if err := fetchMissingMicrodescriptors(fetch, noServers, unconnectedAuthorities(), consensus, testLogger()); err != nil {
 		t.Fatal(err)
 	}
 }
