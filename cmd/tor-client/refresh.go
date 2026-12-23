@@ -54,7 +54,7 @@ func refreshConsensus(
 		}
 		if err != nil && !connected {
 			next = timeOfDay().Add(minRefreshRetry)
-			cb.logger.Warn("cannot refresh the consensus without a network connection", "current_valid_until", current.ValidUntil)
+			cb.logger.Warn("cannot refresh the consensus without an IPv4 network connection", "current_valid_until", current.ValidUntil)
 			continue
 		}
 		if err != nil {

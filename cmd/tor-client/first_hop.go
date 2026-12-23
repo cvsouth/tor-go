@@ -12,8 +12,9 @@ import (
 
 // reusedLinkTimeout limits the wait for the guard to create a circuit on a link
 // that was open before. It is short because the link may have died unnoticed, and
-// the next attempt uses a new one.
-var reusedLinkTimeout = 10 * time.Second // Changed by tests
+// the next attempt uses a new one. But it is longer than it takes for the link to
+// count as silent, so that the next attempt is made after the guard was blamed for that.
+var reusedLinkTimeout = 12 * time.Second // Changed by tests
 
 // firstHop is a circuit that ends at the guard, before it is extended.
 type firstHop struct {

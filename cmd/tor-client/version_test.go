@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"runtime/debug"
@@ -50,5 +51,29 @@ func TestVersionFlag(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(home); err != nil || len(entries) != 0 {
 		t.Errorf("home directory has %d entries (%v), want none", len(entries), err)
+	}
+}
+
+// TestUnexpectedArgument verifies that the client does not start if it is given an
+// argument that it would ignore, such as a flag without its dash.
+func TestUnexpectedArgument(t *testing.T) {
+	const child = "TOR_CLIENT_TEST_ARGUMENTS"
+	if args := os.Getenv(child); args != "" {
+		os.Args = append([]string{"tor-client"}, strings.Fields(args)...)
+		main()
+		os.Exit(0)
+	}
+	// A client that ignores the argument ends here too, but with another status.
+	for _, args := range []string{"-version debug-log", "-socks-addr 192.0.2.1:0 version"} {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestUnexpectedArgument$")
+		cmd.Env = append(os.Environ(), child+"="+args, "HOME="+t.TempDir())
+		out, err := cmd.CombinedOutput()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 2 {
+			t.Errorf("%s: ended with %v, want exit status 2", args, err)
+		}
+		if got := string(out); !strings.Contains(got, "unexpected argument") || !strings.Contains(got, "-socks-addr address") {
+			t.Errorf("%s: printed %q, want the argument and the usage", args, got)
+		}
 	}
 }

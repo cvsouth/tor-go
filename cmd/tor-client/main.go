@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -33,6 +34,11 @@ func main() {
 	debugLog := flag.String("debug-log", "", "write a debug log to `file`. It names your guard and the other relays used, which can show which onion services you visited")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	if flag.NArg() > 0 { // Most likely a flag without its dash
+		fmt.Fprintf(os.Stderr, "unexpected argument: %s\n", flag.Arg(0))
+		flag.Usage()
+		os.Exit(2)
+	}
 	if *showVersion {
 		fmt.Printf("Daphne Tor Client %s\n", currentVersion())
 		return
@@ -54,7 +60,7 @@ func main() {
 	fmt.Println()
 
 	cache := &directory.Cache{Dir: cacheDir(logger)}
-	cb := &circuitBuilder{logger: logger}
+	cb := newCircuitBuilder(logger)
 	cb.guards.Dir, cb.guards.Logger = cache.Dir, logger // before bootstrap, which may build circuits
 	startUp(func() error { return bootstrap(consensusFromCache(cache), cb, cache) }, hasNetwork)
 
@@ -101,7 +107,32 @@ func setupLogging(debugLog string) (*slog.Logger, *os.File) {
 	}
 	fileHandler := slog.NewJSONHandler(logFile, logOptions(slog.LevelDebug, hideOwnAddress))
 	logger := slog.New(&multiHandler{handlers: []slog.Handler{fileHandler, stdoutHandler}})
+	keepPrivate(logFile, logger)
 	return logger, logFile
+}
+
+// keepPrivate makes sure that other users cannot read the debug log. They cannot if the
+// client has created the file, but one that was there before can have any mode. If the
+// client cannot change that, it warns the user.
+func keepPrivate(f *os.File, logger *slog.Logger) {
+	var info os.FileInfo
+	readable := func() bool {
+		var err error
+		info, err = f.Stat()
+		return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0044 != 0
+	}
+	if runtime.GOOS == "windows" || !readable() { // The mode says nothing about others on Windows
+		return
+	}
+	// A link such as /dev/stderr can lead to a file that others are meant to read.
+	if named, err := os.Lstat(f.Name()); err == nil && os.SameFile(named, info) {
+		_ = f.Chmod(info.Mode().Perm() & 0700)
+	}
+	if readable() {
+		logger.Warn("other users can read the debug log, which names your guard and the other relays used")
+		return
+	}
+	logger.Info("other users could read the debug log file, so its permissions were changed")
 }
 
 // bootstrapData holds all data fetched during bootstrap.
@@ -530,6 +561,12 @@ type circuitBuilder struct {
 	warnings    warnlimit.Limit
 
 	slowAttempt time.Duration // defaultSlowAttempt if 0
+}
+
+func newCircuitBuilder(logger *slog.Logger) *circuitBuilder {
+	cb := &circuitBuilder{logger: logger}
+	cb.links.OnSilent = func(relay link.Relay, opened time.Time) { cb.guards.Silent(relay.Identity, opened) }
+	return cb
 }
 
 func (cb *circuitBuilder) currentConsensus() *directory.Consensus {

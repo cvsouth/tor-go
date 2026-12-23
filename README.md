@@ -19,6 +19,8 @@ A complete Tor client implementation written in pure Go.
 
 ## Quick Start
 
+This needs Go 1.21 or newer, which downloads the version that the client is built with. Without Go, use a [release binary](#release-binaries).
+
 ```sh
 go run github.com/cvsouth/tor-go/cmd/tor-client@latest
 ```
@@ -41,7 +43,7 @@ Every [release](https://github.com/cvsouth/tor-go/releases/latest) has binaries 
 curl -fLO "https://github.com/cvsouth/tor-go/releases/latest/download/tor-client-linux-amd64{,.sigstore.json}"
 ```
 
-Then check with [cosign](https://github.com/sigstore/cosign) that this repository's release workflow built it from the `main` branch:
+Then check with [cosign](https://github.com/sigstore/cosign) (2.4.2 or newer) that this repository's release workflow built it from the `main` branch:
 
 ```sh
 cosign verify-blob tor-client-linux-amd64 \
@@ -51,7 +53,7 @@ cosign verify-blob tor-client-linux-amd64 \
 # Verified OK
 ```
 
-Or with the [GitHub CLI](https://cli.github.com), signed in to GitHub. It needs version 2.49 or newer, which some Linux distributions do not have yet:
+Or with the [GitHub CLI](https://cli.github.com), signed in to GitHub. It needs version 2.68 or newer, which some Linux distributions do not have yet:
 
 ```sh
 gh attestation verify tor-client-linux-amd64 --repo cvsouth/tor-go \
@@ -67,10 +69,10 @@ chmod +x tor-client-linux-amd64
 
 ## Using the proxy
 
-The client accepts SOCKS5 connections at `127.0.0.1:9050`, or at another loopback address with `-socks-addr`. Only applications that are set to use this proxy go through Tor. Many of those that have no such setting work with `torsocks`.
+The client accepts SOCKS5 connections at `127.0.0.1:9050`, or at another loopback address with `-socks-addr`. Everyone who uses the computer can connect there. Only applications that are set to use this proxy go through Tor. Many of those that have no such setting work with `torsocks`.
 
 - **Names:** Have the application send names to the proxy. With `curl --socks5`, curl looks them up itself, and your DNS server learns which sites you visit. `curl --socks5-hostname` does not do that.
-- **Isolation:** Connections with different SOCKS usernames or passwords never share a circuit. Any values will do, for example `curl --proxy socks5h://alice:1@127.0.0.1:9050`. About 10 minutes after the first use of a circuit, new connections move to another one, usually with another exit, even with the same username and password. Connections that are open stay where they are. For onion services, the 10 minutes start again with each new connection.
+- **Isolation:** Connections with different SOCKS usernames or passwords never share a circuit. Any values will do, for example `curl --proxy socks5h://alice:1@127.0.0.1:9050`. Connections without them can share one, even those of different people, and then come from the same address. About 10 minutes after the first use of a circuit, new connections move to another one, usually with another exit, even with the same username and password. Connections that are open stay where they are. For onion services, the 10 minutes start again with each new connection.
 - **Files:** The entry guards and the list of relays are kept in `~/.daphne/tor-cache`. Do not delete `guards.json` without need: the more guards a client uses, the more likely one of them is hostile.
 - **Debug log:** `-debug-log` writes one to a file. It names your guard and the other relays used, which can show which onion services you visited, so do not publish it.
 
@@ -87,7 +89,7 @@ Tor hides where a connection comes from, not what an application says about you.
 ## Using the packages
 
 ```sh
-go get github.com/cvsouth/tor-go
+go get github.com/cvsouth/tor-go/socks
 ```
 
 The [example in package `socks`](socks/example_test.go) is a complete program that fetches a page through Tor. Start from it: the packages are building blocks, and some protections exist only if a program puts them together as the example does.

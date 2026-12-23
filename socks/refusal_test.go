@@ -1,0 +1,59 @@
+package socks
+
+import (
+	"bytes"
+	"log/slog"
+	"strings"
+	"testing"
+)
+
+// The user has to see why the server refuses what an application asks for, since the
+// application often cannot tell. The log must not show what that was, nor fill up.
+func TestRefusalsAreLogged(t *testing.T) {
+	hello := "\x05\x01\x00"
+	request := func(cmd byte, address string) string {
+		return hello + string([]byte{5, cmd, 0}) + address + "\x00\x50"
+	}
+	for _, tt := range []struct {
+		name, request string
+		want          refusal // empty if there is nothing that the user could change
+	}{
+		{"HTTP proxy", "GET http://secret.example/ HTTP/1.1\r\n\r\n", errHTTP},
+		{"HTTPS over an HTTP proxy", "CONNECT secret.example:443 HTTP/1.1\r\n\r\n", errHTTP},
+		{"SOCKS4", "\x04\x01\x00\x50\x00\x00\x00\x01\x00secret.example\x00", errSOCKS4},
+		{"TLS", "\x16\x03\x01secret", errProtocol},
+		{"GSSAPI only", "\x05\x01\x01", errNoMethod},
+		{"later version in the request", hello + "\x06\x01\x00\x01", errProtocol},
+		{"unknown type of address", hello + "\x05\x01\x00\x02secret", errProtocol},
+		{"UDP", request(0x03, name("secret.example")), errCommand},
+		{"private address", request(cmdConnect, "\x01\xc0\xa8\x00\x01"), errInternalHost},
+		{"local name", request(cmdConnect, name("secret.localhost")), errInternalHost},
+		{"bad name", request(cmdConnect, name("secret example")), errBadHost},
+		{"no name", request(cmdConnect, name("")), errBadHost},
+		{"lookup of a local name", request(cmdResolve, name("secret.local")), errInternalHost},
+		{"lookup of a .onion name", request(cmdResolve, name("secret.onion")), errOnionLookup},
+		{"connection without a request", "", ""},
+		{"request that ends early", hello + "\x05\x01\x00\x01\xc0", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var log bytes.Buffer
+			s := &Server{Logger: slog.New(slog.NewTextHandler(&log, nil))}
+			for range 3 {
+				s.handleConn(fuzzConn{in: strings.NewReader(tt.request)})
+			}
+			got := log.String()
+			if tt.want == "" {
+				if got != "" {
+					t.Errorf("logged:\n%s", got)
+				}
+				return
+			}
+			if strings.Count(got, "\n") != 1 || !strings.Contains(got, "level=WARN") || !strings.Contains(got, string(tt.want)) {
+				t.Errorf("logged:\n%s\nwant one warning: %s", got, tt.want)
+			}
+			if strings.Contains(got, "secret") || strings.Contains(got, "192.168") {
+				t.Errorf("the log shows what was asked for:\n%s", got)
+			}
+		})
+	}
+}

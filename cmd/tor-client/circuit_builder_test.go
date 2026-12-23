@@ -260,11 +260,13 @@ func (r *loopbackRelay) circuitBuilder() *circuitBuilder {
 	}
 	guard := relay("127.0.0.1", uint16(r.ln.Addr().(*net.TCPAddr).Port), r.identity, directory.RelayFlags{Guard: true})
 	guard.Ed25519ID = [32]byte(r.edID)
-	return &circuitBuilder{logger: testLogger(), consensus: &directory.Consensus{ValidUntil: time.Now().Add(time.Hour), Relays: []directory.Relay{
+	cb := newCircuitBuilder(testLogger())
+	cb.consensus = &directory.Consensus{ValidUntil: time.Now().Add(time.Hour), Relays: []directory.Relay{
 		guard,
 		relay("10.1.0.1", 9001, [20]byte{1}, directory.RelayFlags{}),
 		relay("10.2.0.1", 9001, [20]byte{2}, directory.RelayFlags{Exit: true}),
-	}}}
+	}}
+	return cb
 }
 
 // serve handles one connection until the client closes it.
