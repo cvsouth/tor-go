@@ -3,6 +3,8 @@ package directory
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
+	"compress/zlib"
 	"errors"
 	"io"
 	"strings"
@@ -441,5 +443,53 @@ func TestReadHTTPResponseUnboundedHeaders(t *testing.T) {
 				t.Fatalf("read %d bytes of headers", read)
 			}
 		})
+	}
+}
+
+func TestHTTPRequestHost(t *testing.T) {
+	for addr, host := range map[string]string{
+		"192.0.2.1:9001":     "192.0.2.1:9001",
+		"192.0.2.1:80":       "192.0.2.1",
+		"192.0.2.1:8080":     "192.0.2.1:8080",
+		"[2001:db8::80]:443": "[2001:db8::80]:443",
+		"[2001:db8::80]:80":  "[2001:db8::80]",
+	} {
+		want := "GET /test HTTP/1.0\r\nHost: " + host + "\r\n\r\n"
+		if got := string(httpRequest("/test", addr, true)); got != want {
+			t.Errorf("request to %s is %q, want %q", addr, got, want)
+		}
+	}
+}
+
+func TestReadHTTPResponseCompressed(t *testing.T) {
+	text := strings.Repeat("compressed text ", 1000)
+	compress := func(w io.WriteCloser, buf *bytes.Buffer) string {
+		_, _ = io.WriteString(w, text)
+		_ = w.Close()
+		return buf.String()
+	}
+	var z, g bytes.Buffer
+	deflated, gzipped := compress(zlib.NewWriter(&z), &z), compress(gzip.NewWriter(&g), &g)
+	for _, tc := range []struct {
+		name, encoding, body string
+		limit                int
+		ok                   bool
+	}{
+		{"deflate", "deflate", deflated, len(text), true},
+		{"gzip", "gzip", gzipped, len(text), true},
+		{"identity", "identity", text, len(text), true},
+		{"unknown encoding", "x-zstd", text, len(text), false},
+		{"not compressed", "deflate", text, len(text), false},
+		{"cut off", "deflate", deflated[:len(deflated)-1], len(text), false},
+		{"longer than the limit", "deflate", deflated, len(text) - 1, false},
+	} {
+		raw := "HTTP/1.0 200 OK\r\nContent-Encoding: " + tc.encoding + "\r\n\r\n" + tc.body
+		body, err := readHTTPResponse(httpReader(raw), "/test", tc.limit)
+		if tc.ok && (err != nil || string(body) != text) {
+			t.Errorf("%s: got %d bytes, error %v", tc.name, len(body), err)
+		}
+		if !tc.ok && err == nil {
+			t.Errorf("%s: got %d bytes, want an error", tc.name, len(body))
+		}
 	}
 }
