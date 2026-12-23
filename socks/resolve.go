@@ -1,6 +1,7 @@
 package socks
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -32,8 +33,8 @@ func (s *Server) handleResolve(conn net.Conn, req circpool.Request) {
 
 	var addr netip.Addr
 	gone, stopWatching := watch(conn)
-	reply, err := s.tryCircuits(gone, req, func(circ *circuit.Circuit) error {
-		addrs, err := stream.Resolve(circ, req.Host)
+	reply, err := s.tryCircuits(gone, req, func(ctx context.Context, circ *circuit.Circuit) error {
+		addrs, err := stream.ResolveContext(ctx, circ, req.Host)
 		if err != nil {
 			return err
 		}

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cvsouth/tor-go/circuit"
 	"github.com/cvsouth/tor-go/directory"
 	"github.com/cvsouth/tor-go/stream"
 )
@@ -140,8 +141,7 @@ func (c *Client) connectStream(address string, port uint16, isolation string) (i
 		}
 		c.logger.Debug("opening stream to onion service", "port", port)
 		s, err := within(ctx, func() (*stream.Stream, error) {
-			// Per rend-spec-v3 the address is left empty: services look only at the port.
-			return stream.Begin(circ.built.Circuit, fmt.Sprintf(":%d", port))
+			return beginStream(ctx, circ.built.Circuit, port, retried)
 		}, func(s *stream.Stream) { _ = s.Close() })
 		if err == nil {
 			return &onionStream{Stream: s, release: func(ended bool) { c.release(circ, !ended) }}, nil
@@ -158,6 +158,19 @@ func (c *Client) connectStream(address string, port uint16, isolation string) (i
 			return nil, fmt.Errorf("stream begin: %w", err)
 		}
 	}
+}
+
+// beginStream opens a stream on the circuit to a service. The circuit may be dead
+// without a sign of it, so the first attempt ends in time for another one. That one waits
+// for as long as ctx allows, as C Tor does: the server behind the service may be slow.
+func beginStream(ctx context.Context, circ *circuit.Circuit, port uint16, retried bool) (*stream.Stream, error) {
+	if !retried {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, beginTimeout)
+		defer cancel()
+	}
+	// Per rend-spec-v3 the address is left empty: services look only at the port.
+	return stream.BeginContext(ctx, circ, fmt.Sprintf(":%d", port))
 }
 
 // circuit returns the circuit to a service for one more stream, which counts as

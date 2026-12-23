@@ -283,8 +283,8 @@ func TestConnectOnionService(t *testing.T) {
 		t.Fatalf("read %q, %v; want the service's echo", buf, err)
 	}
 
-	// The BEGIN message: no address, the port, and no flags set.
-	if len(network.begins) != 1 || string(network.begins[0]) != ":80\x00\x00\x00\x00\x00" {
+	// The BEGIN message: no address, the port, and no flags.
+	if len(network.begins) != 1 || string(network.begins[0]) != ":80\x00" {
 		t.Errorf("BEGIN messages %q, want one for %q", network.begins, ":80")
 	}
 	// The introduction: cookie(20) | no extensions | ntor key type and length |

@@ -57,6 +57,9 @@ func TestRelayAllowsPort(t *testing.T) {
 	}
 
 	unknown := Relay{Flags: RelayFlags{Exit: true}}
+	if unknown.AllowsIPv6Port(443) {
+		t.Error("a relay whose policy for IPv6 is not known should allow no ports there")
+	}
 	if !unknown.AllowsPort(80) || !unknown.AllowsPort(443) || unknown.AllowsPort(22) {
 		t.Error("with only the Exit flag known, a relay should allow the web ports and nothing else")
 	}

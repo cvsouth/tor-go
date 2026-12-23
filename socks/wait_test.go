@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -28,10 +29,12 @@ func (n *slowNetwork) Build() (*circuit.Circuit, io.Closer, error) {
 	return n.fakeNetwork.Build()
 }
 
-// TestWaitForCircuit checks how long a request waits: long enough for a guard that does
-// not answer for a minute, but not longer if it is the destination that does not work.
-func TestWaitForCircuit(t *testing.T) {
+// TestWaitTimes checks how long a request waits: long enough for a guard that does not
+// answer for a minute, and for a destination that is slow to answer, but not as long if
+// it is clear that the destination does not work.
+func TestWaitTimes(t *testing.T) {
 	const s, never = time.Second, 24 * time.Hour
+	const getTimeout = 90 * s // the default of circpool.PoolConfig
 	for _, tt := range []struct {
 		name     string
 		circuits [2]time.Duration // how long the first one takes, and each of the others
@@ -42,12 +45,16 @@ func TestWaitForCircuit(t *testing.T) {
 	}{
 		{"guard stalls", [2]time.Duration{70 * s, 70 * s}, [2]int{0, 0}, never, 70 * s, ""},
 		{"guard stalls, then a circuit dies", [2]time.Duration{70 * s, 5 * s}, [2]int{destroyCircuit, 0}, never, 75 * s, ""},
-		{"no circuits at all", [2]time.Duration{never, never}, [2]int{0, 0}, never, circuitWindow, "builds in progress"},
+		{"no circuits at all", [2]time.Duration{never, never}, [2]int{0, 0}, never, getTimeout, "builds in progress"},
 		{"exit refuses, and no other circuit", [2]time.Duration{0, never}, [2]int{endReasonExitPolicy, 0}, never, otherExitWait, "reason=4"},
-		{"circuit dies, and no other", [2]time.Duration{0, never}, [2]int{destroyCircuit, 0}, never, circuitWindow, "builds in progress"},
-		{"exits do not answer", [2]time.Duration{0, 0}, [2]int{noAnswer, noAnswer}, never, 60 * s, "timeout"},
-		{"guard stalls, exits do not answer", [2]time.Duration{80 * s, 80 * s}, [2]int{noAnswer, noAnswer}, never, 110 * s, "timeout"},
+		{"circuit dies, and no other", [2]time.Duration{0, never}, [2]int{destroyCircuit, 0}, never, getTimeout, "builds in progress"},
+		{"exit does not answer", [2]time.Duration{0, 0}, [2]int{noAnswer, 0}, never, 10 * s, ""},
+		{"destination is slow", [2]time.Duration{0, 0}, [2]int{answerLate, answerLate}, never, (10+10)*s + lateAnswer, ""},
+		{"exit fails, destination is slow", [2]time.Duration{0, 0}, [2]int{endReasonResolveFailed, answerLate}, never, (10+10)*s + lateAnswer, ""},
+		{"exits do not answer", [2]time.Duration{0, 0}, [2]int{noAnswer, noAnswer}, never, (10 + 10 + 6*15) * s, "no answer"},
+		{"guard stalls, exits do not answer", [2]time.Duration{80 * s, 80 * s}, [2]int{noAnswer, noAnswer}, never, requestWindow - 10*s, "no answer"},
 		{"application gives up", [2]time.Duration{never, never}, [2]int{0, 0}, 5 * s, 5 * s, errAppGone.Error()},
+		{"application gives up on an exit", [2]time.Duration{0, 0}, [2]int{noAnswer, noAnswer}, 5 * s, 5 * s, errAppGone.Error()},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -76,6 +83,73 @@ func TestWaitForCircuit(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestGoneApplicationKeepsCircuit checks that a circuit is not given up because an
+// application did not wait for the answer.
+func TestGoneApplicationKeepsCircuit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newFakeNetwork(func(_ int, target string) int {
+			if target == "slow.example:80" {
+				return noAnswer
+			}
+			return 0
+		})
+		pool := circpool.NewPool(n, circpool.PoolConfig{Size: 1})
+		defer pool.Close()
+		server := &Server{Assigner: circpool.NewAssigner(pool)}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _, _ = server.openStream(ctx, circpool.Request{Host: "slow.example", Port: 80}, "slow.example:80")
+		if _, _, err := server.openStream(context.Background(), circpool.Request{Host: "b.example", Port: 80}, "b.example:80"); err != nil {
+			t.Fatal(err)
+		}
+		if slow, other := n.exits("slow.example:80"), n.exits("b.example:80"); !slices.Equal(slow, other) {
+			t.Errorf("exits asked: %v, then %v; want the same", slow, other)
+		}
+	})
+}
+
+// TestSlowDestinationWithoutAssigner checks that a program with only one circuit can
+// reach a destination that takes longer to answer than the first try with an Assigner.
+func TestSlowDestinationWithoutAssigner(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newFakeNetwork(func(int, string) int { return answerLate })
+		circ, _, _ := n.Build()
+		defer func() { _ = circ.Destroy() }()
+		server := &Server{GetCirc: func(string) (*circuit.Circuit, error) { return circ, nil }}
+		if _, _, err := server.openStream(context.Background(), circpool.Request{Host: "a.example", Port: 80}, "a.example:80"); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// TestResolveGoesOnWithoutAnswer checks that RESOLVE has the same times as CONNECT.
+func TestResolveGoesOnWithoutAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newFakeNetwork(nil)
+		n.resolve = func(exit int, _ string) []byte {
+			if exit == 1 {
+				return nil
+			}
+			return resolved("192.0.2.1")
+		}
+		pool := circpool.NewPool(n, circpool.PoolConfig{Size: 1})
+		defer pool.Close()
+		server := &Server{Assigner: circpool.NewAssigner(pool), Logger: slog.New(slog.DiscardHandler)}
+		app, conn := net.Pipe()
+		go server.handleResolve(conn, circpool.Request{Host: "a.example"})
+
+		start := time.Now()
+		reply := make([]byte, 10)
+		if _, err := io.ReadFull(app, reply); err != nil || reply[1] != replySuccess {
+			t.Errorf("reply % x, %v", reply, err)
+		}
+		if took := time.Since(start); took != 10*time.Second {
+			t.Errorf("took %v, want 10s", took)
+		}
+		_ = app.Close()
+	})
 }
 
 // TestWaitReady verifies that all requests wait until the server is ready, which can

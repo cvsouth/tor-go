@@ -547,6 +547,7 @@ func (pb *poolBuilder) BuildExit(port uint16) (*circuit.Circuit, io.Closer, func
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	built.Circuit.ExitAllowsIPv6 = exit.AllowsIPv6Port
 	built.Circuit.StartReadLoop()
 	return built.Circuit, built.LinkCloser, exit.AllowsPort, nil
 }

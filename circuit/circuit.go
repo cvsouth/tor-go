@@ -107,6 +107,12 @@ type Circuit struct {
 	// others stands out.
 	ExtendByEd25519ID bool
 
+	// ExitAllowsIPv6 reports whether the last relay's exit policy allows a port at IPv6
+	// addresses. stream.Begin lets the relay use one for a host name only if it does,
+	// as C Tor does. Set it to AllowsIPv6Port of the directory.Relay before use. While
+	// it is nil the answer is taken to be yes, which is right for most exits.
+	ExitAllowsIPv6 func(port uint16) bool
+
 	// Stream dispatch table
 	streams         map[uint16]*StreamReceiver
 	nextStreamID    uint16 // where OpenStream starts looking for a free ID; guarded by streamsMu
