@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -47,21 +48,27 @@ func startUp(try func() error, online func() bool) {
 			wait = retry
 		}
 		fmt.Print(hideRelays(notReady(err, offline, wait)))
-		waitForChange(wait, func() bool { return offline && online() })
+		waitForChange(context.Background(), wait, func() bool { return offline && online() })
 	}
 }
 
-// waitForChange waits for the given time, or until changed returns true, the clock
-// is set or the computer has been suspended.
-func waitForChange(wait time.Duration, changed func() bool) {
+// waitForChange waits until changed returns true, and reports whether it did. It gives
+// up after the given time, if the clock is set, if the computer has been suspended, or
+// if ctx is done.
+func waitForChange(ctx context.Context, wait time.Duration, changed func() bool) bool {
 	watch := watchClock()
-	for {
+	for !changed() {
 		left := wait - time.Since(watch.start)
-		if left <= 0 || watch.jump().Abs() >= clockJump || changed() {
-			return
+		if left <= 0 || watch.jump().Abs() >= clockJump {
+			return false
 		}
-		time.Sleep(min(left, changeCheckInterval))
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(min(left, changeCheckInterval)):
+		}
 	}
+	return true
 }
 
 // timeOfDay reads the clock. The result has no monotonic reading, so the difference

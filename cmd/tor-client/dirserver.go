@@ -140,16 +140,15 @@ func directoryCaches(cb *circuitBuilder, n int) []dirServer {
 	if consensus == nil || !consensus.ReasonablyLive() {
 		return nil
 	}
+	if _, err := pathselect.SelectDirCache(consensus); err != nil {
+		cb.logger.Warn("cannot use directory caches", "error", err)
+		return nil
+	}
 	var servers []dirServer
 	for range n {
-		relay, err := pathselect.SelectDirCache(consensus)
-		if err != nil {
-			cb.logger.Warn("cannot use directory caches", "error", err)
-			return nil
-		}
-		servers = append(servers, dirServer{name: "cache " + relay.Nickname, oneRequest: true, connect: func() (*circuit.Circuit, io.Closer, error) {
-			built, _, err := cb.buildOrdinaryCircuit(buildFailures, func(*directory.Consensus) (*directory.Relay, error) {
-				return relay, nil
+		servers = append(servers, dirServer{name: "cache", oneRequest: true, connect: func() (*circuit.Circuit, io.Closer, error) {
+			built, _, err := cb.buildOrdinaryCircuit(buildFailures, func(consensus *directory.Consensus, guard *directory.Relay) (*directory.Relay, error) {
+				return pathselect.SelectDirCache(consensus, guard)
 			})
 			if err != nil {
 				return nil, nil, err
