@@ -74,8 +74,9 @@ func (n *guardNet) connect(lastHop *directory.Relay) (id [20]byte, used bool) {
 		n.tried = append(n.tried, relay.Identity)
 	}
 	if !n.works(relay.Identity) {
+		began := time.Now()
 		time.Sleep(n.timeout)
-		n.guards.Failed(relay.Identity)
+		n.guards.Failed(relay.Identity, began)
 		return relay.Identity, false
 	}
 	return relay.Identity, n.guards.Succeeded(relay.Identity)
@@ -490,6 +491,35 @@ func TestGuardsConcurrentUse(t *testing.T) {
 	if used != 2 {
 		t.Errorf("client used %d guards, want the first two", used)
 	}
+}
+
+// TestGuardsCountOneFailure is about circuits that were begun at the same time. They
+// wait for the same connection, so its failure must not count for each of them.
+func TestGuardsCountOneFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newGuardNet(t, 300)
+		first, _ := n.connect(&exit)
+		second := n.sampled()[1]
+		n.guards.Succeeded(second) // The network is up, so failures add up
+
+		began := time.Now()
+		time.Sleep(10 * time.Second)
+		n.guards.Failed(first, began)
+		g := n.guards.find(first)
+		delay := g.retryDelay
+		time.Sleep(time.Second)
+		for range 20 {
+			n.guards.Failed(first, began)
+		}
+		if g.retryDelay != delay || time.Since(g.failedAt) != time.Second {
+			t.Errorf("after 20 more reports of one failure: retry after %v, failed %v ago; want %v and 1s", g.retryDelay, time.Since(g.failedAt), delay)
+		}
+
+		n.guards.Failed(first, time.Now())
+		if time.Since(g.failedAt) != 0 {
+			t.Error("the failure of a new attempt was not counted")
+		}
+	})
 }
 
 func TestGuardsSampleSize(t *testing.T) {

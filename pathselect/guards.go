@@ -167,12 +167,13 @@ func (s *Guards) candidates(lastHop *directory.Relay, now time.Time) []*guard {
 }
 
 // Failed reports that a connection to the guard could not be made, or that it did
-// not create a circuit.
-func (s *Guards) Failed(identity [20]byte) {
+// not create a circuit. The attempt began at the given time: attempts at the same
+// time fail for the same reason, so only the first of these failures counts.
+func (s *Guards) Failed(identity [20]byte, began time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g := s.find(identity)
-	if g == nil {
+	if g == nil || began.Before(g.failedAt) {
 		return
 	}
 	now := time.Now()

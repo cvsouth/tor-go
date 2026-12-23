@@ -198,7 +198,7 @@ func CurrentTimePeriod() int64 {
 // needed for the onion service protocol.
 type BuiltCircuit struct {
 	Circuit    *circuit.Circuit
-	LinkCloser io.Closer             // Closes the underlying TLS link
+	LinkCloser io.Closer             // Ends this circuit, but not others on the same link
 	LastHop    *descriptor.RelayInfo // Info about the last relay in the circuit
 }
 
@@ -554,7 +554,7 @@ func initOnionHop(keys *RendezvousKeys) (*circuit.Hop, error) {
 	), nil
 }
 
-// onionStream wraps a stream.Stream and closes the underlying link on Close.
+// onionStream wraps a stream.Stream and ends its circuit on Close.
 type onionStream struct {
 	*stream.Stream
 	linkCloser io.Closer

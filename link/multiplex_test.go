@@ -1,6 +1,7 @@
 package link
 
 import (
+	"encoding/binary"
 	"runtime"
 	"sync"
 	"testing"
@@ -394,49 +395,63 @@ func TestNoGoroutineLeaksLinkLevel(t *testing.T) {
 	t.Fatalf("goroutine leak: baseline=%d, final=%d (delta=%d)", baseline, final, final-baseline)
 }
 
-// TestBackpressureLinkToCircuitToStream verifies that when a circuit's channel is full,
-// the link read loop blocks on the send (backpressure) rather than dropping cells.
-// Once the channel is drained, delivery resumes normally.
-func TestBackpressureLinkToCircuitToStream(t *testing.T) {
+// TestFullQueueClosesOnlyItsCircuit verifies that a circuit that nobody reads does
+// not hold up the others on the link. Its queue takes all that a relay may send
+// without a SENDME, and more than that closes the circuit.
+func TestFullQueueClosesOnlyItsCircuit(t *testing.T) {
 	l, pw := pipeLink(t)
-
-	cr, err := l.RegisterCircuit(0x80000001)
+	stuck, err := l.RegisterCircuit(0x80000001)
 	if err != nil {
-		t.Fatalf("RegisterCircuit: %v", err)
+		t.Fatalf("RegisterCircuit(1): %v", err)
 	}
-
+	other, err := l.RegisterCircuit(0x80000002)
+	if err != nil {
+		t.Fatalf("RegisterCircuit(2): %v", err)
+	}
 	l.StartReadLoop()
 
-	// The CircuitReceiver channel has capacity 32.
-	// Fill it with 32 cells, then send one more that should block.
-	const chanCap = 32
-	const expectedCells = chanCap + 5
-
-	// Write all cells from a goroutine.
-	writerDone := make(chan struct{})
-	go func() {
-		defer close(writerDone)
-		for i := 0; i < expectedCells; i++ {
-			c := cell.NewFixedCell(0x80000001, cell.CmdRelay)
-			c.Payload()[0] = byte(i)
-			writeCells(pw, c)
+	// send returns once the read loop has handled the cells for the stuck circuit.
+	send := func(first, n int) {
+		t.Helper()
+		go func() {
+			for i := first; i < first+n; i++ {
+				c := cell.NewFixedCell(0x80000001, cell.CmdRelay)
+				binary.BigEndian.PutUint32(c.Payload(), uint32(i))
+				writeCells(pw, c)
+			}
+			writeCells(pw, cell.NewFixedCell(0x80000002, cell.CmdRelay))
+		}()
+		select {
+		case <-other.Cells:
+		case <-time.After(10 * time.Second):
+			t.Fatal("a circuit that is not read blocks the others")
 		}
-		_ = pw.Close()
-	}()
-
-	// Drain all cells. The read loop applies backpressure when the channel is
-	// full and resumes delivery once space is available.
-	received := drainCircuitCells(t, cr, l.done, expectedCells)
-	if received != expectedCells {
-		t.Fatalf("received %d cells, want %d (backpressure dropped cells)", received, expectedCells)
 	}
 
-	// Wait for writer to finish.
+	send(0, 1000+2*200) // A full window, and the start and end of 200 streams
+	for i := range 700 {
+		c, err := stuck.ReadCell()
+		if err != nil || binary.BigEndian.Uint32(c.Payload()) != uint32(i) {
+			t.Fatalf("cell %d: got %v, %v", i, c, err)
+		}
+	}
+	send(1400, 700)
 	select {
-	case <-writerDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("writer did not finish")
+	case <-stuck.Done:
+		t.Fatal("circuit was closed although the relay kept to the window")
+	default:
 	}
+
+	send(2100, circuitQueueLen)
+	select {
+	case <-stuck.Done:
+	default:
+		t.Error("circuit goes on after the relay sent more than its queue holds")
+	}
+	if _, err := stuck.ReadCell(); err == nil {
+		t.Error("circuit returns cells although some were dropped")
+	}
+	send(0, 10) // Now for an unknown circuit
 }
 
 // TestConcurrentCircuitRegistrationDuringReadLoop verifies that circuits can be

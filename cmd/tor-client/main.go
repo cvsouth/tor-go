@@ -399,6 +399,7 @@ type circuitBuilder struct {
 	consensus   *directory.Consensus // replaced by refreshConsensus, so read it with currentConsensus
 	logger      *slog.Logger
 	guards      pathselect.Guards
+	links       link.Links // to the guards
 }
 
 func (cb *circuitBuilder) currentConsensus() *directory.Consensus {
@@ -438,32 +439,20 @@ func (cb *circuitBuilder) tryBuildCircuit(target *descriptor.RelayInfo) (*onion.
 	}
 	guard, middle := &path.Guard, &path.Middle
 
-	// Connect to guard, and make sure that it is the guard.
-	l, err := link.HandshakeWithPinning(fmt.Sprintf("%s:%d", guard.Address, guard.ORPort), guard.Ed25519ID[:], cb.logger)
+	c, err := cb.createFirstHop(guard)
 	if err != nil {
-		cb.guards.Failed(guard.Identity)
-		return nil, fmt.Errorf("guard handshake: %w", err)
-	}
-
-	l.StartReadLoop()
-
-	guardInfo := relayInfoFromConsensus(guard)
-	c, err := circuit.Create(l, guardInfo, cb.logger)
-	if err != nil {
-		cb.guards.Failed(guard.Identity)
-		_ = l.Close()
-		return nil, fmt.Errorf("circuit create: %w", err)
+		return nil, err
 	}
 	// Only the first hop says anything about the guard. The other relays can fail too.
 	if !cb.guards.Succeeded(guard.Identity) {
-		_ = l.Close()
+		_ = c.Close()
 		return nil, errors.New("a guard that was used before may work again")
 	}
 
 	// Extend to middle.
 	middleInfo := relayInfoFromConsensus(middle)
 	if err := c.Extend(middleInfo, cb.logger); err != nil {
-		_ = l.Close()
+		_ = c.Close()
 		return nil, fmt.Errorf("extend to middle: %w", err)
 	}
 
@@ -475,15 +464,15 @@ func (cb *circuitBuilder) tryBuildCircuit(target *descriptor.RelayInfo) (*onion.
 		lastHopInfo = relayInfoFromConsensus(&path.Exit)
 	}
 	if err := c.Extend(lastHopInfo, cb.logger); err != nil {
-		_ = l.Close()
+		_ = c.Close()
 		return nil, fmt.Errorf("extend to last hop: %w", err)
 	}
 
 	cb.logger.Info("onion circuit built", "circID", fmt.Sprintf("0x%08x", c.ID))
 
 	return &onion.BuiltCircuit{
-		Circuit:    c,
-		LinkCloser: l,
+		Circuit:    c.Circuit,
+		LinkCloser: c,
 		LastHop:    lastHopInfo,
 	}, nil
 }
