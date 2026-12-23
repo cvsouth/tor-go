@@ -428,7 +428,7 @@ func (s *Guards) fill(consensus *directory.Consensus, listed map[relayID]*direct
 
 // conflict reports whether two relays must not be on the same path.
 func conflict(a, b *directory.Relay) bool {
-	return a.Identity == b.Identity || subnet16(a.Address) == subnet16(b.Address) || a.SameFamily(b)
+	return a.Identity == b.Identity || sameNetwork(a, b) || a.SameFamily(b)
 }
 
 // randomPast returns a random time up to limit before now.
