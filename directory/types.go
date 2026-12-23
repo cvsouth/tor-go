@@ -1,6 +1,12 @@
 package directory
 
-import "time"
+import (
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
 
 // Consensus represents a parsed Tor microdescriptor consensus.
 type Consensus struct {
@@ -29,17 +35,72 @@ type Relay struct {
 	Ed25519ID    [32]byte
 	HasNtorKey   bool
 	HasEd25519   bool
+	Family       []string // Relays it claims as family, as "$" and an upper-case hex identity
+	FamilyIDs    []string // Families it has proved to belong to
+	ExitPolicy   string   // Port summary such as "accept 80,443"; empty until known
+}
+
+// SameFamily reports whether two relays are in the same family, meaning that one
+// operator runs both, so they must not share a path. A family ID proves this. A
+// family list does not, so it only counts if each relay lists the other.
+func (r *Relay) SameFamily(other *Relay) bool {
+	for _, id := range r.FamilyIDs {
+		if slices.Contains(other.FamilyIDs, id) {
+			return true
+		}
+	}
+	return r.listsAsFamily(other) && other.listsAsFamily(r)
+}
+
+func (r *Relay) listsAsFamily(other *Relay) bool {
+	return len(r.Family) > 0 && slices.Contains(r.Family, fmt.Sprintf("$%X", other.Identity))
+}
+
+// AllowsPort reports whether the relay's exit policy allows the port at most
+// addresses. The relay may still refuse a particular address.
+func (r *Relay) AllowsPort(port uint16) bool {
+	if r.ExitPolicy == "" {
+		// All that is known is the Exit flag, which takes both web ports.
+		return r.Flags.Exit && (port == 80 || port == 443)
+	}
+	action, ports, _ := strings.Cut(r.ExitPolicy, " ")
+	listed, ok := portListContains(ports, port)
+	return ok && (action == "accept" && listed || action == "reject" && !listed)
+}
+
+// portListContains looks up a port in a list such as "80,443,6660-6669". It
+// returns ok = false if the list is malformed.
+func portListContains(list string, port uint16) (found, ok bool) {
+	for item := range strings.SplitSeq(list, ",") {
+		first, last, isRange := strings.Cut(item, "-")
+		if !isRange {
+			last = first
+		}
+		low, err := strconv.ParseUint(first, 10, 16)
+		if err != nil {
+			return false, false
+		}
+		high, err := strconv.ParseUint(last, 10, 16)
+		if err != nil {
+			return false, false
+		}
+		if uint64(port) >= low && uint64(port) <= high {
+			found = true
+		}
+	}
+	return found, true
 }
 
 // RelayFlags represents the flags assigned to a relay in the consensus.
 type RelayFlags struct {
-	Authority bool
-	BadExit   bool
-	Exit      bool
-	Fast      bool
-	Guard     bool
-	HSDir     bool
-	Running   bool
-	Stable    bool
-	Valid     bool
+	Authority     bool
+	BadExit       bool
+	Exit          bool
+	Fast          bool
+	Guard         bool
+	HSDir         bool
+	NoEdConsensus bool // The authorities do not agree on its Ed25519 identity
+	Running       bool
+	Stable        bool
+	Valid         bool
 }
