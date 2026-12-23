@@ -18,6 +18,12 @@ func FuzzParseDescriptor(f *testing.F) {
 	// Seed: malformed lines
 	f.Add("router\nfingerprint ZZZZ\nntor-onion-key !!!\n")
 
+	// Seeds: fields outside the signed bytes, and markers in the wrong order
+	f.Add(validDesc + unsignedFields)
+	for _, text := range misorderedDescriptors(f) {
+		f.Add(text)
+	}
+
 	f.Fuzz(func(t *testing.T, text string) {
 		// Must not panic on any input.
 		_, _ = ParseDescriptor(text)
