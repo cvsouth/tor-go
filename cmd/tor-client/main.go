@@ -78,9 +78,10 @@ type bootstrapData struct {
 	keyCerts      []directory.KeyCert
 }
 
-// bootstrap gives the circuit builder a live consensus with enough
-// microdescriptors to build circuits. It starts from the given one, which comes
-// from the cache and may be nil or expired. What is missing is fetched: from
+// bootstrap gives the circuit builder a consensus with enough microdescriptors to
+// build circuits. It is valid now, unless the directories have no such consensus,
+// or the clock is wrong. bootstrap starts from the given one, which comes from the
+// cache and may be nil or expired. What is missing is fetched: from
 // directory caches if circuits to them can be built with what there is, and
 // otherwise, as on the first start, from the directory authorities.
 func bootstrap(consensus *directory.Consensus, cb *circuitBuilder, cache *directory.Cache) error {
