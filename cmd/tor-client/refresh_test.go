@@ -55,26 +55,29 @@ func inRefreshTest(t *testing.T, fetch func() (*directory.Consensus, error), tes
 // TestRefreshTime uses the example in dir-spec: a consensus valid from 1:00,
 // fresh until 2:00 and expiring at 4:00 is replaced between 2:45 and 3:50.
 func TestRefreshTime(t *testing.T) {
-	day := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	consensus := hourlyConsensus(day.Add(1 * time.Hour))
-	earliest := day.Add(2*time.Hour + 45*time.Minute)
-	latest := day.Add(3*time.Hour + 50*time.Minute + 38*time.Second) // 7/8 of 75 minutes is 65:37.5
-	first, last := latest, earliest
-	for range 2000 {
-		got := refreshTime(consensus)
-		if got.Before(earliest) || got.After(latest) {
-			t.Fatalf("refresh at %s, want %s to %s", got, earliest, latest)
+	synctest.Test(t, func(t *testing.T) {
+		day := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		consensus := hourlyConsensus(day.Add(1 * time.Hour))
+		time.Sleep(time.Until(consensus.FreshUntil))
+		earliest := day.Add(2*time.Hour + 45*time.Minute)
+		latest := day.Add(3*time.Hour + 50*time.Minute + 38*time.Second) // 7/8 of 75 minutes is 65:37.5
+		first, last := latest, earliest
+		for range 2000 {
+			got := refreshTime(consensus)
+			if got.Before(earliest) || got.After(latest) {
+				t.Fatalf("refresh at %s, want %s to %s", got, earliest, latest)
+			}
+			if got.Before(first) {
+				first = got
+			}
+			if got.After(last) {
+				last = got
+			}
 		}
-		if got.Before(first) {
-			first = got
+		if spread := last.Sub(first); spread < time.Hour {
+			t.Fatalf("2000 refresh times are only spread over %s", spread)
 		}
-		if got.After(last) {
-			last = got
-		}
-	}
-	if spread := last.Sub(first); spread < time.Hour {
-		t.Fatalf("2000 refresh times are only spread over %s", spread)
-	}
+	})
 }
 
 // TestRefreshConsensus verifies that a client left running always has a valid
@@ -103,6 +106,49 @@ func TestRefreshConsensus(t *testing.T) {
 	}
 }
 
+// TestRefreshTimeWrongClock verifies that a consensus that the clock says is not
+// valid is replaced after one to two hours, instead of at once or much too late.
+func TestRefreshTimeWrongClock(t *testing.T) {
+	for _, hours := range []time.Duration{-20, -4, 1, 20} {
+		consensus := hourlyConsensus(time.Now().Add(hours * time.Hour))
+		for range 100 {
+			if wait := time.Until(refreshTime(consensus)); wait < 59*time.Minute || wait > 2*time.Hour {
+				t.Fatalf("valid from %d hours from now: refresh in %v, want 1 to 2 hours", hours, wait)
+			}
+		}
+	}
+}
+
+// TestRefreshConsensusClockSetBack verifies that a refresh is not put off when a
+// clock that was 5 hours fast is set right.
+func TestRefreshConsensusClockSetBack(t *testing.T) {
+	saved := timeOfDay
+	defer func() { timeOfDay = saved }()
+	var setRight atomic.Bool
+	timeOfDay = func() time.Time {
+		if setRight.Load() {
+			return saved()
+		}
+		return saved().Add(5 * time.Hour)
+	}
+	var attempts []time.Time
+	fetch := func() (*directory.Consensus, error) {
+		attempts = append(attempts, time.Now())
+		if len(attempts) == 1 {
+			return nil, errors.New("unreachable")
+		}
+		return latestConsensus(), nil
+	}
+	inRefreshTest(t, fetch, func(t *testing.T, cb *circuitBuilder) {
+		time.Sleep(10 * time.Second)
+		setRight.Store(true)
+		time.Sleep(12 * time.Hour)
+	})
+	if wait := attempts[1].Sub(attempts[0]); wait < time.Hour || wait > 3*time.Hour {
+		t.Errorf("replaced a new consensus after %v, want about 2 hours", wait)
+	}
+}
+
 // TestRefreshConsensusFailures verifies that a client that cannot refresh keeps
 // its consensus until it is too old, backs off, and recovers.
 func TestRefreshConsensusFailures(t *testing.T) {
@@ -125,7 +171,7 @@ func TestRefreshConsensusFailures(t *testing.T) {
 			inRefreshTest(t, fetch, func(t *testing.T, cb *circuitBuilder) {
 				first := cb.currentConsensus()
 
-				time.Sleep(time.Until(first.ValidUntil.Add(maxConsensusExpired)))
+				time.Sleep(time.Until(first.ValidUntil.Add(directory.ReasonablyLiveTime)))
 				if cb.currentConsensus() != first {
 					t.Fatal("the consensus was replaced")
 				}
