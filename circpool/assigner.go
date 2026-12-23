@@ -12,9 +12,11 @@ import (
 )
 
 const (
-	// attachGrace is how long a caller has to open its stream on a circuit it
-	// was given. A circuit without streams is not closed before that.
-	attachGrace = 10 * time.Second
+	// idleGrace is how long a circuit without streams is kept before it is closed.
+	// The stream it was assigned for may not be open yet. And data that was sent
+	// just before the last stream ended may still be on its way: relays drop what
+	// they have queued for a circuit when it is destroyed.
+	idleGrace = time.Minute
 	// sweepInterval is how often circuits are checked for being due to retire,
 	// or for having become unused.
 	sweepInterval = 15 * time.Second
@@ -73,7 +75,8 @@ type assignment struct {
 	extra    bool // used on top of the pool's Size
 	onion    bool // used for .onion addresses, not clearnet hosts
 	firstUse time.Time
-	lastUse  time.Time            // last time it was assigned or seen to have streams
+	lastUse  time.Time            // see observe
+	active   bool                 // assigned or seen to have streams since it was last seen without
 	refused  map[destination]bool // what its exit refused
 	unused   chan struct{}        // closed to have watch destroy the circuit
 }
@@ -84,9 +87,26 @@ func (u *assignment) takes(req Request) bool {
 	return isCircuitHealthy(u.circ) && !u.refused[req.destination()] && !slices.Contains(req.Avoid, u.circ)
 }
 
-// idle reports whether the circuit has no streams, and none on their way.
+// use notes that a stream is about to be opened on the circuit.
+func (u *assignment) use() {
+	u.lastUse = time.Now()
+	u.active = true
+}
+
+// observe checks the circuit for streams. When it finds the first time that there
+// are none, the last one may have ended just now, so that counts as use too.
+func (u *assignment) observe() {
+	streams := u.circ.StreamCount() > 0
+	if streams || u.active {
+		u.lastUse = time.Now()
+	}
+	u.active = streams
+}
+
+// idle reports whether the circuit has had no streams for the grace period.
 func (u *assignment) idle(grace time.Duration) bool {
-	return u.circ.StreamCount() == 0 && time.Since(u.lastUse) >= grace
+	u.observe()
+	return !u.active && time.Since(u.lastUse) >= grace
 }
 
 // Assigner assigns streams to circuits based on isolation policy.
@@ -106,7 +126,7 @@ func (u *assignment) idle(grace time.Duration) bool {
 // destroyed only after its last stream has ended.
 type Assigner struct {
 	pool     *Pool
-	grace    time.Duration // attachGrace, except in tests
+	grace    time.Duration // idleGrace, except in tests
 	mu       sync.Mutex
 	circuits map[*assignment]struct{} // circuits that take new streams
 	retired  map[*assignment]struct{} // circuits that do not, but still have streams
@@ -126,7 +146,7 @@ type fetch struct {
 // NewAssigner creates an Assigner backed by the given pool. It works until the
 // pool is closed.
 func NewAssigner(pool *Pool) *Assigner {
-	return newAssigner(pool, attachGrace, sweepInterval)
+	return newAssigner(pool, idleGrace, sweepInterval)
 }
 
 func newAssigner(pool *Pool, grace, sweepEvery time.Duration) *Assigner {
@@ -207,11 +227,13 @@ func (a *Assigner) Retire(circ *circuit.Circuit) {
 }
 
 // Release notifies the assigner that a circuit is no longer needed for an
-// origin. Once no origin needs the circuit it is destroyed: it must not be
-// given to another origin, which its exit could then link to this one.
+// origin. Once no origin needs the circuit it gets no new streams, and is destroyed
+// when those it has are done. It must not be given to another origin, which its
+// exit could then link to this one.
 func (a *Assigner) Release(origin string) {
 	k := Request{Host: origin}.key()
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	released := a.mapping[k]
 	delete(a.mapping, k)
 	for _, others := range a.mapping {
@@ -220,12 +242,7 @@ func (a *Assigner) Release(origin string) {
 		})
 	}
 	for _, u := range released {
-		a.forget(u)
-	}
-	a.mu.Unlock()
-
-	for _, u := range released {
-		a.pool.discard(u.circ)
+		a.retire(u)
 	}
 }
 
@@ -238,7 +255,7 @@ func (a *Assigner) pick(req Request) (u *assignment, want *fetch, err error) {
 	k := req.key()
 	for _, u := range a.mapping[k] {
 		if u.takes(req) {
-			u.lastUse = time.Now()
+			u.use()
 			return u, nil, nil
 		}
 	}
@@ -360,7 +377,7 @@ func (a *Assigner) add(req Request, entry *poolEntry, extra bool) *assignment {
 // assign puts the stream, and later ones with its key, on the circuit. Caller must
 // hold a.mu.
 func (a *Assigner) assign(req Request, u *assignment) {
-	u.lastUse = time.Now()
+	u.use()
 	k := req.key()
 	if !slices.Contains(a.mapping[k], u) {
 		a.mapping[k] = append(a.mapping[k], u)
@@ -520,9 +537,7 @@ func (a *Assigner) sweep() {
 
 	for _, m := range []map[*assignment]struct{}{a.circuits, a.retired} {
 		for u := range m {
-			if u.circ.StreamCount() > 0 {
-				u.lastUse = time.Now()
-			}
+			u.observe()
 		}
 	}
 	a.retireExpired()

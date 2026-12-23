@@ -51,8 +51,63 @@ func age(t *testing.T, a *Assigner, circ *circuit.Circuit, d time.Duration) {
 	if u == nil {
 		t.Fatal("circuit takes no new streams any more")
 	}
+	u.observe()
+	u.observe()
 	u.firstUse = u.firstUse.Add(-d)
 	u.lastUse = u.lastUse.Add(-d)
+}
+
+// quiet makes the assigner believe that a retired circuit was last looked at d
+// earlier than it was.
+func quiet(t *testing.T, a *Assigner, circ *circuit.Circuit, d time.Duration) {
+	t.Helper()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for u := range a.retired {
+		if u.circ == circ {
+			u.lastUse = u.lastUse.Add(-d)
+			return
+		}
+	}
+	t.Fatal("circuit is not waiting for its streams to end")
+}
+
+// TestCircuitIsKeptForAWhileAfterItsLastStream checks that a circuit is not closed
+// right after its last stream, which would lose data that is still on its way.
+func TestCircuitIsKeptForAWhileAfterItsLastStream(t *testing.T) {
+	p := NewPool(&mockBuilder{}, PoolConfig{Size: 1, GetTimeout: 5 * time.Second})
+	t.Cleanup(p.Close)
+	for _, tt := range []struct {
+		name   string
+		retire func(a *Assigner, circ *circuit.Circuit)
+	}{
+		{"too old", func(a *Assigner, circ *circuit.Circuit) { age(t, a, circ, 10*time.Minute); a.sweep() }},
+		{"does not respond", func(a *Assigner, circ *circuit.Circuit) { a.Retire(circ) }},
+		{"released", func(a *Assigner, _ *circuit.Circuit) { a.Release("a.com") }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a := newAssigner(p, idleGrace, time.Hour) // sweeps only when told to
+			circ := assign(t, a, Request{Host: "a.com"})
+			end := openStream(t, circ)
+			tt.retire(a, circ)
+
+			// The stream ends just before a sweep, long after the one before.
+			end()
+			quiet(t, a, circ, 2*idleGrace)
+			a.sweep()
+			if !isCircuitHealthy(circ) {
+				t.Fatal("circuit destroyed right after its last stream ended")
+			}
+			quiet(t, a, circ, idleGrace-time.Second)
+			a.sweep()
+			if !isCircuitHealthy(circ) {
+				t.Fatal("circuit destroyed before its time was up")
+			}
+			quiet(t, a, circ, time.Second)
+			a.sweep()
+			waitClosed(t, circ)
+		})
+	}
 }
 
 func waitClosed(t *testing.T, circ *circuit.Circuit) {
