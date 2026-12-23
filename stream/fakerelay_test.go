@@ -61,7 +61,11 @@ type relayMsg struct {
 	cmd      uint8
 	streamID uint16
 	data     []byte
+	digest   []byte // the hop's running forward digest after this message
 }
+
+// sendMe returns the body of the circuit SENDME that acknowledges m.
+func (m relayMsg) sendMe() []byte { return append([]byte{1, 0, 20}, m.digest...) }
 
 // fakeCirc is the relay side of one circuit.
 type fakeCirc struct {
@@ -207,6 +211,7 @@ func (fc *fakeCirc) decrypt(c cell.Cell) (relayMsg, bool) {
 			cmd:      p[0],
 			streamID: binary.BigEndian.Uint16(p[3:]),
 			data:     p[11 : 11+length],
+			digest:   h.df.Sum(nil)[:20],
 		}, true
 	}
 	return relayMsg{}, false

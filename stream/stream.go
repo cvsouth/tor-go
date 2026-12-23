@@ -3,6 +3,8 @@ package stream
 import (
 	"fmt"
 	"io"
+	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,11 +17,14 @@ var _ io.ReadWriteCloser = (*Stream)(nil)
 
 const (
 	// EndReasonMisc is the RELAY_END reason that relays give when they have no
-	// better one.
+	// better one, and the only one that clients give (tor-spec §6.3).
 	EndReasonMisc = 1
 
 	relayEndReasonDone = 6
 )
+
+// errStreamClosed is what Read and Write return after Close.
+var errStreamClosed = fmt.Errorf("stream closed: %w", net.ErrClosed)
 
 // EndError is returned by Read when the relay ended the stream for any reason other
 // than a normal close by the destination. Data may be missing, so it unwraps to
@@ -33,9 +38,6 @@ func (e *EndError) Error() string {
 }
 
 func (e *EndError) Unwrap() error { return io.ErrUnexpectedEOF }
-
-// streamWindowTimeout is how long Write blocks waiting for a SENDME before giving up.
-const streamWindowTimeout = 30 * time.Second
 
 // beginTimeout is how long Begin waits for RELAY_CONNECTED before giving up.
 // It is a variable so that tests can shorten it.
@@ -62,15 +64,36 @@ type Stream struct {
 }
 
 // Begin opens a new stream to the given target (host:port) through the circuit.
-// It sends RELAY_BEGIN and waits for RELAY_CONNECTED.
+// It sends RELAY_BEGIN and waits for RELAY_CONNECTED. The circuit's read loop must be
+// running, or the answer is never seen.
+//
+// The circuit's last relay learns the target. Begin refuses .onion names, which no
+// relay must learn: use onion.ConnectOnionService for those. Other targets go to the
+// relay as they are, also names and addresses of a local network.
 func Begin(circ *circuit.Circuit, target string) (*Stream, error) {
 	if strings.ContainsRune(target, 0) { // the relay would only read up to it
 		return nil, fmt.Errorf("target contains a NUL")
+	}
+	if namesOnionService(target) {
+		return nil, fmt.Errorf("target is a .onion name, which an exit relay must not learn")
 	}
 	// RELAY_BEGIN payload: "host:port\0" + flags(4 bytes, all zero)
 	payload := make([]byte, len(target)+1+4)
 	copy(payload, target)
 	return beginCommon(circ, circuit.RelayBegin, payload)
+}
+
+// namesOnionService reports whether there is a .onion name in target. An exit may stop
+// reading at any character that cannot be in a host name, so what follows a .onion
+// name does not hide it.
+func namesOnionService(target string) bool {
+	names := strings.FieldsFunc(target, func(r rune) bool {
+		letterOrDigit := 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9'
+		return !letterOrDigit && r != '-' && r != '_' && r != '.'
+	})
+	return slices.ContainsFunc(names, func(name string) bool {
+		return strings.HasSuffix(strings.ToLower(strings.TrimRight(name, ".")), ".onion")
+	})
 }
 
 // BeginDir opens a new directory stream through the circuit.
@@ -167,11 +190,11 @@ func (s *Stream) receive(timeout <-chan time.Time, silent <-chan struct{}) (circ
 		default:
 		}
 		if s.closed.Load() {
-			return circuit.RelayCell{}, fmt.Errorf("stream closed during read")
+			return circuit.RelayCell{}, fmt.Errorf("stream closed during read: %w", net.ErrClosed)
 		}
 		return circuit.RelayCell{}, fmt.Errorf("circuit closed before the stream ended: %w", io.ErrUnexpectedEOF)
 	case <-s.doneCh:
-		return circuit.RelayCell{}, fmt.Errorf("stream closed during read")
+		return circuit.RelayCell{}, fmt.Errorf("stream closed during read: %w", net.ErrClosed)
 	case <-timeout:
 		return circuit.RelayCell{}, fmt.Errorf("timeout")
 	case <-silent:
@@ -183,12 +206,15 @@ func (s *Stream) receive(timeout <-chan time.Time, silent <-chan struct{}) (circ
 // Data is split into chunks of up to 498 bytes (MaxRelayDataLen).
 // Respects send-side flow control windows. Blocks when either the stream-level
 // or circuit-level window is exhausted, waiting for SENDMEs from the relay.
+// There is no time limit on that, because the receiver may just be slow. Close
+// ends a Write that is blocked.
 //
 // Once the relay has ended the stream or the circuit is gone, Write returns an error
-// that wraps io.ErrClosedPipe. Data that arrived before that can still be read.
+// that wraps io.ErrClosedPipe. Data that arrived before that can still be read. After
+// Close, also during a Write, the error wraps net.ErrClosed.
 func (s *Stream) Write(p []byte) (int, error) {
 	if s.closed.Load() {
-		return 0, fmt.Errorf("stream closed")
+		return 0, errStreamClosed
 	}
 
 	total := 0
@@ -268,7 +294,7 @@ func (s *Stream) ended() error {
 // err if there is none.
 func (s *Stream) writeErr(err error) error {
 	if s.closed.Load() {
-		return fmt.Errorf("stream closed")
+		return errStreamClosed
 	}
 	if ended := s.ended(); ended != nil {
 		return ended
@@ -276,11 +302,8 @@ func (s *Stream) writeErr(err error) error {
 	return err
 }
 
-// waitStreamWindow blocks until streamWindow > 0 or the stream/circuit dies or times out.
+// waitStreamWindow blocks until streamWindow > 0 or the stream/circuit dies.
 func (s *Stream) waitStreamWindow() error {
-	timer := time.NewTimer(streamWindowTimeout)
-	defer timer.Stop()
-
 	for {
 		s.windowMu.Lock()
 		w := s.streamWindow
@@ -296,17 +319,11 @@ func (s *Stream) waitStreamWindow() error {
 		select {
 		case <-s.streamWindowSignal:
 			// Stream window may have been replenished - re-check
-			if !timer.Stop() {
-				<-timer.C
-			}
-			timer.Reset(streamWindowTimeout)
 			continue
 		case <-s.recv.Done:
 			return fmt.Errorf("stream ended while waiting for stream window")
 		case <-s.doneCh:
 			return fmt.Errorf("stream closed while waiting for stream window")
-		case <-timer.C:
-			return fmt.Errorf("timeout waiting for stream window")
 		}
 	}
 }
@@ -317,17 +334,21 @@ func (s *Stream) waitStreamWindow() error {
 // Read returns io.EOF only if the relay reported that the destination closed the
 // stream normally. If the stream or its circuit ended in any other way, it returns
 // an error that wraps io.ErrUnexpectedEOF, because data may be missing. That is an
-// *EndError if the relay gave another reason.
+// *EndError if the relay gave another reason. After Close, also during a Read, the
+// error wraps net.ErrClosed.
 //
 // Read is NOT safe for concurrent use from multiple goroutines. The internal
 // buffer (s.buf) and other read state are not synchronized. Callers must
 // serialize access externally if needed. This is standard for io.Reader.
 func (s *Stream) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil // there is no room for data, so do not take any
+	}
 	if s.endErr != nil {
 		return 0, s.endErr
 	}
 	if s.closed.Load() {
-		return 0, io.EOF
+		return 0, errStreamClosed
 	}
 
 	// Return buffered data first
@@ -397,5 +418,5 @@ func (s *Stream) Close() error {
 	if s.ended() != nil {
 		return nil
 	}
-	return s.Circuit.SendRelay(circuit.RelayEnd, s.ID, []byte{relayEndReasonDone})
+	return s.Circuit.SendRelay(circuit.RelayEnd, s.ID, []byte{EndReasonMisc})
 }

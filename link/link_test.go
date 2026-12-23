@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"io"
 	"net"
+	"regexp"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -589,5 +590,45 @@ func TestCloseStopsReadLoopWithFullQueue(t *testing.T) {
 	case <-cr.Done: // closed when the read loop exits
 	case <-time.After(5 * time.Second):
 		t.Fatal("read loop still running after Close")
+	}
+}
+
+// TestServerName checks the name that the client gives in the TLS handshake, which
+// anyone on the way to the guard can read.
+func TestServerName(t *testing.T) {
+	relay := newFakeRelay(t)
+	names := make(chan string, 1)
+	relay.tls.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		names <- hello.ServerName
+		return nil, nil
+	}
+	addr := relay.listen(t, func(conn *tls.Conn) { _ = conn.Handshake() })
+	form := regexp.MustCompile(`^www\.[a-z2-7]{4,25}\.com$`)
+	seen := make(map[string]bool)
+	for range 5 {
+		conn, _, _, err := dialTLS(addr, newTestLogger())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.Close()
+		name := <-names
+		if !form.MatchString(name) || seen[name] {
+			t.Errorf("connected with server name %q after %v", name, seen)
+		}
+		seen[name] = true
+	}
+
+	lengths := make(map[int]int)
+	for range 10_000 {
+		name := randomServerName()
+		if !form.MatchString(name) {
+			t.Fatalf("server name %q", name)
+		}
+		lengths[len(name)-len("www..com")]++
+	}
+	for n := 4; n <= 25; n++ {
+		if lengths[n] < 300 { // 455 expected
+			t.Errorf("%d of 10000 names have %d random characters", lengths[n], n)
+		}
 	}
 }

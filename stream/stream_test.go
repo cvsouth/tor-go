@@ -8,6 +8,7 @@ import (
 	"errors"
 	"hash"
 	"io"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -125,8 +126,8 @@ func TestStreamWriteWhenClosed(t *testing.T) {
 	}
 	s.closed.Store(true)
 	_, err := s.Write([]byte("test"))
-	if err == nil {
-		t.Fatal("expected error writing to closed stream")
+	if !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected net.ErrClosed writing to closed stream, got %v", err)
 	}
 }
 
@@ -178,8 +179,8 @@ func TestStreamReadWhenClosed(t *testing.T) {
 	}
 	s.closed.Store(true)
 	_, err := s.Read(make([]byte, 10))
-	if err != io.EOF {
-		t.Fatalf("expected io.EOF reading from closed stream, got %v", err)
+	if !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected net.ErrClosed reading from closed stream, got %v", err)
 	}
 }
 
@@ -867,9 +868,9 @@ func TestReadDrainsBufferedCellsBeforeDone(t *testing.T) {
 	}
 }
 
-func TestReadClosedStreamReturnsEOF(t *testing.T) {
-	// Verify that Read returns io.EOF (not a generic error) when the stream
-	// is closed, matching the io.Reader contract.
+func TestReadClosedStreamIsNotEOF(t *testing.T) {
+	// io.EOF would tell the caller that it has read everything, when it closed
+	// the stream before the end, for example because of a time limit.
 	s := &Stream{
 		ID:     1,
 		doneCh: make(chan struct{}),
@@ -878,8 +879,8 @@ func TestReadClosedStreamReturnsEOF(t *testing.T) {
 
 	buf := make([]byte, 10)
 	_, err := s.Read(buf)
-	if err != io.EOF {
-		t.Fatalf("expected io.EOF, got %v", err)
+	if !errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
+		t.Fatalf("expected net.ErrClosed, got %v", err)
 	}
 }
 
@@ -1026,57 +1027,6 @@ func TestWriteBlocksOnExhaustedStreamWindow(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Write did not unblock after stream SENDME")
-	}
-}
-
-func TestWriteBlocksOnExhaustedCircuitWindow(t *testing.T) {
-	// Write should block when circuit window is 0 and unblock when circuit SENDME arrives.
-	const circID = uint32(0x80000001)
-	reader := newChannelCellReader()
-	circ, kbEnc, dbRelay := testStreamCircuit(circID, reader)
-	circ.StartReadLoop()
-
-	recv, err := circ.RegisterStream(1)
-	if err != nil {
-		t.Fatalf("RegisterStream: %v", err)
-	}
-
-	s := &Stream{
-		ID:                 1,
-		Circuit:            circ,
-		streamWindow:       500, // stream window is fine
-		streamWindowSignal: make(chan struct{}, 1),
-		recv:               recv,
-		doneCh:             make(chan struct{}),
-	}
-
-	// Exhaust circuit window
-	circ.SetCircuitWindowForTest(0)
-
-	writeDone := make(chan error, 1)
-	go func() {
-		_, writeErr := s.Write([]byte("x"))
-		writeDone <- writeErr
-	}()
-
-	// Verify Write is blocked
-	select {
-	case <-writeDone:
-		t.Fatal("Write should be blocked when circuit window is 0")
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	// Send a circuit-level SENDME (streamID=0) to unblock
-	sendmeCell := buildRelayCell(circID, circuit.RelaySendMe, 0, nil, kbEnc, dbRelay)
-	reader.ch <- sendmeCell
-
-	select {
-	case writeErr := <-writeDone:
-		if writeErr != nil {
-			t.Fatalf("Write failed after circuit SENDME: %v", writeErr)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Write did not unblock after circuit SENDME")
 	}
 }
 
