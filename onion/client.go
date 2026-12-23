@@ -7,7 +7,6 @@ import (
 	"io"
 	"log/slog"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -113,7 +112,8 @@ func (c *Client) Connect(address string, port uint16, isolation string) (io.Read
 			return &onionStream{Stream: s, release: func(ended bool) { c.release(circ, !ended) }}, nil
 		}
 
-		refused := strings.Contains(err.Error(), "RELAY_END")
+		var end *stream.EndError
+		refused := errors.As(err, &end)
 		timeUp := ctx.Err() != nil // The service may have had no time to answer
 		if !refused && !timeUp {
 			c.retire(circ) // The circuit is dead, or the service or link is silent
