@@ -9,6 +9,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/cvsouth/tor-go/circuit"
 )
 
 // works is a script for a scriptedBuilder that needs a second for each circuit.
@@ -117,6 +119,58 @@ func TestStreamsOnUsedCircuitsKeepPoolReady(t *testing.T) {
 		time.Sleep(sweepInterval + 2*time.Second)
 		if n := healthy(p); n != 2 {
 			t.Errorf("%d circuits are ready, want 2", n)
+		}
+	})
+}
+
+// TestSpareCircuit checks that a stream with new credentials need not wait for a
+// circuit when other streams have the pool's own in use, and that only such streams
+// take the spare one.
+func TestSpareCircuit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		builder := &scriptedBuilder{script: works}
+		p := NewPool(builder, PoolConfig{Size: 3})
+		defer p.Close()
+		a := NewAssigner(p)
+		time.Sleep(5 * time.Second)
+		shared := make(map[*circuit.Circuit]bool)
+		for _, host := range []string{"a.com", "b.com", "c.com"} {
+			shared[assign(t, a, Request{Host: host})] = true
+		}
+		time.Sleep(5 * time.Second)
+
+		atOnce := func(req Request) *circuit.Circuit {
+			start := time.Now()
+			circ := assign(t, a, req)
+			if d := time.Since(start); d > 0 {
+				t.Errorf("%+v had to wait %v", req, d)
+			}
+			return circ
+		}
+		for _, host := range []string{"d.com", "e.com"} {
+			if !shared[atOnce(Request{Host: host})] {
+				t.Errorf("%s has got a circuit of its own", host)
+			}
+		}
+		if n := builder.builds(); n != 4 {
+			t.Errorf("%d builds, want 3 and a spare one", n)
+		}
+		for _, login := range []string{"x", "y"} {
+			if shared[atOnce(Request{Host: "a.com", Isolation: login})] {
+				t.Errorf("login %s is on a circuit of others", login)
+			}
+			time.Sleep(5 * time.Second)
+			if n := healthy(p); n != 1 {
+				t.Errorf("%d circuits are ready after login %s, want 1", n, login)
+			}
+		}
+
+		// It is not kept for ever.
+		time.Sleep(2*readyTime + p.config.MaxAge + sweepInterval)
+		n := builder.builds()
+		time.Sleep(24 * time.Hour)
+		if more := builder.builds() - n; more > 0 || p.ReadyCount() > 0 {
+			t.Errorf("%d builds in a day in which nobody used the client, and %d circuits are open", more, p.ReadyCount())
 		}
 	})
 }

@@ -181,6 +181,7 @@ type Pool struct {
 	waiting      int                             // calls of getBefore in progress
 	lastUse      time.Time                       // see noteUse
 	readyFor     time.Duration                   // how long after lastUse to keep circuits ready
+	spare        int                             // how many of them to keep ready even if Size are in use
 	closed       bool
 	fillerSignal chan struct{}
 	done         chan struct{}
@@ -527,7 +528,7 @@ func (p *Pool) lacking(port uint16, d *demand) int {
 	if port == 0 {
 		limit = maxBuilds
 		if time.Since(p.lastUse) < p.readyFor {
-			need += max(p.config.Size-len(p.inUse), 0)
+			need += max(p.config.Size-len(p.inUse), p.spare)
 		}
 	}
 	for _, entry := range p.ready {

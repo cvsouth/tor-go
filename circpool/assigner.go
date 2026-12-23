@@ -214,6 +214,12 @@ func newAssigner(pool *Pool, grace, sweepEvery time.Duration) *Assigner {
 		waiting:  make(map[key]fetch),
 		changed:  make(chan struct{}),
 	}
+	// Circuits in use are of no help to a stream with new credentials. Other streams
+	// share them rather than take the spare.
+	pool.mu.Lock()
+	pool.spare = 1
+	pool.mu.Unlock()
+
 	go a.sweepEvery(sweepEvery)
 	return a
 }
