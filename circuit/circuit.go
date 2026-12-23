@@ -147,7 +147,7 @@ func CreateWithin(timeout time.Duration, l *link.Link, relayInfo *descriptor.Rel
 	if circID == 0 {
 		return nil, fmt.Errorf("failed to allocate unique circuit ID after 16 attempts")
 	}
-	logger.Info("circuit ID allocated", "circID", fmt.Sprintf("0x%08x", circID))
+	logger.Debug("circuit ID allocated", "circID", fmt.Sprintf("0x%08x", circID))
 
 	// Create ntor handshake
 	hs, err := ntor.NewHandshake(relayInfo.NodeID, relayInfo.NtorOnionKey)
@@ -210,7 +210,7 @@ func CreateWithin(timeout time.Duration, l *link.Link, relayInfo *descriptor.Rel
 		return nil, fmt.Errorf("ntor complete: %w", err)
 	}
 
-	logger.Info("ntor handshake complete")
+	logger.Debug("ntor handshake complete")
 
 	// Initialize AES-128-CTR ciphers with zero IV
 	hop, err := initHop(km)

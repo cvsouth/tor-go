@@ -111,7 +111,7 @@ func (c *Circuit) Extend(relayInfo *descriptor.RelayInfo, logger *slog.Logger) e
 	c.rmu.Unlock()
 	c.wmu.Unlock()
 
-	logger.Info("circuit extended", "hops", len(c.Hops))
+	logger.Debug("circuit extended", "hops", len(c.Hops))
 	return nil
 }
 
