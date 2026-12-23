@@ -34,6 +34,7 @@ type fakeDirectory struct {
 
 	requestsMu sync.Mutex
 	requests   []string // the paths asked for so far
+	headers    []string // the lines after the first of each request, likewise
 }
 
 // newFakeDirectory returns a circuit to a fake directory. It works inside a
@@ -98,8 +99,10 @@ func (d *fakeDirectory) Write(b []byte) (int, error) {
 			break
 		}
 		path := strings.Fields(request)[1]
+		_, headers, _ := strings.Cut(request, "\r\n")
 		d.requestsMu.Lock()
 		d.requests = append(d.requests, path)
+		d.headers = append(d.headers, headers)
 		d.requestsMu.Unlock()
 		d.serving.Go(func() {
 			d.serve(path, &fakeDirectoryStream{d, streamID})

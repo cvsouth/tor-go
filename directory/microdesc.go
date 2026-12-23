@@ -119,7 +119,7 @@ func UpdateRelaysWithMicrodescriptors(circ *circuit.Circuit, relays []Relay) err
 		}
 		batch := digests[i:end]
 
-		body, err := fetchViaBeginDir(circ, "/tor/micro/d/"+strings.Join(batch, "-"), 50*1024*1024, deadline)
+		body, err := fetchViaBeginDir(circ, "/tor/micro/d/"+strings.Join(batch, "-"), heldConsensus{}, 50*1024*1024, deadline)
 		if errors.Is(err, errFetchTimeout) {
 			break
 		}
