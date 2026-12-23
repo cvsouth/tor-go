@@ -30,24 +30,30 @@ const (
 // every maxRefreshRetry, in case online is wrong. That way the wait after a failed
 // attempt does not grow, and the client gets a new consensus soon after the network is
 // back. The attempts that can reach a directory are as far apart as without an outage.
+//
+// If the consensus is too old to build circuits, a request from an application ends the
+// wait after a failed attempt.
 func refreshConsensus(
 	ctx context.Context, cb *circuitBuilder,
 	fetch func() (*directory.Consensus, error), fetchMissing func(*directory.Consensus),
-	online func() bool,
+	online func() bool, requests *appRequests,
 ) {
 	next := refreshTime(cb.currentConsensus())
 	completeConsensus(ctx, cb, next, fetchMissing)
 	var retry time.Duration
-	for waitUntil(ctx, next) {
+	var urgent func() bool // set after a failed attempt
+	for waitUntil(ctx, next, urgent) {
 		connected := waitForChange(ctx, maxRefreshRetry, online)
 		if ctx.Err() != nil {
 			return
 		}
 		current := cb.currentConsensus()
-		if timeOfDay().Before(next) { // The clock was set back, so next is too late
+		if timeOfDay().Before(next) && (urgent == nil || !urgent()) { // The clock was set back, so next is too late
 			next = refreshTime(current)
 			continue
 		}
+		urgent = nil
+		requests.asked.Store(false)
 		consensus, err := fetch()
 		if err == nil && !consensus.ValidAfter.After(current.ValidAfter) {
 			err = errors.New("there is no newer consensus")
@@ -60,6 +66,8 @@ func refreshConsensus(
 		if err != nil {
 			retry = refreshRetry(retry)
 			next = timeOfDay().Add(retry)
+			called := requests.callForRetry(err)
+			urgent = func() bool { return !current.ReasonablyLive() && called() }
 			cb.logger.Warn("consensus refresh failed", "error", err,
 				"current_valid_until", current.ValidUntil, "retry_in", retry.Round(time.Second))
 			continue
@@ -88,7 +96,7 @@ func completeConsensus(ctx context.Context, cb *circuitBuilder, due time.Time, f
 		}
 		wait = refreshRetry(wait)
 		next := timeOfDay().Add(wait)
-		if next.After(due) || !waitUntil(ctx, next) {
+		if next.After(due) || !waitUntil(ctx, next, nil) {
 			return
 		}
 		// Others are reading the current consensus, so change a copy of it.
@@ -125,20 +133,23 @@ func refreshRetry(previous time.Duration) time.Duration {
 	return min(maxRefreshRetry, minRefreshRetry+rand.N(upper-minRefreshRetry))
 }
 
-// waitUntil waits until the clock reaches t, or is set back. It returns false if
-// ctx is done first. Timers stand still while the computer is suspended, so it
-// checks the clock at least once a minute.
-func waitUntil(ctx context.Context, t time.Time) bool {
-	watch := watchClock()
+// waitUntil waits until the clock reaches t, or is set back, or until urgent, if that is
+// not nil, returns true. It returns false if ctx is done first. Timers stand still while
+// the computer is suspended, so it checks the clock at least once a minute.
+func waitUntil(ctx context.Context, t time.Time, urgent func() bool) bool {
+	watch, interval := watchClock(), time.Minute
+	if urgent != nil {
+		interval = changeCheckInterval
+	}
 	for {
 		wait := t.Sub(timeOfDay())
-		if wait <= 0 || watch.jump() <= -clockJump {
+		if wait <= 0 || watch.jump() <= -clockJump || urgent != nil && urgent() {
 			return ctx.Err() == nil
 		}
 		select {
 		case <-ctx.Done():
 			return false
-		case <-time.After(min(wait, time.Minute)):
+		case <-time.After(min(wait, interval)):
 		}
 	}
 }
