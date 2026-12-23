@@ -416,6 +416,26 @@ func TestConnectOnionServiceKeepsUnusedRendezvous(t *testing.T) {
 	}
 }
 
+// TestConnectOnionServiceLostRendezvous checks that an introduction that the
+// service does not act on leaves enough time to try the other introduction points.
+func TestConnectOnionServiceLostRendezvous(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, network, consensus := simulateIntros(t, maxIntroAttempts)
+		network.introduce = func(n int) simDelivery {
+			if n < maxIntroAttempts {
+				return simLost
+			}
+			return simDelivered
+		}
+		start := time.Now()
+		conn, err := ConnectOnionService(svc.addr, 80, consensus, network, simLogger)
+		if err != nil {
+			t.Fatalf("no connection after %d introductions in %v: %v", len(network.intros), time.Since(start), err)
+		}
+		_ = conn.Close()
+	})
+}
+
 func TestConnectOnionServiceLimitsAttempts(t *testing.T) {
 	const intros = 20 // the most a descriptor may list
 	svc, network, consensus := simulateIntros(t, intros)
