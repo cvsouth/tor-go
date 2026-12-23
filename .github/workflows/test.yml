@@ -51,7 +51,7 @@ jobs:
         version: v2.11.4
 
     - name: Install govulncheck
-      run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+      run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
     - name: Run govulncheck
       run: govulncheck ./...
@@ -114,3 +114,45 @@ jobs:
         fi
         echo ""
         echo "SUCCESS: Coverage is ${COVERAGE}% (minimum 50%)"
+
+  # These jobs run beside Test. They use -short, which leaves out the tests that
+  # need the live Tor network.
+  race:
+    name: Race detector
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: 'go.mod'
+
+    - name: Run short tests with the race detector
+      run: go test -race -short ./...
+
+  platforms:
+    name: Short tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: 'go.mod'
+
+    - name: Run short tests
+      run: go test -short ./...

@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
+	"net/netip"
 	"strconv"
 	"strings"
 )
@@ -20,6 +21,7 @@ type RelayInfo struct {
 	NtorOnionKey   [32]byte       // Curve25519 public key
 	Address        string         // IP address
 	ORPort         uint16         // OR port
+	IPv6           netip.AddrPort // Further address and OR port; zero if none is known
 	Fingerprint    string         // Hex fingerprint string (uppercase, no spaces)
 	SigningKey     *rsa.PublicKey // RSA public key from the signing-key PEM block
 	SignatureBytes []byte         // Raw bytes from the router-signature PEM block
