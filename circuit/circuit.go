@@ -181,6 +181,7 @@ func CreateWithin(timeout time.Duration, l *link.Link, relayInfo *descriptor.Rel
 	}
 
 	logger.Debug("sending CREATE2", "circID", fmt.Sprintf("0x%08x", circID))
+	l.ExpectAnswer()
 	if err := l.Writer.WriteCell(create2); err != nil {
 		abandon(false)
 		return nil, fmt.Errorf("send CREATE2: %w", err)
@@ -233,6 +234,10 @@ func CreateWithin(timeout time.Duration, l *link.Link, relayInfo *descriptor.Rel
 // SendRelay encrypts and sends a relay cell through the circuit.
 // The encrypt and write are atomic to prevent interleaving of cipher stream state.
 func (c *Circuit) SendRelay(relayCmd uint8, streamID uint16, data []byte) error {
+	switch relayCmd {
+	case RelayBegin, RelayBeginDir, RelayEstablishRendezvous, RelayIntroduce1:
+		c.Link.ExpectAnswer()
+	}
 	c.wmu.Lock()
 	select {
 	case <-c.done:
@@ -390,6 +395,8 @@ func readCellBefore(reader CellReader, deadline time.Time) (cell.Cell, error) {
 			return cl, err
 		}
 		return nil, fmt.Errorf("circuit receiver done")
+	case <-cr.Silent:
+		return nil, fmt.Errorf("nothing arrives from the guard")
 	case <-time.After(remaining):
 		return nil, errReadTimeout
 	}
@@ -490,6 +497,8 @@ func (c *Circuit) addStreamLocked(id uint16, sr *StreamReceiver) error {
 	select {
 	case <-c.done:
 		return fmt.Errorf("circuit is destroyed")
+	case <-c.LinkSilent():
+		return fmt.Errorf("nothing arrives from the guard")
 	default:
 	}
 
@@ -736,6 +745,31 @@ func (c *Circuit) RestoreCircuitWindow() {
 	c.streamsMu.Lock()
 	c.circWindow++
 	c.streamsMu.Unlock()
+}
+
+// AcceptsStreams reports whether new streams can be opened on the circuit. When it
+// is not done yet but its link has gone silent, only the streams it has go on.
+func (c *Circuit) AcceptsStreams() bool {
+	select {
+	case <-c.done:
+		return false
+	default:
+	}
+	select {
+	case <-c.LinkSilent():
+		return false
+	default:
+		return true
+	}
+}
+
+// LinkSilent returns a channel that is closed when the link of the circuit goes
+// silent. See link.Link.Silent.
+func (c *Circuit) LinkSilent() <-chan struct{} {
+	if c.Link == nil { // In tests
+		return nil
+	}
+	return c.Link.Silent()
 }
 
 // Done returns the circuit's done channel for external consumers to detect circuit death.

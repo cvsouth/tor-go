@@ -25,7 +25,8 @@ const circuitQueueLen = 1500
 type CircuitReceiver struct {
 	Cells     chan cell.Cell
 	Done      <-chan struct{}
-	done      chan struct{} // writable; Done is read-only alias
+	Silent    <-chan struct{} // See Link.Silent
+	done      chan struct{}   // writable; Done is read-only alias
 	doneOnce  sync.Once
 	cellsOnce sync.Once
 
@@ -95,6 +96,8 @@ type Link struct {
 	readLoopOnce    sync.Once
 	readLoopStarted bool // true after StartReadLoop; guarded by circuitsMu
 	destroyOnce     sync.Once
+
+	watch *watch // nil unless Watch was called
 }
 
 // ClaimCircID registers a circuit ID on this link. Returns false if already in use.
@@ -135,9 +138,10 @@ func (l *Link) Close() error {
 func (l *Link) RegisterCircuit(circID uint32) (*CircuitReceiver, error) {
 	doneCh := make(chan struct{})
 	cr := &CircuitReceiver{
-		Cells: make(chan cell.Cell, circuitQueueLen),
-		Done:  doneCh,
-		done:  doneCh,
+		Cells:  make(chan cell.Cell, circuitQueueLen),
+		Done:   doneCh,
+		Silent: l.Silent(),
+		done:   doneCh,
 	}
 
 	l.circuitsMu.Lock()
@@ -202,6 +206,7 @@ func (l *Link) runReadLoop() {
 			slog.Debug("link read loop exiting", "addr", l.RelayAddr, "err", err)
 			return
 		}
+		l.heard()
 
 		cmd := c.Command()
 
