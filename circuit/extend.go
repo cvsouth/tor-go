@@ -13,7 +13,7 @@ import (
 )
 
 // extendTimeout bounds the wait for an EXTENDED2 reply from the relay.
-// Matches the createTimeout used for CREATED2 in circuit.go.
+// Matches the CreateTimeout used for CREATED2 in circuit.go.
 const extendTimeout = 30 * time.Second
 
 // LinkSpecType constants for EXTEND2 link specifiers.

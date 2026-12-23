@@ -86,10 +86,10 @@ func dialFakeRelay(t *testing.T, serve func(*tls.Conn, *cell.Reader)) *Link {
 
 // TestRelayThatStopsReadingKillsLink verifies that a relay which keeps the
 // connection open but stops reading cannot block senders forever: every write
-// fails and the link dies, whatever its read loop is waiting for.
+// fails and the link dies, also if cells are waiting for a circuit to read them.
 func TestRelayThatStopsReadingKillsLink(t *testing.T) {
 	t.Run("read loop waiting for data", func(t *testing.T) { testStalledRelay(t, 0) })
-	t.Run("read loop waiting on full queue", func(t *testing.T) { testStalledRelay(t, 40) })
+	t.Run("cells in the queue", func(t *testing.T) { testStalledRelay(t, 40) })
 }
 
 // testStalledRelay uses a relay that sends the given number of cells and then

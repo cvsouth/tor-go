@@ -1,15 +1,19 @@
 package circuit
 
 import (
+	"bufio"
 	"encoding/binary"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cvsouth/tor-go/cell"
+	"github.com/cvsouth/tor-go/descriptor"
 	"github.com/cvsouth/tor-go/link"
 )
 
@@ -334,7 +338,7 @@ func TestReceiveCreated2ReturnsQueuedCellAfterClose(t *testing.T) {
 			recv.Cells <- queued
 			l.UnregisterCircuit(circID)
 
-			data, err := receiveCreated2(recv)
+			data, err := receiveCreated2(recv, CreateTimeout)
 			if queued.Command() == cell.CmdCreated2 && (err != nil || data[0] != 0x42) {
 				t.Fatalf("try %d: queued CREATED2 was lost: %v", i, err)
 			}
@@ -353,4 +357,103 @@ type blockingCellReader struct {
 func (b *blockingCellReader) ReadCell() (cell.Cell, error) {
 	<-b.unblock
 	return nil, errors.New("connection closed")
+}
+
+// writeFunc is a writer for a link. It is called with each cell.
+type writeFunc func(cell.Cell)
+
+func (f writeFunc) Write(p []byte) (int, error) {
+	f(slices.Clone(cell.Cell(p)))
+	return len(p), nil
+}
+
+// TestCircuitIDHeldWhileDestroyIsSent checks that the ID of a circuit is not used
+// again before the relay has been told that the circuit is gone, whichever of the
+// read loop and the owner sends that.
+func TestCircuitIDHeldWhileDestroyIsSent(t *testing.T) {
+	const circID = uint32(0x80000001)
+	w := &stalledWriter{writing: make(chan struct{}, 1), unblock: make(chan struct{})}
+	l := link.NewTestLink(nil, cell.NewWriter(w))
+	l.ClaimCircID(circID)
+	circ := NewTestCircuit(circID, nil)
+	circ.Link = l
+
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		_ = circ.teardown(true) // As the read loop does after an error
+	}()
+	<-w.writing
+	if err := circ.Destroy(); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+	if l.ClaimCircID(circID) {
+		t.Fatal("circuit ID is free while DESTROY is still being sent")
+	}
+	close(w.unblock)
+	<-sent
+	if !l.ClaimCircID(circID) {
+		t.Fatal("circuit ID was not released after DESTROY was sent")
+	}
+}
+
+// TestCreateFailureEndsCircuit checks what Create leaves behind on a link that
+// other circuits use. A relay that still has the circuit must be told, or it would
+// keep it for as long as the link is open.
+func TestCreateFailureEndsCircuit(t *testing.T) {
+	badReply := func(id uint32) cell.Cell {
+		c := cell.NewFixedCell(id, cell.CmdCreated2)
+		binary.BigEndian.PutUint16(c.Payload(), 64)
+		return c
+	}
+	for _, tc := range []struct {
+		name        string
+		reply       func(id uint32) cell.Cell // nil for none
+		wantDestroy bool
+	}{
+		{"no reply", nil, true},
+		{"wrong handshake", badReply, true},
+		{"DESTROY", func(id uint32) cell.Cell { return cell.NewFixedCell(id, cell.CmdDestroy) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pr, pw := io.Pipe()
+				var sent []cell.Cell
+				l := link.NewTestLink(cell.NewReader(bufio.NewReader(pr)), cell.NewWriter(writeFunc(func(c cell.Cell) {
+					sent = append(sent, c)
+					if c.Command() == cell.CmdCreate2 && tc.reply != nil {
+						go func() { _, _ = pw.Write(tc.reply(c.CircID())) }()
+					}
+				})))
+				l.StartReadLoop()
+
+				start := time.Now()
+				if _, err := CreateWithin(7*time.Second, l, &descriptor.RelayInfo{NtorOnionKey: [32]byte{9}}, nil); err == nil {
+					t.Fatal("Create succeeded")
+				}
+				if took := time.Since(start); tc.reply == nil && took != 7*time.Second {
+					t.Errorf("Create gave up after %v, want 7s", took)
+				}
+				synctest.Wait()
+
+				var id uint32
+				destroys := 0
+				for _, c := range sent {
+					if c.Command() == cell.CmdCreate2 {
+						id = c.CircID()
+					}
+					if c.Command() == cell.CmdDestroy && c.CircID() == id {
+						destroys++
+					}
+				}
+				if want := map[bool]int{true: 1}[tc.wantDestroy]; destroys != want {
+					t.Errorf("sent %d DESTROY cells, want %d", destroys, want)
+				}
+				if !l.ClaimCircID(id) {
+					t.Error("circuit ID was not released")
+				}
+				_ = pw.Close()
+			})
+		})
+	}
 }
