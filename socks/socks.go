@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cvsouth/tor-go/circuit"
+	"github.com/cvsouth/tor-go/onion"
 	"github.com/cvsouth/tor-go/stream"
 )
 
@@ -131,10 +132,10 @@ func (s *Server) handleConn(conn net.Conn) {
 
 	s.Logger.Info("SOCKS5 CONNECT")
 
-	// Check if this is a .onion address.
+	// A .onion address must never reach an exit relay, which would learn the name.
 	host, port := splitHostPort(target)
-	if onionAddr, ok := onionAddress(host); ok {
-		s.handleOnion(conn, onionAddr, port)
+	if onion.IsOnionAddress(host) {
+		s.handleOnion(conn, strings.TrimRight(host, "."), port)
 		return
 	}
 
@@ -316,13 +317,6 @@ func (s *Server) handleOnion(conn net.Conn, onionAddr string, port uint16) {
 	_ = conn.SetDeadline(time.Time{})
 
 	relay(conn, rwc)
-}
-
-// onionAddress returns host without any trailing dot, and whether it is a .onion
-// address. Those must never reach an exit relay, which would learn the name.
-func onionAddress(host string) (string, bool) {
-	host = strings.TrimRight(host, ".")
-	return host, strings.HasSuffix(strings.ToLower(host), ".onion")
 }
 
 func splitHostPort(target string) (string, uint16) {
