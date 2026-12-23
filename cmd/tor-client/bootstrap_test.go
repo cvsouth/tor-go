@@ -1,14 +1,9 @@
 package main
 
 import (
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/sha1"
-	"crypto/x509"
-	"encoding/hex"
-	"encoding/pem"
-	"strings"
+	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cvsouth/tor-go/directory"
@@ -39,6 +34,10 @@ func TestLoadFromCacheNonexistentDir(t *testing.T) {
 // creating any circuit. We store a valid consensus and key certs in cache,
 // then verify loadFromCache returns them directly.
 func TestLoadFromCacheHitNoCircuit(t *testing.T) {
+	atKeyCertTime(t, testLoadFromCacheHitNoCircuit)
+}
+
+func testLoadFromCacheHitNoCircuit(t *testing.T) {
 	cache := &directory.Cache{Dir: t.TempDir()}
 
 	// Create a minimal consensus text and save it with future validity.
@@ -50,31 +49,17 @@ func TestLoadFromCacheHitNoCircuit(t *testing.T) {
 		t.Fatalf("SaveConsensus: %v", err)
 	}
 
-	// Generate a test RSA key for key certs.
-	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("GenerateKey: %v", err)
-	}
-	derBytes := x509.MarshalPKCS1PublicKey(&privKey.PublicKey)
-	digest := sha1.Sum(derBytes)
-	signingKeyDigest := strings.ToUpper(hex.EncodeToString(digest[:]))
-
-	// Cache.LoadKeyCerts does not filter by authority fingerprint — it only
-	// filters by expiry. Any fingerprint works here; we use a synthetic one.
-	keyCerts := []directory.KeyCert{
-		{
-			IdentityFingerprint: "AABBCCDD00112233445566778899AABBCCDDEEFF",
-			SigningKeyDigest:    signingKeyDigest,
-			SigningKey:          &privKey.PublicKey,
-			Expires:             time.Now().Add(365 * 24 * time.Hour),
-		},
-	}
+	keyCerts := realKeyCerts(t)
 	if err := cache.SaveKeyCerts(keyCerts); err != nil {
 		t.Fatalf("SaveKeyCerts: %v", err)
 	}
 
 	// Load from cache — no circuit should be needed.
 	data := loadFromCache(cache)
+	if data == nil {
+		t.Fatal("expected a cache hit")
+		return // unreachable; helps staticcheck SA5011
+	}
 	if data.consensusText != consensusText {
 		t.Fatalf("consensus text mismatch: got %d bytes, want %d bytes", len(data.consensusText), len(consensusText))
 	}
@@ -138,49 +123,47 @@ func TestLoadFromCacheExpiredConsensus(t *testing.T) {
 // Note: consensus caching is tested in validateAndParseConsensus and the
 // cache_test.go round-trip tests; this test focuses on key cert persistence.
 func TestCacheBootstrapDataSavesKeyCerts(t *testing.T) {
-	cache := &directory.Cache{Dir: t.TempDir()}
-	logger := testLogger()
+	atKeyCertTime(t, func(t *testing.T) {
+		cache := &directory.Cache{Dir: t.TempDir()}
+		keyCerts := realKeyCerts(t)
+		cacheBootstrapData(&bootstrapData{consensusText: "test consensus", keyCerts: keyCerts}, cache, testLogger())
 
-	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+		// Verify key certs are now loadable from cache.
+		loaded, err := cache.LoadKeyCerts()
+		if err != nil {
+			t.Fatalf("LoadKeyCerts after save: %v", err)
+		}
+		if len(loaded) != 1 {
+			t.Fatalf("expected 1 key cert, got %d", len(loaded))
+		}
+		if !loaded[0].SigningKey.Equal(keyCerts[0].SigningKey) {
+			t.Fatal("signing key does not match after cache round-trip")
+		}
+	})
+}
+
+// atKeyCertTime runs f with a fake clock set to a time at which the
+// certificate returned by realKeyCerts is valid.
+func atKeyCertTime(t *testing.T, f func(t *testing.T)) {
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Until(time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)))
+		f(t)
+	})
+}
+
+// realKeyCerts returns a certificate published by a real directory authority.
+// The cache only accepts certificates signed by one of those.
+func realKeyCerts(t *testing.T) []directory.KeyCert {
+	t.Helper()
+	text, err := os.ReadFile("../../directory/testdata/keycert.txt")
 	if err != nil {
-		t.Fatalf("GenerateKey: %v", err)
+		t.Fatal(err)
 	}
-
-	// Cache.LoadKeyCerts does not filter by authority fingerprint — it only
-	// filters by expiry. Any fingerprint works here; we use a synthetic one.
-	keyCerts := []directory.KeyCert{
-		{
-			IdentityFingerprint: "AABBCCDD00112233445566778899AABBCCDDEEFF",
-			SigningKeyDigest:    "1234567890ABCDEF1234567890ABCDEF12345678",
-			SigningKey:          &privKey.PublicKey,
-			Expires:             time.Now().Add(365 * 24 * time.Hour),
-		},
+	certs, err := directory.ParseKeyCerts(string(text))
+	if err != nil || len(certs) != 1 {
+		t.Fatalf("ParseKeyCerts: %d certs, err %v", len(certs), err)
 	}
-
-	data := &bootstrapData{
-		consensusText: "test consensus",
-		keyCerts:      keyCerts,
-	}
-
-	cacheBootstrapData(data, cache, logger)
-
-	// Verify key certs are now loadable from cache.
-	loaded, err := cache.LoadKeyCerts()
-	if err != nil {
-		t.Fatalf("LoadKeyCerts after save: %v", err)
-	}
-	if len(loaded) != 1 {
-		t.Fatalf("expected 1 key cert, got %d", len(loaded))
-	}
-
-	// Verify the loaded cert has the same PEM-encoded key.
-	originalDER := x509.MarshalPKCS1PublicKey(&privKey.PublicKey)
-	originalPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: originalDER})
-	loadedDER := x509.MarshalPKCS1PublicKey(loaded[0].SigningKey)
-	loadedPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: loadedDER})
-	if string(originalPEM) != string(loadedPEM) {
-		t.Fatal("signing key does not match after cache round-trip")
-	}
+	return certs
 }
 
 // TestCountNtorKeys verifies the countNtorKeys helper.
