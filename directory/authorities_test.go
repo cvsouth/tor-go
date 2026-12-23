@@ -1,7 +1,15 @@
 package directory
 
 import (
-	"encoding/hex"
+	"bytes"
+	"crypto"
+	crand "crypto/rand"
+	"crypto/rsa"
+	"crypto/sha1"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
+	"fmt"
 	"math/rand"
 	"net"
 	"net/http"
@@ -45,23 +53,28 @@ func TestDirAuthoritiesV3IdentLength(t *testing.T) {
 	}
 }
 
-func TestDirAuthoritiesFingerprintMatchesV3Ident(t *testing.T) {
+func TestDirAuthoritiesFingerprintIsRelayIdentity(t *testing.T) {
+	seen := make(map[[20]byte]bool)
 	for _, auth := range DirAuthorities {
-		fpHex := hex.EncodeToString(auth.Fingerprint[:])
-		expected := auth.V3Ident
-		// Compare case-insensitively
-		if len(fpHex) != 40 {
-			t.Fatalf("%s: fingerprint hex length %d", auth.Nickname, len(fpHex))
+		if auth.Fingerprint == ([20]byte{}) {
+			t.Fatalf("%s: Fingerprint is zero", auth.Nickname)
 		}
-		decoded, err := hex.DecodeString(expected)
-		if err != nil {
-			t.Fatalf("%s: V3Ident not valid hex: %v", auth.Nickname, err)
+		// The voting key and the relay identity are different keys.
+		if fmt.Sprintf("%X", auth.Fingerprint) == auth.V3Ident {
+			t.Fatalf("%s: Fingerprint repeats V3Ident", auth.Nickname)
 		}
-		for i, b := range decoded {
-			if auth.Fingerprint[i] != b {
-				t.Fatalf("%s: Fingerprint[%d] = %02x, expected %02x", auth.Nickname, i, auth.Fingerprint[i], b)
-			}
+		if seen[auth.Fingerprint] {
+			t.Fatalf("%s: duplicate Fingerprint", auth.Nickname)
 		}
+		seen[auth.Fingerprint] = true
+	}
+}
+
+// TestDirAuthoritiesRemovedKeys checks that keys C Tor has withdrawn stay untrusted.
+func TestDirAuthoritiesRemovedKeys(t *testing.T) {
+	// bastet, removed upstream in 81b703c0 "due to potential compromise".
+	if dirAuthorityFingerprints["27102BC123E7AF1D4741AE047E160C91ADC76B21"] {
+		t.Fatal("bastet's withdrawn v3 identity key is still trusted")
 	}
 }
 
@@ -91,8 +104,8 @@ func TestDirAuthorityDirAddr(t *testing.T) {
 	}{
 		{"moria1", "128.31.0.39:9231"},
 		{"tor26", "217.196.147.77:80"},
-		{"bastet", "204.13.164.118:80"},
-		{"maatuska", "171.25.193.9:443"},
+		{"sekhmet", "204.13.164.118:80"},
+		{"maatuska", "91.223.231.13:443"},
 	}
 	for _, tt := range tests {
 		for i := range DirAuthorities {
@@ -111,7 +124,7 @@ func TestDirAuthoritiesEd25519IDZero(t *testing.T) {
 	var zero [32]byte
 	for _, auth := range DirAuthorities {
 		if auth.Ed25519ID != zero {
-			t.Fatalf("%s: Ed25519ID should be zero (populated later from consensus/descriptor)", auth.Nickname)
+			t.Fatalf("%s: Ed25519ID should be zero until FetchAuthorityDescriptor sets it", auth.Nickname)
 		}
 	}
 }
@@ -180,6 +193,111 @@ func testAuthFromServer(ts *httptest.Server) *DirAuthority {
 	}
 }
 
+// buildAuthorityDescriptor returns a server descriptor signed by a new relay
+// identity key, with that key's fingerprint.
+func buildAuthorityDescriptor(t *testing.T, onionKey, ed25519ID [32]byte) (string, [20]byte) {
+	t.Helper()
+	key, err := rsa.GenerateKey(crand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der := x509.MarshalPKCS1PublicKey(&key.PublicKey)
+	fingerprint := sha1.Sum(der)
+	signed := fmt.Sprintf("router test 127.0.0.1 9001 0 0\nmaster-key-ed25519 %s\nfingerprint %X\nsigning-key\n%sntor-onion-key %s\nrouter-signature\n",
+		base64.RawStdEncoding.EncodeToString(ed25519ID[:]), fingerprint,
+		pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: der}),
+		base64.RawStdEncoding.EncodeToString(onionKey[:]))
+	digest := sha1.Sum([]byte(signed))
+	sig, err := rsa.SignPKCS1v15(crand.Reader, key, crypto.Hash(0), digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signed + string(pem.EncodeToMemory(&pem.Block{Type: "SIGNATURE", Bytes: sig})), fingerprint
+}
+
+// serveDescriptor returns an authority with the given fingerprint whose DirPort
+// answers with body.
+func serveDescriptor(t *testing.T, body string, fingerprint [20]byte) *DirAuthority {
+	t.Helper()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(ts.Close)
+	auth := testAuthFromServer(ts)
+	auth.Fingerprint = fingerprint
+	return auth
+}
+
+func TestFetchAuthorityDescriptorPinnedIdentity(t *testing.T) {
+	onionKey, ed25519ID := [32]byte{1}, [32]byte{2}
+	desc, fingerprint := buildAuthorityDescriptor(t, onionKey, ed25519ID)
+
+	auth := serveDescriptor(t, desc, fingerprint)
+	info, err := FetchAuthorityDescriptor(auth)
+	if err != nil {
+		t.Fatalf("genuine descriptor rejected: %v", err)
+	}
+	if info.NodeID != fingerprint || info.NtorOnionKey != onionKey {
+		t.Fatalf("got NodeID %x, onion key %x", info.NodeID, info.NtorOnionKey)
+	}
+	if auth.Ed25519ID != ed25519ID {
+		t.Fatalf("Ed25519ID = %x, want %x", auth.Ed25519ID, ed25519ID)
+	}
+
+	// An Ed25519 identity the caller already pinned is not replaced.
+	auth.Ed25519ID = [32]byte{3}
+	if _, err := FetchAuthorityDescriptor(auth); err != nil {
+		t.Fatal(err)
+	}
+	if auth.Ed25519ID != ([32]byte{3}) {
+		t.Fatalf("existing Ed25519ID was replaced with %x", auth.Ed25519ID)
+	}
+}
+
+// TestFetchAuthorityDescriptorImpostor serves a valid descriptor that an
+// on-path attacker has made with a relay identity of their own.
+func TestFetchAuthorityDescriptorImpostor(t *testing.T) {
+	desc, _ := buildAuthorityDescriptor(t, [32]byte{1}, [32]byte{2})
+	auth := serveDescriptor(t, desc, DirAuthorities[0].Fingerprint)
+	if _, err := FetchAuthorityDescriptor(auth); err == nil || !strings.Contains(err.Error(), "relay identity") {
+		t.Fatalf("expected a relay identity error, got: %v", err)
+	}
+	if auth.Ed25519ID != ([32]byte{}) {
+		t.Fatal("Ed25519ID was taken from a rejected descriptor")
+	}
+}
+
+// TestFetchAuthorityDescriptorUnsignedText adds lines to a genuine descriptor
+// outside the part its signature covers. They must never be used.
+func TestFetchAuthorityDescriptorUnsignedText(t *testing.T) {
+	onionKey, ed25519ID := [32]byte{1}, [32]byte{2}
+	desc, fingerprint := buildAuthorityDescriptor(t, onionKey, ed25519ID)
+	evil := base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32))
+	evil = "master-key-ed25519 " + evil + "\nntor-onion-key " + evil + "\n"
+	tail := evil + desc[strings.Index(desc, "router-signature\n"):]
+
+	for name, body := range map[string]string{
+		"before":           evil + desc,
+		"after":            desc + evil,
+		"second signature": desc + tail,
+		"crlf":             strings.Replace(desc, "router-signature\n", "router-signature\r\n", 1) + tail,
+	} {
+		t.Run(name, func(t *testing.T) {
+			auth := serveDescriptor(t, body, fingerprint)
+			info, err := FetchAuthorityDescriptor(auth)
+			if err != nil {
+				return // refusing the whole response is fine too
+			}
+			if info.NtorOnionKey != onionKey {
+				t.Errorf("used unsigned onion key %x", info.NtorOnionKey)
+			}
+			if auth.Ed25519ID != ed25519ID {
+				t.Errorf("used unsigned Ed25519 identity %x", auth.Ed25519ID)
+			}
+		})
+	}
+}
+
 func TestFetchAuthorityDescriptorHTTPError(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -199,7 +317,7 @@ func TestFetchAuthorityDescriptorHTTPError(t *testing.T) {
 func TestFetchAuthorityDescriptorMissingNtorKey(t *testing.T) {
 	// Serve a descriptor that's missing the ntor-onion-key line.
 	// Fingerprint must be 20 hex bytes (40 chars) with spaces every 4 chars.
-	body := "router test 127.0.0.1 9001 0 0\nfingerprint AAAA BBBB CCCC DDDD EEEE FFFF 0000 1111 2222 3333\n"
+	body := "router test 127.0.0.1 9001 0 0\nfingerprint AAAA BBBB CCCC DDDD EEEE FFFF 0000 1111 2222 3333\nrouter-signature\n"
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(body))
@@ -274,8 +392,8 @@ func TestDirAuthoritiesKnownNicknames(t *testing.T) {
 	expected := map[string]bool{
 		"moria1": true, "tor26": true, "dizum": true,
 		"gabelmoo": true, "dannenberg": true,
-		"maatuska": true, "longclaw": true, "bastet": true,
-		"faravahar": true,
+		"maatuska": true, "longclaw": true, "faravahar": true,
+		"sekhmet": true,
 	}
 	if len(DirAuthorities) != len(expected) {
 		t.Fatalf("expected %d authorities, got %d", len(expected), len(DirAuthorities))
