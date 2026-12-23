@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -122,6 +123,70 @@ func TestReadReportsHowTheStreamEnded(t *testing.T) {
 				t.Errorf("Read after the end = %v", again)
 			}
 		})
+	}
+}
+
+// A caller that stops a download with Close, such as one with a time limit, must not
+// take what it has for the whole.
+func TestCloseIsNotTheEndOfTheData(t *testing.T) {
+	c, fc := openCircuit(t)
+	for name, during := range map[string]bool{"before Read": false, "during Read": true} {
+		t.Run(name, func(t *testing.T) {
+			s := begin(t, c)
+			fc.send(exit, circuit.RelayData, s.ID, []byte("first half"))
+			if got, err := read(t, s); got != "first half" || err != nil {
+				t.Fatalf("Read = %q, %v", got, err)
+			}
+			if during {
+				time.AfterFunc(20*time.Millisecond, func() { _ = s.Close() })
+			} else {
+				_ = s.Close()
+			}
+			for range 2 {
+				err := within(t, "ReadAll", func() error { _, err := io.ReadAll(s); return err })
+				if !errors.Is(err, net.ErrClosed) {
+					t.Errorf("ReadAll = %v, want net.ErrClosed", err)
+				}
+			}
+		})
+	}
+}
+
+func TestReadIntoNothingLosesNothing(t *testing.T) {
+	c, fc := openCircuit(t)
+	s := begin(t, c)
+	fc.send(exit, circuit.RelayData, s.ID, []byte("all "))
+	fc.send(exit, circuit.RelayData, s.ID, []byte("of it"))
+	fc.send(exit, circuit.RelayEnd, s.ID, []byte{reasonDone})
+	fc.sync(t, c)
+
+	err := within(t, "Read", func() error { _, err := s.Read(nil); return err })
+	if err != nil {
+		t.Errorf("Read(nil) = %v", err)
+	}
+	if got, err := io.ReadAll(s); string(got) != "all of it" || err != nil {
+		t.Errorf("then ReadAll = %q, %v", got, err)
+	}
+}
+
+func TestBeginRefusesOnionNames(t *testing.T) {
+	c, fc := openCircuit(t)
+	for _, target := range []string{
+		"name.onion:80", "www.Name.Onion:80", "name.onion.:80", "name.onion", ".onion:80",
+		"name.onion:80:443", "name.onion /:80", "user@name.onion:80", "name.onion\n:80", "http://name.onion/:80",
+	} {
+		if _, err := stream.Begin(c, target); err == nil {
+			t.Errorf("Begin(%q) succeeded", target)
+		}
+	}
+	for _, target := range []string{"name.onion.example:80", "onion:80", "myonion:80", "[2001:db8::1]:80", "192.0.2.1:80", ":80"} {
+		if _, err := stream.Begin(c, target); err != nil {
+			t.Errorf("Begin(%q): %v", target, err)
+		}
+		// This also shows that the relay was not asked for any of the others.
+		if m := fc.next(t, circuit.RelayBegin); !strings.HasPrefix(string(m.data), target+"\x00") {
+			t.Errorf("relay was asked for %q, want %q", m.data, target)
+		}
 	}
 }
 
