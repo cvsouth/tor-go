@@ -18,7 +18,7 @@ import (
 
 // registerTestFingerprint adds a fingerprint to dirAuthorityFingerprints for
 // testing and returns a cleanup function that removes it.
-func registerTestFingerprint(t *testing.T, fp string) {
+func registerTestFingerprint(t testing.TB, fp string) {
 	t.Helper()
 	dirAuthorityFingerprints[fp] = true
 	t.Cleanup(func() {
@@ -45,7 +45,7 @@ func buildTestKeyCert(t *testing.T, fingerprint string, expires time.Time, signi
 
 // signTestKeyCert completes a certificate that starts with the given header
 // lines: it adds both keys and both signatures.
-func signTestKeyCert(t *testing.T, header string, signingKey, identityKey *rsa.PrivateKey) string {
+func signTestKeyCert(t testing.TB, header string, signingKey, identityKey *rsa.PrivateKey) string {
 	t.Helper()
 	idDER := x509.MarshalPKCS1PublicKey(&identityKey.PublicKey)
 	body := header +
@@ -62,7 +62,7 @@ func rsaPublicKeyPEM(key *rsa.PublicKey) string {
 
 // rsaSignaturePEM signs the SHA-1 digest of content the way Tor does, with no
 // ASN.1 DigestInfo prefix.
-func rsaSignaturePEM(t *testing.T, pemType string, key *rsa.PrivateKey, content []byte) string {
+func rsaSignaturePEM(t testing.TB, pemType string, key *rsa.PrivateKey, content []byte) string {
 	t.Helper()
 	digest := sha1.Sum(content)
 	sig, err := rsa.SignPKCS1v15(nil, key, crypto.Hash(0), digest[:])

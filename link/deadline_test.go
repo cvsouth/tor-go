@@ -19,10 +19,14 @@ import (
 	"github.com/cvsouth/tor-go/cell"
 )
 
-// dialFakeRelay does a real Handshake with a relay on the loopback interface.
-// Once the relay's side of the handshake is done, serve runs with its end of the
-// connection, which closes when serve returns.
-func dialFakeRelay(t *testing.T, serve func(*tls.Conn, *cell.Reader)) *Link {
+// fakeRelay is what a relay needs for its side of the link handshake.
+type fakeRelay struct {
+	identity ed25519.PublicKey
+	tls      *tls.Config
+	cells    []cell.Cell // what it sends in the handshake
+}
+
+func newFakeRelay(t *testing.T) *fakeRelay {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -33,13 +37,33 @@ func dialFakeRelay(t *testing.T, serve func(*tls.Conn, *cell.Reader)) *Link {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, identityPriv, _ := ed25519.GenerateKey(rand.Reader)
+	identityPub, identityPriv, _ := ed25519.GenerateKey(rand.Reader)
 	signingPub, signingPriv, _ := ed25519.GenerateKey(rand.Reader)
 	certs := buildCertsPayload([]certEntry{
 		{4, buildTestTorCert(4, 0x01, [32]byte(signingPub), identityPriv)},
 		{5, buildTestTorCertNoExtension(5, 0x03, sha256.Sum256(der), signingPriv)},
 	})
+	return &fakeRelay{
+		identity: identityPub,
+		tls: &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+		},
+		cells: []cell.Cell{
+			cell.NewVersionsCell([]uint16{4, 5}),
+			cell.NewVarCell(0, cell.CmdCerts, certs),
+			cell.NewVarCell(0, cell.CmdAuthChallenge, make([]byte, 34)),
+			cell.NewFixedCell(0, cell.CmdNetInfo),
+		},
+	}
+}
 
+// dialFakeRelay does a real Handshake with a relay on the loopback interface.
+// Once the relay's side of the handshake is done, serve runs with its end of the
+// connection, which closes when serve returns.
+func dialFakeRelay(t *testing.T, serve func(*tls.Conn, *cell.Reader)) *Link {
+	t.Helper()
+	relay := newFakeRelay(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -52,20 +76,12 @@ func dialFakeRelay(t *testing.T, serve func(*tls.Conn, *cell.Reader)) *Link {
 		}
 		defer func() { _ = conn.Close() }()
 		_ = conn.(*net.TCPConn).SetReadBuffer(4096) // so that it fills up quickly
-		tc := tls.Server(conn, &tls.Config{
-			MinVersion:   tls.VersionTLS12,
-			Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
-		})
+		tc := tls.Server(conn, relay.tls)
 		w, r := cell.NewWriter(tc), cell.NewReader(bufio.NewReader(tc))
 		if _, err := r.ReadVersionsCell(); err != nil {
 			return
 		}
-		for _, c := range []cell.Cell{
-			cell.NewVersionsCell([]uint16{4, 5}),
-			cell.NewVarCell(0, cell.CmdCerts, certs),
-			cell.NewVarCell(0, cell.CmdAuthChallenge, make([]byte, 34)),
-			cell.NewFixedCell(0, cell.CmdNetInfo),
-		} {
+		for _, c := range relay.cells {
 			if err := w.WriteCell(c); err != nil {
 				return
 			}
