@@ -19,10 +19,12 @@ import (
 )
 
 // Limits on one directory request. A directory that stops sending is given up
-// on after fetchIdleTimeout. One that keeps sending has fetchTimeout in all,
-// which is enough for a 4 MB consensus at 7 KB/s.
+// on after fetchIdleTimeout. It is not shorter because a connection that loses
+// packets can stand still for some seconds, and what has arrived would be lost.
+// One that keeps sending has fetchTimeout in all, which is enough for a 4 MB
+// consensus at 7 KB/s.
 const (
-	fetchIdleTimeout = time.Minute
+	fetchIdleTimeout = 20 * time.Second
 	fetchTimeout     = 10 * time.Minute
 	directTimeout    = 30 * time.Second // for a request without a circuit
 	maxHeaderBytes   = 64 * 1024
@@ -37,7 +39,7 @@ var errFetchTimeout = errors.New("directory request timed out")
 //
 // urlPath is the HTTP path to request (e.g., "/tor/status-vote/current/consensus-microdesc").
 // maxResponseBytes limits the response body size. The request fails if the
-// directory sends nothing for a minute or takes more than 10 minutes in all.
+// directory sends nothing for 20 seconds or takes more than 10 minutes in all.
 func FetchViaBeginDir(circ *circuit.Circuit, urlPath string, maxResponseBytes int) ([]byte, error) {
 	return fetchViaBeginDir(circ, urlPath, maxResponseBytes, time.Now().Add(fetchTimeout))
 }

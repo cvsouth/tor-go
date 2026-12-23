@@ -144,8 +144,9 @@ func setFirstConsensus(cb *circuitBuilder, consensus *directory.Consensus) {
 }
 
 // fetchConsensus fetches a consensus that is newer than the one the circuit
-// builder has, if any, and those of its microdescriptors that are not cached. If
-// there is no newer one, it returns the one that the circuit builder has.
+// builder has, if any, and those of its microdescriptors that are neither cached
+// nor in that one. If there is no newer one, it returns the one that the circuit
+// builder has.
 func fetchConsensus(cb *circuitBuilder, cache *directory.Cache) (*directory.Consensus, error) {
 	fetch := func(server dirServer) (*bootstrapData, error) {
 		keyCerts, _ := cache.LoadKeyCerts() // new ones are fetched if there are none
@@ -156,7 +157,7 @@ func fetchConsensus(cb *circuitBuilder, cache *directory.Cache) (*directory.Cons
 	if err != nil || consensus == current {
 		return consensus, err
 	}
-	loadMicrodescriptors(consensus, cache)
+	loadMicrodescriptors(consensus, current, cache)
 	if err := populateMicrodescriptors(consensus, cb, cache); err != nil {
 		return nil, err
 	}
@@ -179,7 +180,7 @@ func consensusFromCache(cache *directory.Cache) *directory.Consensus {
 		fmt.Printf("  Not using the cached consensus: %v\n", err)
 		return nil
 	}
-	loadMicrodescriptors(consensus, cache)
+	loadMicrodescriptors(consensus, nil, cache)
 	return consensus
 }
 
@@ -304,14 +305,19 @@ func verifyConsensus(text string, keyCerts []directory.KeyCert) (*directory.Cons
 }
 
 // loadMicrodescriptors reduces the consensus to its useful relays and fills in
-// their microdescriptors from the cache.
-func loadMicrodescriptors(consensus *directory.Consensus, cache *directory.Cache) {
+// their microdescriptors from the cache and from the current consensus, if any.
+// Without the latter, a client that cannot write to its cache would download all of
+// them again at each refresh.
+func loadMicrodescriptors(consensus, current *directory.Consensus, cache *directory.Cache) {
 	consensus.Relays = filterUsefulRelays(consensus.Relays)
 	fmt.Printf("  %d relays with useful flags\n", len(consensus.Relays))
 
 	cachedCount := cache.LoadMicrodescriptors(consensus.Relays)
 	if cachedCount > 0 {
 		fmt.Printf("  Loaded %d relays from microdescriptor cache\n", cachedCount)
+	}
+	if current != nil {
+		directory.CopyMicrodescriptors(consensus.Relays, current.Relays)
 	}
 }
 
