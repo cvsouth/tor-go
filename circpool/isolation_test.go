@@ -2,6 +2,7 @@ package circpool
 
 import (
 	"fmt"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -152,10 +153,48 @@ func TestIsolatedStreamsNeverShare(t *testing.T) {
 	}
 }
 
+// gatedBuilder builds circuits once it is opened.
+type gatedBuilder struct {
+	mockBuilder
+	open chan struct{}
+}
+
+func (b *gatedBuilder) Build() (*circuit.Circuit, io.Closer, error) {
+	<-b.open
+	return b.mockBuilder.Build()
+}
+
+func TestWaitingIsolatedStreamIsNotForgotten(t *testing.T) {
+	builder := &gatedBuilder{open: make(chan struct{})}
+	p := NewPool(builder, PoolConfig{Size: 1, GetTimeout: 5 * time.Second})
+	defer p.Close()
+	waits := make(chan struct{}, 10)
+	p.beforeWait = func() { waits <- struct{}{} }
+
+	// The first circuit goes to the call that waited longest, the shared one.
+	// That fills the pool, but the other call needs a circuit too.
+	results := make(chan error, 2)
+	for _, extra := range []bool{false, true} {
+		go func() {
+			_, err := p.getBefore(time.Now().Add(5*time.Second), extra)
+			results <- err
+		}()
+		<-waits
+		p.mu.Lock()   // free once the call has started to wait
+		p.mu.Unlock() //nolint:staticcheck // nothing to do with it
+	}
+	close(builder.open)
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Errorf("the builder works, but: %v", err)
+		}
+	}
+}
+
 func TestIsolatedStreamsDoNotFallBackToSharing(t *testing.T) {
 	builder := &mockBuilder{failAfter: 1}
 	a := testAssigner(t, builder, PoolConfig{Size: 1, GetTimeout: 50 * time.Millisecond})
-	waitForBuilt(t, builder, 1)
+	waitFor(t, "a circuit", func() bool { return a.pool.ReadyCount() == 1 })
 	assign(t, a, Request{Host: "a.com"})
 	if _, err := a.Assign(Request{Host: "a.com", Isolation: "alice"}); err == nil {
 		t.Error("isolated stream was given a circuit although none could be built for it")

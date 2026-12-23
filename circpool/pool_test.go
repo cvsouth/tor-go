@@ -154,6 +154,30 @@ func TestPoolGetTimesOut(t *testing.T) {
 	}
 }
 
+func TestPoolGetTimesOutWhenTimerFiresEarly(t *testing.T) {
+	// The builder is stuck, so that only the timeout can end the wait.
+	builder := &stuckBuilder{stop: make(chan struct{})}
+	builder.built = 1
+	p := NewPool(builder, PoolConfig{Size: 1, GetTimeout: time.Millisecond})
+	defer p.Close()
+	defer close(builder.stop)
+	p.beforeWait = func() { time.Sleep(20 * time.Millisecond) } // the timer fires now
+
+	got := make(chan error, 1)
+	go func() {
+		_, err := p.Get()
+		got <- err
+	}()
+	select {
+	case err := <-got:
+		if err == nil {
+			t.Fatal("expected timeout error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Get is still waiting long after its timeout")
+	}
+}
+
 func TestPoolRebuildsOnCircuitDeath(t *testing.T) {
 	builder := &mockBuilder{}
 	p := NewPool(builder, PoolConfig{Size: 2})
@@ -281,6 +305,16 @@ func waitForBuilt(t *testing.T, builder *mockBuilder, n int) {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitFor polls until cond is true.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for start := time.Now(); !cond(); time.Sleep(time.Millisecond) {
+		if time.Since(start) > 10*time.Second {
+			t.Fatalf("timeout waiting for %s", what)
+		}
 	}
 }
 
@@ -548,6 +582,8 @@ func TestPoolSaysWhyThereAreNoCircuits(t *testing.T) {
 	defer p.Close()
 	a := NewAssigner(p)
 
+	waitFor(t, "a build to fail", func() bool { return p.lastBuildError() != nil })
+
 	// Two hosts, so that one gets the error from the pool and the other while
 	// it waits for the first.
 	var wg sync.WaitGroup
@@ -559,17 +595,13 @@ func TestPoolSaysWhyThereAreNoCircuits(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	for start := time.Now(); builder.tries.Load() < 3; time.Sleep(time.Millisecond) {
-		if time.Since(start) > 5*time.Second {
-			t.Fatal("the pool stopped trying")
-		}
-	}
+	waitFor(t, "more builds to fail", func() bool { return builder.tries.Load() >= 3 })
 	if n := strings.Count(log.String(), "network is down"); n != 1 {
 		t.Errorf("failure logged %d times, want once:\n%s", n, log.String())
 	}
 
 	builder.up.Store(true)
-	waitForBuilt(t, &builder.mockBuilder, 1)
+	waitFor(t, "a circuit", func() bool { return p.ReadyCount() == 1 })
 	if _, err := a.AssignCircuit("a.example"); err != nil {
 		t.Errorf("assign after the network came back: %v", err)
 	}

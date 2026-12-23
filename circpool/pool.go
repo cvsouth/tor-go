@@ -28,7 +28,8 @@ type PoolConfig struct {
 
 	// MaxExtra limits the circuits an Assigner uses on top of Size (default 64).
 	// Those are the circuits of isolated streams, and circuits that take no new
-	// streams any more but still have some.
+	// streams any more but still have some. An isolated stream that would exceed
+	// it gets an error; streams that are already open are never cut.
 	MaxExtra int
 
 	Logger *slog.Logger // default slog.Default()
@@ -116,6 +117,7 @@ type Pool struct {
 	done         chan struct{}
 	closeOnce    sync.Once
 	wg           sync.WaitGroup
+	beforeWait   func() // set by tests to run just before getBefore waits
 
 	// Only used by the filler.
 	warnedAt time.Time // when a failed build was last logged as a warning
@@ -172,10 +174,12 @@ func (p *Pool) getBefore(deadline time.Time, extra bool) (*circuit.Circuit, erro
 			if entry.isHealthy(p.config.MaxAge) {
 				if extra {
 					p.extra[entry.circ] = entry
-					p.signalFiller()
 				} else {
 					p.inUse[entry.circ] = entry
 				}
+				// Either there is one less in stock now, or this was the one
+				// built for a call that is still waiting for an extra circuit.
+				p.signalFiller()
 				return entry.circ, nil
 			}
 
@@ -199,10 +203,17 @@ func (p *Pool) getBefore(deadline time.Time, extra bool) (*circuit.Circuit, erro
 			p.signalFiller() // the pool may be up to Size and still have none ready
 		}
 
-		// Wait with timeout using a timer that broadcasts on expiry.
+		// Wait with timeout using a timer that broadcasts on expiry. It has to
+		// hold the lock for that: otherwise it can fire before Wait listens, and
+		// this call would sleep on.
 		timer := time.AfterFunc(remaining, func() {
+			p.mu.Lock()
+			defer p.mu.Unlock()
 			p.cond.Broadcast()
 		})
+		if p.beforeWait != nil {
+			p.beforeWait()
+		}
 		p.cond.Wait()
 		timer.Stop()
 	}
