@@ -22,6 +22,7 @@ type RelayInfo struct {
 	Fingerprint    string         // Hex fingerprint string (uppercase, no spaces)
 	SigningKey     *rsa.PublicKey // RSA public key from the signing-key PEM block
 	SignatureBytes []byte         // Raw bytes from the router-signature PEM block
+	Ed25519ID      [32]byte       // Ed25519 identity key; zero if unknown
 }
 
 // ParseDescriptor parses a relay server descriptor text, verifies the RSA
