@@ -22,9 +22,12 @@ type Cache struct {
 	Dir string
 }
 
-// cachedConsensus is the on-disk format for a cached consensus.
+// cachedConsensus is the on-disk format for a cached consensus. The document is
+// stored as bytes, which JSON encodes as base64: a JSON string cannot hold text
+// that is not valid UTF-8, and changing any byte breaks the signatures. Files
+// from before that have no document and count as missing.
 type cachedConsensus struct {
-	Text       string    `json:"text"`
+	Document   []byte    `json:"document"`
 	ValidUntil time.Time `json:"valid_until"`
 	FreshUntil time.Time `json:"fresh_until"`
 }
@@ -72,10 +75,10 @@ func (c *Cache) LoadRecentConsensus(maxExpired time.Duration) (string, bool) {
 	if err := json.Unmarshal(data, &cached); err != nil {
 		return "", false
 	}
-	if time.Now().After(cached.ValidUntil.Add(maxExpired)) {
+	if len(cached.Document) == 0 || time.Now().After(cached.ValidUntil.Add(maxExpired)) {
 		return "", false
 	}
-	return cached.Text, true
+	return string(cached.Document), true
 }
 
 // NeedsRefresh returns true if the cached consensus is past its fresh-until time.
@@ -91,7 +94,7 @@ func (c *Cache) NeedsRefresh() bool {
 	if err := json.Unmarshal(data, &cached); err != nil {
 		return true
 	}
-	return time.Now().After(cached.FreshUntil)
+	return len(cached.Document) == 0 || time.Now().After(cached.FreshUntil)
 }
 
 // SaveConsensus saves a consensus to the cache directory.
@@ -103,7 +106,7 @@ func (c *Cache) SaveConsensus(text string, freshUntil, validUntil time.Time) err
 		return fmt.Errorf("create cache dir: %w", err)
 	}
 	cached := cachedConsensus{
-		Text:       text,
+		Document:   []byte(text),
 		ValidUntil: validUntil,
 		FreshUntil: freshUntil,
 	}
@@ -202,9 +205,10 @@ func (c *Cache) SaveMicrodescriptors(relays []Relay) error {
 
 // cachedKeyCert is the on-disk format for a cached authority key certificate.
 // Only the certificate itself is stored, so that loading it verifies its
-// signatures again instead of trusting the contents of the cache.
+// signatures again instead of trusting the contents of the cache. Like the
+// consensus, it is stored as bytes.
 type cachedKeyCert struct {
-	Text string `json:"text"`
+	Document []byte `json:"document"`
 }
 
 // LoadKeyCerts loads cached authority key certificates, applying the same
@@ -224,7 +228,7 @@ func (c *Cache) LoadKeyCerts() ([]KeyCert, error) {
 
 	var certs []KeyCert
 	for _, cc := range cached {
-		parsed, err := ParseKeyCerts(cc.Text)
+		parsed, err := ParseKeyCerts(string(cc.Document))
 		if err != nil {
 			continue
 		}
@@ -247,7 +251,7 @@ func (c *Cache) SaveKeyCerts(certs []KeyCert) error {
 
 	var cached []cachedKeyCert
 	for _, kc := range certs {
-		cached = append(cached, cachedKeyCert{Text: kc.Text})
+		cached = append(cached, cachedKeyCert{Document: []byte(kc.Text)})
 	}
 
 	data, err := json.Marshal(cached)

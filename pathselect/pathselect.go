@@ -4,7 +4,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"math/big"
-	"net"
+	"net/netip"
 	"slices"
 
 	"github.com/cvsouth/tor-go/directory"
@@ -77,29 +77,23 @@ func selectExit(consensus *directory.Consensus, ports ...uint16) (*directory.Rel
 	return &candidates[idx], nil
 }
 
-// SelectGuard selects a guard relay with Guard+Fast+Running flags, not in the same /16 or family as
-// the exit. It has an Ed25519 identity, without which the link to it could not be authenticated.
+// SelectGuard selects a guard relay with Guard+Fast+Running flags, not in the same network range
+// (/16 for IPv4, /32 for IPv6) or family as the exit. It has an Ed25519 identity, without which the link to it could not be authenticated.
 // Each call draws a new guard. A client should use Guards instead, which keeps to the same few.
 func SelectGuard(consensus *directory.Consensus, exit *directory.Relay) (*directory.Relay, error) {
-	var candidates []directory.Relay
+	var candidates []*directory.Relay
 	var weights []int64
 
-	exitSubnet := subnet16(exit.Address)
-
-	for _, r := range consensus.Relays {
+	for i := range consensus.Relays {
+		r := &consensus.Relays[i]
 		if !r.Flags.Guard || !r.Flags.Fast || !r.Flags.Running || !r.Flags.Valid || !r.HasNtorKey || !r.HasEd25519 {
 			continue
 		}
-		// Same /16 subnet check
-		if subnet16(r.Address) == exitSubnet {
-			continue
-		}
-		// Don't pick the same relay as exit, or one from its family
-		if r.Identity == exit.Identity || r.SameFamily(exit) {
+		if conflict(r, exit) {
 			continue
 		}
 		candidates = append(candidates, r)
-		weights = append(weights, guardWeight(consensus, &r))
+		weights = append(weights, guardWeight(consensus, r))
 	}
 
 	if len(candidates) == 0 {
@@ -110,7 +104,8 @@ func SelectGuard(consensus *directory.Consensus, exit *directory.Relay) (*direct
 	if err != nil {
 		return nil, err
 	}
-	return &candidates[idx], nil
+	selected := *candidates[idx]
+	return &selected, nil
 }
 
 // guardWeight returns the weight for drawing the relay as a guard.
@@ -122,9 +117,10 @@ func guardWeight(consensus *directory.Consensus, r *directory.Relay) int64 {
 	return r.Bandwidth * getWeight(consensus, key, 10000) / 10000
 }
 
-// SelectMiddle selects a middle relay with Fast+Running flags, not in same /16 or family as guard or exit.
+// SelectMiddle selects a middle relay with Fast+Running flags, not in the same network range (/16 for
+// IPv4, /32 for IPv6) or family as guard or exit.
 func SelectMiddle(consensus *directory.Consensus, guard, exit *directory.Relay) (*directory.Relay, error) {
-	var candidates []directory.Relay
+	var candidates []*directory.Relay
 	var weights []int64
 
 	mw := middleWeights{
@@ -133,11 +129,10 @@ func SelectMiddle(consensus *directory.Consensus, guard, exit *directory.Relay) 
 		wme: getWeight(consensus, "Wme", 10000),
 		wmd: getWeight(consensus, "Wmd", 10000),
 	}
-	guardSubnet := subnet16(guard.Address)
-	exitSubnet := subnet16(exit.Address)
 
-	for _, r := range consensus.Relays {
-		if !isMiddleCandidate(r, guard, exit, guardSubnet, exitSubnet) {
+	for i := range consensus.Relays {
+		r := &consensus.Relays[i]
+		if !isMiddleCandidate(r, guard, exit) {
 			continue
 		}
 		candidates = append(candidates, r)
@@ -152,13 +147,14 @@ func SelectMiddle(consensus *directory.Consensus, guard, exit *directory.Relay) 
 	if err != nil {
 		return nil, err
 	}
-	return &candidates[idx], nil
+	selected := *candidates[idx]
+	return &selected, nil
 }
 
 // SelectDirCache selects a directory cache with V2Dir+Fast+Running flags, to be used as the last hop
 // of a circuit for directory requests.
 func SelectDirCache(consensus *directory.Consensus) (*directory.Relay, error) {
-	var candidates []directory.Relay
+	var candidates []*directory.Relay
 	var weights []int64
 
 	weight := middleWeights{
@@ -167,7 +163,8 @@ func SelectDirCache(consensus *directory.Consensus) (*directory.Relay, error) {
 		wme: getWeight(consensus, "Wbe", 10000),
 		wmd: getWeight(consensus, "Wbd", 10000),
 	}
-	for _, r := range consensus.Relays {
+	for i := range consensus.Relays {
+		r := &consensus.Relays[i]
 		if !r.Flags.V2Dir || !r.Flags.Fast || !r.Flags.Running || !r.Flags.Valid || !r.HasNtorKey {
 			continue
 		}
@@ -183,14 +180,15 @@ func SelectDirCache(consensus *directory.Consensus) (*directory.Relay, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &candidates[idx], nil
+	selected := *candidates[idx]
+	return &selected, nil
 }
 
 type middleWeights struct {
 	wmm, wmg, wme, wmd int64
 }
 
-func (mw middleWeights) forRelay(r directory.Relay) int64 {
+func (mw middleWeights) forRelay(r *directory.Relay) int64 {
 	switch {
 	case r.Flags.Guard && r.Flags.Exit:
 		return mw.wmd
@@ -203,18 +201,24 @@ func (mw middleWeights) forRelay(r directory.Relay) int64 {
 	}
 }
 
-func isMiddleCandidate(r directory.Relay, guard, exit *directory.Relay, guardSubnet, exitSubnet string) bool {
+func isMiddleCandidate(r, guard, exit *directory.Relay) bool {
 	if !r.Flags.Fast || !r.Flags.Running || !r.Flags.Valid || !r.HasNtorKey {
 		return false
 	}
-	s := subnet16(r.Address)
-	if s == guardSubnet || s == exitSubnet {
-		return false
-	}
-	if r.SameFamily(guard) || r.SameFamily(exit) {
-		return false
-	}
-	return r.Identity != guard.Identity && r.Identity != exit.Identity
+	return !conflict(r, guard) && !conflict(r, exit)
+}
+
+// sameNetwork reports whether two relays have IPv4 addresses in the same /16 or IPv6
+// addresses in the same /32. An address that is missing matches no other.
+func sameNetwork(a, b *directory.Relay) bool {
+	aIPv4, _ := netip.ParseAddr(a.Address)
+	bIPv4, _ := netip.ParseAddr(b.Address)
+	return samePrefix(aIPv4, bIPv4, 16) || samePrefix(a.IPv6, b.IPv6, 32)
+}
+
+func samePrefix(a, b netip.Addr, bits int) bool {
+	prefix, _ := a.Prefix(bits) // Zero, which contains nothing, if a is not valid
+	return prefix.Contains(b)
 }
 
 func getWeight(c *directory.Consensus, key string, defaultVal int64) int64 {
@@ -222,19 +226,6 @@ func getWeight(c *directory.Consensus, key string, defaultVal int64) int64 {
 		return v
 	}
 	return defaultVal
-}
-
-// subnet16 returns the /16 prefix of an IPv4 address as a string.
-func subnet16(addr string) string {
-	ip := net.ParseIP(addr)
-	if ip == nil {
-		return ""
-	}
-	ip4 := ip.To4()
-	if ip4 == nil {
-		return ""
-	}
-	return fmt.Sprintf("%d.%d", ip4[0], ip4[1])
 }
 
 // weightedRandom selects an index proportional to the given weights using crypto/rand.

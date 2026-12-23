@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"net/netip"
 	"reflect"
 	"runtime"
 	"strings"
@@ -137,6 +138,38 @@ func checkRelay0(t *testing.T, r1 Relay) {
 		}
 	}
 }
+
+func TestParseConsensusIPv6(t *testing.T) {
+	for name, tc := range map[string]struct {
+		lines string // After the "r" line
+		want  string
+	}{
+		"none":                      {"", ""},
+		"one":                       {"a [2001:db8::1]:9001\n", "2001:db8::1"},
+		"extra arguments and CR":    {"a [2001:db8::1]:9001 more\r\n", "2001:db8::1"},
+		"first of several":          {"a [2001:db8::1]:9001\na [2001:db8::2]:9001\n", "2001:db8::1"},
+		"after IPv4":                {"a 192.0.2.1:9001\na [2001:db8::1]:9001\n", "2001:db8::1"},
+		"after malformed":           {"a\na \na [2001:db8::/32]:9001\na [2001:db8::3]\na [2001:db8::1]:9001\n", "2001:db8::1"},
+		"only IPv4":                 {"a 192.0.2.1:9001\n", ""},
+		"IPv4 in the form of IPv6":  {"a [::ffff:192.0.2.1]:9001\n", ""},
+		"unspecified":               {"a [::]:0\n", ""},
+		"belongs to the next relay": {testRouterLine + "a [2001:db8::1]:9001\n", ""},
+	} {
+		c, err := ParseConsensus(testRouterLine + tc.lines + "s Fast Running Valid\n")
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		var want netip.Addr
+		if tc.want != "" {
+			want = netip.MustParseAddr(tc.want)
+		}
+		if got := c.Relays[0].IPv6; got != want {
+			t.Errorf("%s: IPv6 address is %v, want %v", name, got, want)
+		}
+	}
+}
+
+const testRouterLine = "r Test AAAAAAAAAAAAAAAAAAAAAAAAAAA 2025-01-15 11:30:00 1.2.3.4 9001 0\n"
 
 func TestValidateFreshness(t *testing.T) {
 	now := time.Now().UTC()

@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -434,7 +435,10 @@ func TestExtractPEMBlock(t *testing.T) {
 func TestExtractKeyCertFieldsCarriageReturn(t *testing.T) {
 	// Test that \r in lines is handled
 	block := "fingerprint ABCD\r\ndir-key-expires 2030-01-01 00:00:00\r\n"
-	fields := extractKeyCertFields(block)
+	fields, err := extractKeyCertFields(block)
+	if err != nil {
+		t.Fatalf("extractKeyCertFields: %v", err)
+	}
 	if fields.fingerprint != "ABCD" {
 		t.Fatalf("fingerprint = %q, want %q", fields.fingerprint, "ABCD")
 	}
@@ -507,6 +511,98 @@ func TestParseKeyCertsForged(t *testing.T) {
 	}
 	if len(certs) != 1 || !certs[0].SigningKey.Equal(&signingKey.PublicKey) {
 		t.Fatalf("signing key taken from outside the signed text: %+v", certs)
+	}
+}
+
+// TestParseKeyCertsRepeatedField checks certificates that are correctly signed but
+// have a field twice.
+func TestParseKeyCertsRepeatedField(t *testing.T) {
+	signingKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	identityKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	fp := fingerprintFromKey(&identityKey.PublicKey)
+	registerTestFingerprint(t, fp)
+	idDER := x509.MarshalPKCS1PublicKey(&identityKey.PublicKey)
+
+	fingerprint := "fingerprint " + fp + "\n"
+	expires := "dir-key-expires " + time.Now().Add(time.Hour).UTC().Format("2006-01-02 15:04:05") + "\n"
+	header := "dir-key-certificate-version 3\n" + fingerprint + expires
+
+	tests := []struct {
+		name, extra string
+		want        int
+	}{
+		{"nothing repeated", "", 1},
+		{"unknown field repeated", "dir-new a\ndir-new b\n", 1},
+		{"fingerprint", fingerprint, 0},
+		{"dir-key-expires", expires, 0},
+		{"dir-identity-key", "dir-identity-key\n" + rsaPublicKeyPEM(&identityKey.PublicKey), 0},
+		{"dir-signing-key", "dir-signing-key\n" + rsaPublicKeyPEM(&signingKey.PublicKey), 0},
+		{"dir-key-crosscert", "dir-key-crosscert\n" + rsaSignaturePEM(t, "ID SIGNATURE", signingKey, idDER), 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			certs, err := ParseKeyCerts(signTestKeyCert(t, header+tc.extra, signingKey, identityKey))
+			if err != nil {
+				t.Fatalf("ParseKeyCerts: %v", err)
+			}
+			if len(certs) != tc.want {
+				t.Fatalf("got %d certificates, want %d", len(certs), tc.want)
+			}
+		})
+	}
+}
+
+// TestParseKeyCertsHostileSize checks that parsing takes work in proportion to the
+// size of the text. The text comes from a directory that may be hostile, and nothing
+// in it is verified yet. Memory allocated stands in for work, because it does not
+// depend on how busy the machine is.
+func TestParseKeyCertsHostileSize(t *testing.T) {
+	const size = 256 * 1024
+	const maxPerByte = 100
+	fill := func(unit string, size int) string { return strings.Repeat(unit, size/len(unit)) }
+	const start, end = "dir-key-certificate-version 3\n", "\ndir-key-certification\n"
+
+	tests := map[string]string{
+		"dir-identity-key repeated":  start + fill("dir-identity-key\n", size) + end,
+		"dir-signing-key repeated":   start + fill("dir-signing-key\n", size) + end,
+		"dir-key-crosscert repeated": start + fill("dir-key-crosscert\n", size) + end,
+		"many certificates":          fill(start+fill("dir-signing-key\n", 8*1024)+end, size),
+		"empty lines":                start + fill("\n", size) + end,
+		"tiny certificates":          fill(start, size),
+	}
+	for name, text := range tests {
+		t.Run(name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			certs, err := ParseKeyCerts(text)
+			runtime.ReadMemStats(&after)
+			if err != nil || len(certs) != 0 {
+				t.Fatalf("got %d certificates, %v; want none", len(certs), err)
+			}
+			if perByte := (after.TotalAlloc - before.TotalAlloc) / uint64(len(text)); perByte > maxPerByte {
+				t.Errorf("allocated %d bytes for each byte of text, want at most %d", perByte, maxPerByte)
+			}
+		})
+	}
+}
+
+func TestParseKeyCertsTooLarge(t *testing.T) {
+	signingKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	identityKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	fp := fingerprintFromKey(&identityKey.PublicKey)
+	registerTestFingerprint(t, fp)
+	header := "dir-key-certificate-version 3\nfingerprint " + fp + "\ndir-key-expires " +
+		time.Now().Add(time.Hour).UTC().Format("2006-01-02 15:04:05") + "\n"
+
+	for padding, want := range map[int]int{maxKeyCertBytes / 2: 1, maxKeyCertBytes: 0} {
+		padded := header + "dir-new " + strings.Repeat("a", padding) + "\n"
+		certs, err := ParseKeyCerts(signTestKeyCert(t, padded, signingKey, identityKey))
+		if err != nil {
+			t.Fatalf("ParseKeyCerts: %v", err)
+		}
+		if len(certs) != want {
+			t.Errorf("with %d bytes of padding: got %d certificates, want %d", padding, len(certs), want)
+		}
 	}
 }
 

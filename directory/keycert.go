@@ -14,6 +14,10 @@ import (
 	"github.com/cvsouth/tor-go/circuit"
 )
 
+// maxKeyCertBytes is the most text one certificate may take up. A real one is
+// about 2 KB, or 3 KB with the longest keys in use.
+const maxKeyCertBytes = 16 * 1024
+
 // KeyCert represents a parsed directory authority key certificate.
 type KeyCert struct {
 	IdentityFingerprint string         // SHA-1 of identity key DER, uppercase hex
@@ -83,12 +87,18 @@ func splitCertBlocks(text string) []string {
 }
 
 func parseOneKeyCert(block string, now time.Time) (*KeyCert, error) {
+	if len(block) > maxKeyCertBytes {
+		return nil, fmt.Errorf("certificate too large: %d bytes, maximum %d", len(block), maxKeyCertBytes)
+	}
 	signed, certification, err := splitSignedKeyCert(block)
 	if err != nil {
 		return nil, err
 	}
 	// Read fields from the signed text only: anything after it is unauthenticated.
-	fields := extractKeyCertFields(signed)
+	fields, err := extractKeyCertFields(signed)
+	if err != nil {
+		return nil, err
+	}
 
 	if fields.fingerprint == "" {
 		return nil, fmt.Errorf("missing fingerprint")
@@ -168,28 +178,38 @@ type keyCertFields struct {
 	crossCertPEM   string
 }
 
-func extractKeyCertFields(block string) keyCertFields {
+// extractKeyCertFields reads the fields of a certificate. dir-spec allows each of
+// them only once, so a repeat is an error. That also keeps the work linear: each
+// key or signature is searched for once, not once for every repeat.
+func extractKeyCertFields(block string) (keyCertFields, error) {
 	var f keyCertFields
+	seen := make(map[string]bool)
 	lines := strings.Split(block, "\n")
 	for i, line := range lines {
-		line = strings.TrimRight(line, "\r")
-		switch {
-		case strings.HasPrefix(line, "fingerprint "):
-			f.fingerprint = strings.ToUpper(strings.TrimSpace(line[len("fingerprint "):]))
-		case strings.HasPrefix(line, "dir-key-expires "):
-			t, err := time.Parse("2006-01-02 15:04:05", strings.TrimSpace(line[len("dir-key-expires "):]))
+		keyword, arg, _ := strings.Cut(strings.TrimRight(line, "\r"), " ")
+		if seen[keyword] {
+			return f, fmt.Errorf("%s: appears more than once", keyword)
+		}
+		switch keyword {
+		case "fingerprint":
+			f.fingerprint = strings.ToUpper(strings.TrimSpace(arg))
+		case "dir-key-expires":
+			t, err := time.Parse("2006-01-02 15:04:05", strings.TrimSpace(arg))
 			if err == nil {
 				f.expires = t
 			}
-		case line == "dir-identity-key" && i+1 < len(lines):
+		case "dir-identity-key":
 			f.identityKeyPEM = extractPEMBlock(lines[i+1:])
-		case line == "dir-signing-key" && i+1 < len(lines):
+		case "dir-signing-key":
 			f.signingKeyPEM = extractPEMBlock(lines[i+1:])
-		case line == "dir-key-crosscert" && i+1 < len(lines):
+		case "dir-key-crosscert":
 			f.crossCertPEM = extractPEMBlock(lines[i+1:])
+		default:
+			continue
 		}
+		seen[keyword] = true
 	}
-	return f
+	return f, nil
 }
 
 // parseIdentityKey decodes an authority's identity key and checks that it is

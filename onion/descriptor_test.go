@@ -117,6 +117,7 @@ func TestParseDescriptorOuterRejectsForgeries(t *testing.T) {
 		{"line added after the signature", genuine + "revision-counter 43\n", "data after descriptor signature"},
 		{"descriptor of a different service", other.descriptor(t), "signing key is not the blinded key"},
 		{"wrong descriptor version", svc.signDescriptor(strings.Replace(signed, "hs-descriptor 3", "hs-descriptor 4", 1)), "not a version 3"},
+		{"second superencrypted layer", svc.signDescriptor(signed + "superencrypted\n-----BEGIN MESSAGE-----\nAAAA\n-----END MESSAGE-----\n"), "more than one superencrypted layer"},
 		{"no certificate", svc.signDescriptor(strings.Replace(signed, "descriptor-signing-key-cert\n", "other-cert\n", 1)), "no descriptor-signing-key-cert"},
 		{"certificate signed by another key", withCert(func(c *simCert) { c.sign = attackerSign }), "not signed by the blinded key"},
 		{"certificate naming and signed by another key", withCert(func(c *simCert) {
