@@ -1,11 +1,23 @@
 package directory
 
 import (
+	"bufio"
+	"crypto/ed25519"
+	crand "crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"math/rand"
+	"net"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/cvsouth/tor-go/cell"
 	"github.com/cvsouth/tor-go/descriptor"
 )
 
@@ -33,6 +45,94 @@ func TestBootstrapCircuitUnreachable(t *testing.T) {
 		t.Fatal("expected error for unreachable authority with non-zero ed25519")
 	}
 	t.Logf("non-zero ed25519: got expected error: %v", err)
+}
+
+// serveLinkIdentity starts a TLS server that proves the given Ed25519 identity
+// in a CERTS cell and then hangs up. It returns the server's port.
+func serveLinkIdentity(t *testing.T, identity ed25519.PrivateKey) uint16 {
+	t.Helper()
+	signingPub, signing, err := ed25519.GenerateKey(crand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour)}
+	tlsCert, err := x509.CreateCertificate(crand.Reader, template, template, signingPub, signing)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// torCert builds a certificate in the format of cert-spec section 2.1.
+	torCert := func(certType, keyType uint8, key []byte, signer ed25519.PrivateKey) []byte {
+		c := []byte{1, certType}
+		c = binary.BigEndian.AppendUint32(c, uint32(time.Now().Add(2*time.Hour).Unix()/3600))
+		c = append(append(c, keyType), key...)
+		c = append(c, 1, 0, 32, 4, 0) // one extension: the signing key
+		c = append(c, signer.Public().(ed25519.PublicKey)...)
+		c = append(c, ed25519.Sign(signer, c)...)
+		return append(binary.BigEndian.AppendUint16([]byte{certType}, uint16(len(c))), c...)
+	}
+	tlsHash := sha256.Sum256(tlsCert)
+	certs := append([]byte{2}, torCert(4, 1, signingPub, identity)...)
+	certs = append(certs, torCert(5, 3, tlsHash[:], signing)...)
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{tlsCert}, PrivateKey: signing}},
+		MinVersion:   tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		if _, err := cell.NewReader(bufio.NewReader(conn)).ReadVersionsCell(); err != nil {
+			return
+		}
+		w := cell.NewWriter(conn)
+		_ = w.WriteCell(cell.NewVersionsCell([]uint16{4, 5}))
+		_ = w.WriteCell(cell.NewVarCell(0, cell.CmdCerts, certs))
+	}()
+	return uint16(ln.Addr().(*net.TCPAddr).Port)
+}
+
+// TestBootstrapCircuitPinsLinkIdentity checks that the Ed25519 identity in an
+// authority's signed descriptor is the one its link has to prove.
+func TestBootstrapCircuitPinsLinkIdentity(t *testing.T) {
+	authorityPub, authority, err := ed25519.GenerateKey(crand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, impostor, err := ed25519.GenerateKey(crand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc, fingerprint := buildAuthorityDescriptor(t, [32]byte{1}, [32]byte(authorityPub))
+
+	for _, tt := range []struct {
+		name    string
+		key     ed25519.PrivateKey
+		wantErr string
+	}{
+		{"authority", authority, "read AUTH_CHALLENGE"}, // past the pin; the test server stops there
+		{"impostor", impostor, "identity pinning failed"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			auth := serveDescriptor(t, desc, fingerprint)
+			auth.ORPort = serveLinkIdentity(t, tt.key)
+			info, err := FetchAuthorityDescriptor(auth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, err = BootstrapCircuit(auth, info, slog.Default())
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("got error %v, want one containing %q", err, tt.wantErr)
+			}
+		})
+	}
 }
 
 func TestBootstrapCircuitIntegration(t *testing.T) {

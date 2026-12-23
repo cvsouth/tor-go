@@ -35,6 +35,30 @@ bandwidth-weights Wbd=0 Wbe=0 Wbg=4131 Wbm=10000
 	})
 }
 
+func FuzzParseSignatureBlocks(f *testing.F) {
+	const head = "network-status-version 3 microdesc\ndirectory-signature sha256 AA BB\n"
+
+	// Seed: valid block
+	f.Add(head + "-----BEGIN SIGNATURE-----\nAAAA\n-----END SIGNATURE-----\n")
+
+	// Seed: markers in the wrong order (used to panic)
+	f.Add(head + "-----END SIGNATURE-----\n-----BEGIN SIGNATURE-----\n")
+
+	// Seed: missing end marker
+	f.Add(head + "-----BEGIN SIGNATURE-----\nAAAA\n")
+
+	// Seed: item with no arguments, twice
+	f.Add("\ndirectory-signature \ndirectory-signature ")
+
+	// Seed: empty
+	f.Add("")
+
+	f.Fuzz(func(t *testing.T, text string) {
+		// Must not panic on any input.
+		_ = parseSignatureBlocks(text)
+	})
+}
+
 func FuzzParseMicrodescriptor(f *testing.F) {
 	// Seed: valid microdescriptor
 	f.Add("onion-key\nntor-onion-key AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nid ed25519 BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\n")
