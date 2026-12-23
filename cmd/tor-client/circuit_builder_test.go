@@ -51,8 +51,9 @@ func TestCircuitBuilderLeavesReadLoopToOnion(t *testing.T) {
 				t.Fatalf("BuildCircuit: %v", err)
 			}
 			defer func() { _ = built.LinkCloser.Close() }()
-			if want := cb.consensus.Relays[2].Ed25519ID; target == nil && built.LastHop.Ed25519ID != want {
-				t.Errorf("rendezvous point has Ed25519 identity %x, want %x", built.LastHop.Ed25519ID, want)
+			// In this network the Ed25519 identities follow from the others.
+			if last := built.LastHop; target == nil && last.Ed25519ID != [32]byte{last.NodeID[0]} {
+				t.Errorf("rendezvous point %x has Ed25519 identity %x", last.NodeID, last.Ed25519ID)
 			}
 
 			if err := built.Circuit.SendRelay(circuit.RelayEstablishRendezvous, 0, make([]byte, 20)); err != nil {
@@ -110,7 +111,18 @@ type loopbackRelay struct {
 	// onCell, if set, is called for each cell before it is handled, with the number
 	// of its connection. It can block, and returns whether to ignore the cell.
 	onCell func(conn int32, c cell.Cell) bool
+	// onExtend, if set, is called when a circuit is to be extended to a relay.
+	onExtend func(circID uint32, relay [20]byte) extendAnswer
 }
+
+// extendAnswer is what comes of extending a circuit to a relay.
+type extendAnswer int
+
+const (
+	extendWorks extendAnswer = iota
+	extendRefused
+	extendIgnored
+)
 
 func newLoopbackRelay(t *testing.T) *loopbackRelay {
 	t.Helper()
@@ -196,17 +208,17 @@ func newLoopbackRelay(t *testing.T) *loopbackRelay {
 // relay is the only guard.
 func (r *loopbackRelay) circuitBuilder() *circuitBuilder {
 	relay := func(addr string, port uint16, id [20]byte, flags directory.RelayFlags) directory.Relay {
-		flags.Running, flags.Valid = true, true
+		flags.Fast, flags.Stable, flags.Running, flags.Valid = true, true, true, true
 		return directory.Relay{
 			Address: addr, ORPort: port, Identity: id, Flags: flags, Bandwidth: 1000,
 			NtorOnionKey: [32]byte(r.ntorPub), HasNtorKey: true, Ed25519ID: [32]byte{id[0]}, HasEd25519: true,
 		}
 	}
-	guard := relay("127.0.0.1", uint16(r.ln.Addr().(*net.TCPAddr).Port), r.identity, directory.RelayFlags{Guard: true, Fast: true})
+	guard := relay("127.0.0.1", uint16(r.ln.Addr().(*net.TCPAddr).Port), r.identity, directory.RelayFlags{Guard: true})
 	guard.Ed25519ID = [32]byte(r.edID)
 	return &circuitBuilder{logger: testLogger(), consensus: &directory.Consensus{ValidUntil: time.Now().Add(time.Hour), Relays: []directory.Relay{
 		guard,
-		relay("10.1.0.1", 9001, [20]byte{1}, directory.RelayFlags{Fast: true}),
+		relay("10.1.0.1", 9001, [20]byte{1}, directory.RelayFlags{}),
 		relay("10.2.0.1", 9001, [20]byte{2}, directory.RelayFlags{Exit: true}),
 	}}}
 }
@@ -277,6 +289,22 @@ func sendReply(out *cell.Writer, reply cell.Cell) {
 	}
 }
 
+// extend reports whether a circuit can be extended as an EXTEND2 message asks for. If
+// not, it returns the answer, or nil if there is none.
+func (r *loopbackRelay) extend(circID uint32, msg []byte) (reply cell.Cell, works bool) {
+	if r.onExtend == nil {
+		return nil, true
+	}
+	// NSPEC(1) | IPv4 specifier(8) | type and length(2) of the RSA identity
+	switch r.onExtend(circID, [20]byte(msg[11:31])) {
+	case extendRefused:
+		return cell.NewFixedCell(circID, cell.CmdDestroy), false
+	case extendIgnored:
+		return nil, false
+	}
+	return nil, true
+}
+
 // answer replies to a relay cell as the last hop, or returns nil if it needs no
 // reply. For EXTEND2 it also returns the new hop.
 func (r *loopbackRelay) answer(hops []relayHop, c cell.Cell) (cell.Cell, *relayHop, error) {
@@ -298,6 +326,9 @@ func (r *loopbackRelay) answer(hops []relayHop, c cell.Cell) (cell.Cell, *relayH
 	var replyData []byte
 	switch msg[0] {
 	case circuit.RelayExtend2:
+		if reply, works := r.extend(c.CircID(), data); !works {
+			return reply, nil, nil
+		}
 		reply, hop := r.ntorReply(data[len(data)-84:])
 		replyCmd, replyData, newHop = circuit.RelayExtended2, reply, &hop
 	case circuit.RelayEstablishRendezvous:

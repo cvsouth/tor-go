@@ -238,12 +238,14 @@ type BuiltCircuit struct {
 	LastHop    *descriptor.RelayInfo // Info about the last relay in the circuit
 }
 
-// CircuitBuilder abstracts the ability to build a 3-hop Tor circuit.
+// CircuitBuilder abstracts the ability to build a Tor circuit.
 type CircuitBuilder interface {
-	// BuildCircuit builds a 3-hop circuit. If target is non-nil, it is used
-	// as the last hop instead of a randomly selected exit. The circuit's read
-	// loop must not be running yet: the introduction and rendezvous messages
-	// are read with ReceiveRelaySetup, which cannot be used once it is.
+	// BuildCircuit builds a circuit to target, which is an HSDir or an introduction
+	// point. An onion service may have chosen it, so there must be at least three hops
+	// before it, and it must not decide which guard is used. If target is nil, the
+	// circuit ends at a random relay that can be the rendezvous point. The circuit's
+	// read loop must not be running yet: the introduction and rendezvous messages are
+	// read with ReceiveRelaySetup, which cannot be used once it is.
 	BuildCircuit(target *descriptor.RelayInfo) (*BuiltCircuit, error)
 }
 
@@ -480,7 +482,7 @@ func tryIntroPoint(
 		return fmt.Errorf("build INTRODUCE1: %w", err)
 	}
 
-	// Build a 3-hop circuit to the introduction point.
+	// Build a circuit to the introduction point.
 	logger.Debug("building intro circuit")
 	introBuilt, err := builder.BuildCircuit(relay)
 	if err != nil {
