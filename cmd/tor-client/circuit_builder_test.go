@@ -260,15 +260,20 @@ func (r *loopbackRelay) serve(tcp net.Conn) error {
 			if err != nil {
 				return err
 			}
-			if reply != nil {
-				_ = out.WriteCell(reply)
-			}
+			sendReply(out, reply)
 			if hop != nil {
 				circuits[id] = append(circuits[id], *hop)
 			}
 		default:
 			return fmt.Errorf("unexpected cell command %d", c.Command())
 		}
+	}
+}
+
+// sendReply sends what answer returned.
+func sendReply(out *cell.Writer, reply cell.Cell) {
+	if reply != nil {
+		_ = out.WriteCell(reply)
 	}
 }
 
