@@ -31,6 +31,10 @@ import (
 // takes about 100 kB.
 var maxConns = 1024 // Changed by tests
 
+// requestTimeout is how long it can take to receive a request and to connect to its
+// destination, not counting WaitReady.
+const requestTimeout = 2 * time.Minute
+
 // lingerTimeout is how long an application gets to close its side after the
 // destination has closed.
 const lingerTimeout = 5 * time.Second
@@ -86,6 +90,11 @@ type Server struct {
 	// OnionDialer, if set, is used instead of OnionHandler. It can keep connections
 	// apart by the request's Isolation, which stays empty without an Assigner.
 	OnionDialer func(req circpool.Request) (io.ReadWriteCloser, error)
+
+	// WaitReady, if set, is called for each request before the server acts on it. It can
+	// hold the request while Tor cannot be used yet. If it returns an error, the
+	// application is told that the request has timed out.
+	WaitReady func() error
 
 	Logger *slog.Logger
 
@@ -244,8 +253,8 @@ func (s *Server) waitForSlot(slots chan<- struct{}) bool {
 func (s *Server) handleConn(conn net.Conn) {
 	defer func() { _ = conn.Close() }()
 
-	// Set initial deadline for handshake + connect (2 minutes)
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Minute))
+	// Set initial deadline for handshake + connect
+	_ = conn.SetDeadline(time.Now().Add(requestTimeout))
 
 	// SOCKS5 version handshake
 	isolation, err := s.doHandshake(conn)
@@ -258,6 +267,15 @@ func (s *Server) handleConn(conn net.Conn) {
 	if err != nil {
 		s.logNoRequest("request failed", err)
 		return
+	}
+	if s.WaitReady != nil {
+		err := s.WaitReady()
+		_ = conn.SetDeadline(time.Now().Add(requestTimeout)) // it may have taken that long
+		if err != nil {
+			s.Logger.Debug("request not served", "error", err)
+			sendReply(conn, replyExpired)
+			return
+		}
 	}
 	host, port := splitHostPort(target)
 	if cmd == cmdResolve {

@@ -151,3 +151,52 @@ func TestResolveGoesOnWithoutAnswer(t *testing.T) {
 		_ = app.Close()
 	})
 }
+
+// TestWaitReady verifies that all requests wait until the server is ready, which can
+// take as long as a request itself, and what the application is told if it is not.
+func TestWaitReady(t *testing.T) {
+	const onion = "\x03\x3e" + "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion"
+	for _, tt := range []struct {
+		name    string
+		cmd     byte
+		address string
+		err     error
+		reply   byte
+	}{
+		{"ready", cmdConnect, onion, nil, replySuccess},
+		{"connect", cmdConnect, name("a.example"), io.EOF, replyExpired},
+		{"onion service", cmdConnect, onion, io.EOF, replyExpired},
+		{"resolve", cmdResolve, name("a.example"), io.EOF, replyExpired},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ready := false
+				server := &Server{
+					Logger: slog.New(slog.DiscardHandler),
+					WaitReady: func() error {
+						time.Sleep(requestTimeout)
+						ready = tt.err == nil
+						return tt.err
+					},
+					OnionHandler: func(string, uint16) (io.ReadWriteCloser, error) {
+						if !ready {
+							t.Error("the request did not wait")
+						}
+						time.Sleep(requestTimeout - time.Second)
+						return &fakeRemote{response: strings.NewReader(""), closed: make(chan struct{})}, nil
+					},
+				}
+				app, conn := net.Pipe()
+				go server.handleConn(conn)
+				_, _ = io.WriteString(app, "\x05\x01\x00")
+				_, _ = io.ReadFull(app, make([]byte, 2))
+				_, _ = io.WriteString(app, "\x05"+string([]byte{tt.cmd})+"\x00"+tt.address+"\x00\x50")
+				var reply [10]byte
+				if _, err := io.ReadFull(app, reply[:]); err != nil || reply[1] != tt.reply {
+					t.Errorf("got reply %d, %v; want %d", reply[1], err, tt.reply)
+				}
+				_ = app.Close()
+			})
+		})
+	}
+}
