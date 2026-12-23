@@ -118,3 +118,15 @@ func TestEarlyDataIsPassedOn(t *testing.T) {
 		}
 	})
 }
+
+// TestStopDoesNotMeanGone checks that the deadline which ends the reading is not taken
+// for an application that has closed its connection.
+func TestStopDoesNotMeanGone(t *testing.T) {
+	conn, app := net.Pipe()
+	defer func() { _, _ = conn.Close(), app.Close() }()
+	gone, stop := watch(conn)
+	stop()
+	if gone.Err() != nil {
+		t.Error("an application that is still there counts as gone")
+	}
+}
