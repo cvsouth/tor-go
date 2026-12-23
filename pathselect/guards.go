@@ -58,10 +58,11 @@ type Guards struct {
 	Dir    string       // Directory for the state file; empty for none
 	Logger *slog.Logger // slog.Default() if nil
 
-	mu      sync.Mutex
-	loaded  bool
-	unsaved bool
-	sample  []*guard // In order of preference: used guards first, then as sampled
+	mu        sync.Mutex
+	loaded    bool
+	unsaved   bool
+	sample    []*guard             // In order of preference: used guards first, then as sampled
+	consensus *directory.Consensus // The latest one that Select was given
 }
 
 // guard is a sampled guard. The exported fields are kept in the state file. Their
@@ -199,7 +200,7 @@ func (s *Guards) Succeeded(identity [20]byte) bool {
 	}
 	now := time.Now()
 	g.workedAt = now
-	g.failingSince, g.failedAt, g.retryDelay = time.Time{}, time.Time{}, 0
+	g.forgetFailures()
 
 	retry := false
 	for _, ahead := range s.sample[:slices.Index(s.sample, g)] {
@@ -222,6 +223,10 @@ func (s *Guards) Succeeded(identity [20]byte) bool {
 		s.save()
 	}
 	return true
+}
+
+func (g *guard) forgetFailures() {
+	g.failingSince, g.failedAt, g.retryDelay = time.Time{}, time.Time{}, 0
 }
 
 func (s *Guards) find(identity [20]byte) *guard {
@@ -303,6 +308,13 @@ func nextDelay(last time.Duration, known bool) time.Duration {
 func (s *Guards) update(consensus *directory.Consensus, now time.Time) error {
 	s.load()
 
+	// A circuit that was begun before the consensus was replaced must not bring the
+	// old one back.
+	if s.consensus != nil && consensus.ValidAfter.Before(s.consensus.ValidAfter) {
+		consensus = s.consensus
+	}
+	s.consensus = consensus
+
 	listed := make(map[relayID]*directory.Relay)
 	for i := range consensus.Relays {
 		if r := &consensus.Relays[i]; canBeGuard(r) {
@@ -310,7 +322,12 @@ func (s *Guards) update(consensus *directory.Consensus, now time.Time) error {
 		}
 	}
 	for _, g := range s.sample {
-		g.relay = listed[g.Identity]
+		relay := listed[g.Identity]
+		if relay != nil && (g.relay == nil || !sameContact(relay, g.relay)) {
+			// It is back, or has another address or key, so it may well work now.
+			g.forgetFailures()
+		}
+		g.relay = relay
 	}
 	// An outdated consensus, or a wrong clock, must not make the client drop guards.
 	if !now.Before(consensus.ValidAfter) && now.Before(consensus.ValidUntil) {
@@ -321,6 +338,11 @@ func (s *Guards) update(consensus *directory.Consensus, now time.Time) error {
 	}
 	s.save()
 	return nil
+}
+
+// sameContact reports whether connecting to the relay takes the same address and keys.
+func sameContact(a, b *directory.Relay) bool {
+	return a.Address == b.Address && a.ORPort == b.ORPort && a.Ed25519ID == b.Ed25519ID && a.NtorOnionKey == b.NtorOnionKey
 }
 
 // canBeGuard reports whether the consensus lists the relay as a guard, and it is

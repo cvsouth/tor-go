@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -107,7 +108,7 @@ func TestCircuitBuilderChecksGuardIdentity(t *testing.T) {
 // TestCircuitBuilderKeepsItsGuard checks that the client keeps to one guard for all
 // circuits, also after a restart, and that it moves on when that guard fails.
 func TestCircuitBuilderKeepsItsGuard(t *testing.T) {
-	consensus := &directory.Consensus{Relays: []directory.Relay{
+	consensus := &directory.Consensus{ValidUntil: time.Now().Add(time.Hour), Relays: []directory.Relay{
 		pathRelay(100, "10.2.0.1", directory.RelayFlags{}),
 		pathRelay(101, "10.3.0.1", directory.RelayFlags{Exit: true}),
 	}}
@@ -164,6 +165,51 @@ func TestCircuitBuilderKeepsItsGuard(t *testing.T) {
 	}
 	if next := contacted(); len(next) != 1 || next[0] == first[0] {
 		t.Fatalf("client created circuits through %d guards after the first one stopped, want 1 other", len(next))
+	}
+}
+
+// TestCircuitBuilderFollowsNewConsensus replaces the consensus while circuits are
+// being built. In the new one, the client's guard has another address and other keys.
+func TestCircuitBuilderFollowsNewConsensus(t *testing.T) {
+	before, after := startFakeGuard(t), startFakeGuard(t)
+	now := time.Now()
+	consensus := func(guard *fakeGuard, validAfter time.Time) *directory.Consensus {
+		return &directory.Consensus{ValidAfter: validAfter, ValidUntil: now.Add(time.Hour), Relays: []directory.Relay{
+			guard.relay,
+			pathRelay(2, "10.2.0.1", directory.RelayFlags{}),
+			pathRelay(3, "10.3.0.1", directory.RelayFlags{Exit: true}),
+		}}
+	}
+	cb := &circuitBuilder{logger: testLogger(), consensus: consensus(before, now.Add(-time.Hour))}
+	build := func() {
+		if _, err := cb.tryBuildCircuit(nil); err == nil {
+			t.Error("built a circuit, but the fake guards do not support that")
+		}
+	}
+
+	build()
+	if before.creates.Load() != 1 {
+		t.Fatal("client did not use its guard")
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for after.creates.Load() == 0 && !t.Failed() {
+				build()
+				if time.Since(now) > 10*time.Second {
+					t.Error("client did not contact its guard at the new address")
+				}
+			}
+		})
+	}
+	cb.setConsensus(consensus(after, now))
+	wg.Wait()
+
+	before.creates.Store(0)
+	after.creates.Store(0)
+	build()
+	if before.creates.Load() != 0 || after.creates.Load() != 1 {
+		t.Error("client did not keep to the new address of its guard")
 	}
 }
 

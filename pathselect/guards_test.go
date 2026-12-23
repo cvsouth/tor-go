@@ -8,8 +8,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -361,6 +363,133 @@ func TestGuardsUnlisted(t *testing.T) {
 			t.Error("client kept a guard that was not listed for 21 days")
 		}
 	})
+}
+
+// replaceConsensus gives the client a new consensus, as a refresh does while it
+// runs. The old one stays as it was.
+func (n *guardNet) replaceConsensus(change func()) (old *directory.Consensus) {
+	old = n.consensus
+	next := *old
+	next.Relays = slices.Clone(old.Relays)
+	n.consensus = &next
+	change()
+	n.renewConsensus()
+	return old
+}
+
+func TestGuardsFollowNewConsensus(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newGuardNet(t, 300)
+		first, _ := n.connect(&exit)
+		second := n.sampled()[1]
+		// fail makes the first guard fail for a day, so that its retry delay is long.
+		fail := func() {
+			t.Helper()
+			n.works = func(id [20]byte) bool { return id != first }
+			for range 24 * 60 {
+				n.connect(&exit)
+				time.Sleep(time.Minute)
+			}
+			for n.guards.find(first).retryDelay < 10*time.Minute {
+				n.connect(&exit)
+				time.Sleep(time.Minute)
+			}
+			n.works = func([20]byte) bool { return true }
+			n.mustUse(second)
+		}
+
+		for name, change := range map[string]func(r *directory.Relay){
+			"address":          func(r *directory.Relay) { r.Address = "172.16.0.1" },
+			"port":             func(r *directory.Relay) { r.ORPort++ },
+			"onion key":        func(r *directory.Relay) { r.NtorOnionKey[0]++ },
+			"Ed25519 identity": func(r *directory.Relay) { r.Ed25519ID[1]++ },
+		} {
+			fail()
+			n.replaceConsensus(func() { change(n.relay(first)) })
+			got, err := n.guards.Select(n.consensus, &exit)
+			if err != nil || !reflect.DeepEqual(got, n.relay(first)) {
+				t.Errorf("new %s: client selected %+v, %v; want the guard as the new consensus lists it", name, got, err)
+			}
+			n.mustUse(first)
+		}
+
+		// The guard leaves the consensus while it is down, and then comes back.
+		fail()
+		var gone directory.Relay
+		n.replaceConsensus(func() {
+			gone = *n.relay(first)
+			n.consensus.Relays = slices.DeleteFunc(n.consensus.Relays, func(r directory.Relay) bool { return r.Identity == first })
+		})
+		n.mustUse(second)
+		n.replaceConsensus(func() { n.consensus.Relays = append(n.consensus.Relays, gone) })
+		n.mustUse(first)
+
+		// It stays up but loses the Guard flag for a while.
+		n.replaceConsensus(func() { n.relay(first).Flags.Guard = false })
+		n.mustUse(second)
+		n.replaceConsensus(func() { n.relay(first).Flags.Guard = true })
+		n.mustUse(first)
+		if len(n.tried) != 2 {
+			t.Errorf("client connected to %d guards, want 2", len(n.tried))
+		}
+	})
+}
+
+// TestGuardsIgnoreOlderConsensus is about a circuit that was begun just before the
+// consensus was replaced.
+func TestGuardsIgnoreOlderConsensus(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newGuardNet(t, 300)
+		first, _ := n.connect(&exit)
+		second := n.sampled()[1]
+		time.Sleep(time.Hour)
+		old := n.replaceConsensus(func() { n.relay(first).Flags.Guard = false })
+		n.mustUse(second)
+		since := n.guards.find(first).UnlistedSince
+
+		if relay, err := n.guards.Select(old, &exit); err != nil || relay.Identity != second {
+			t.Errorf("Select with the old consensus = %v, %v; want the second guard", relay, err)
+		}
+		n.mustUse(second)
+		if got := n.guards.find(first).UnlistedSince; since.IsZero() || !got.Equal(since) {
+			t.Errorf("the date since when the guard is not listed changed from %v to %v", since, got)
+		}
+	})
+}
+
+// TestGuardsConcurrentUse is mostly for the race detector: circuits are built while
+// the consensus is replaced.
+func TestGuardsConcurrentUse(t *testing.T) {
+	n := newGuardNet(t, 100)
+	first, _ := n.connect(&exit)
+	listed := n.consensus
+	n.replaceConsensus(func() { n.relay(first).Flags.Guard = false })
+	n.consensus.ValidAfter = listed.ValidAfter // So that each of the two replaces the other
+	consensuses := []*directory.Consensus{listed, n.consensus}
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			for j := range 50 {
+				relay, err := n.guards.Select(consensuses[(i+j)%2], &exit)
+				if err != nil {
+					t.Errorf("Select: %v", err)
+					return
+				}
+				n.guards.Succeeded(relay.Identity)
+			}
+		})
+	}
+	wg.Wait()
+	used := 0
+	for _, g := range n.guards.sample {
+		if !g.UsedOn.IsZero() {
+			used++
+		}
+	}
+	if used != 2 {
+		t.Errorf("client used %d guards, want the first two", used)
+	}
 }
 
 func TestGuardsSampleSize(t *testing.T) {
