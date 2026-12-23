@@ -474,7 +474,7 @@ func countNtorKeys(relays []directory.Relay) int {
 func runSOCKSProxy(ln net.Listener, pool *circpool.Pool, assigner *circpool.Assigner, cb *circuitBuilder, logger *slog.Logger) error {
 	fmt.Printf("\nStarting SOCKS5 proxy on %s...\n", ln.Addr())
 
-	onions := onion.NewClient(cb, cb.currentConsensus, logger)
+	onions := newOnionClient(cb, logger)
 	srv := &socks.Server{
 		Logger:   logger,
 		Assigner: assigner,
@@ -500,6 +500,12 @@ func runSOCKSProxy(ln net.Listener, pool *circpool.Pool, assigner *circpool.Assi
 		return err
 	}
 	return nil
+}
+
+func newOnionClient(cb *circuitBuilder, logger *slog.Logger) *onion.Client {
+	onions := onion.NewClient(cb, cb.currentConsensus, logger)
+	onions.SecondLink = cb.links.MayBeSecond
+	return onions
 }
 
 func relayInfoFromConsensus(relay *directory.Relay) *descriptor.RelayInfo {

@@ -30,6 +30,12 @@ const (
 // Client connects to onion services. It keeps the descriptor and the rendezvous
 // circuit of a service for the next connections to it, in memory only.
 type Client struct {
+	// SecondLink, if set, reports whether the guard may count two connections from this
+	// client, as link.Links.MayBeSecond does. A guard limits how many circuits such a
+	// client can create, and the Client then keeps within that. It must not call the
+	// Client. Set it before the first call of Connect.
+	SecondLink func() bool
+
 	builder   CircuitBuilder
 	consensus func() *directory.Consensus
 	logger    *slog.Logger
@@ -78,16 +84,17 @@ func NewClient(builder CircuitBuilder, consensus func() *directory.Consensus, lo
 		logger = slog.Default()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Client{
+	c := &Client{
 		ctx:       ctx,
 		cancel:    cancel,
 		builder:   builder,
 		consensus: consensus,
 		logger:    logger,
 		reuse:     circuitReuse,
-		builds:    buildQueue{interval: buildInterval},
 		services:  make(map[serviceKey]*service),
 	}
+	c.builds.limited = func() bool { return c.SecondLink != nil && c.SecondLink() }
+	return c
 }
 
 // errClientClosed is what Connect returns after Close.

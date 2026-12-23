@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"net"
 	"testing"
 	"time"
 
@@ -69,6 +70,31 @@ func TestTargetNotBlamedForGuards(t *testing.T) {
 		r := attemptResult{err: errors.New("no answer"), began: time.Now().Add(-took)}
 		if gaveUp := attempts.failed(r); gaveUp != want || attempts.start() == want {
 			t.Errorf("a guard failed after %v: gave up: %v, want %v", took, gaveUp, want)
+		}
+	}
+}
+
+// TestOnionClientKnowsOfSecondLink checks that the client for onion services is told when
+// the guard may count another connection.
+func TestOnionClientKnowsOfSecondLink(t *testing.T) {
+	cb := newLoopbackRelay(t).circuitBuilder()
+	var conn net.Conn
+	cb.links.Dial = func(addr string) (_ net.Conn, err error) {
+		conn, err = net.Dial("tcp", addr)
+		return conn, err
+	}
+	onions := newOnionClient(cb, testLogger())
+	defer onions.Close()
+	built := mustBuild(t, cb)
+	built.Circuit.StartReadLoop()
+	if onions.SecondLink() {
+		t.Error("reported a second connection next to the first one")
+	}
+	_ = conn.Close() // The client cannot tell the relay now that the link has ended
+	waitFor(t, "the circuit to end", built.Circuit.Done())
+	for deadline := time.Now().Add(10 * time.Second); !onions.SecondLink(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("a lost connection does not count")
 		}
 	}
 }

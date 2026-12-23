@@ -162,6 +162,9 @@ func testStalledRelay(t *testing.T, cells int) {
 	if _, err := l.RegisterCircuit(circID + 1); err == nil {
 		t.Fatal("link still accepts circuits after a write timed out")
 	}
+	if !l.lost.Load() {
+		t.Error("the relay counts as told that the link has ended")
+	}
 }
 
 // TestIdleLinkOutlivesWriteTimeout verifies that the deadline applies to a write

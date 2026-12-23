@@ -102,6 +102,7 @@ type Link struct {
 	readLoopOnce    sync.Once
 	readLoopStarted bool // true after StartReadLoop; guarded by circuitsMu
 	destroyOnce     sync.Once
+	lost            atomic.Bool // the link ended, or went silent, without the relay being told
 
 	watch *watch // nil unless Watch was called
 }
@@ -210,6 +211,7 @@ func (l *Link) runReadLoop() {
 		c, err := l.Reader.ReadCell()
 		if err != nil {
 			slog.Debug("link read loop exiting", "addr", l.RelayAddr, "err", err)
+			l.noteReadError(err)
 			return
 		}
 		l.heard()
@@ -404,7 +406,10 @@ func handshake(dial func(addr string) (net.Conn, error), addr string, expectedEd
 	}
 
 	// Clear handshake deadline; from here on each write has its own.
-	tcpConn.onTimeout = l.destroy
+	tcpConn.onTimeout = func() {
+		l.lost.Store(true)
+		l.destroy()
+	}
 	_ = tlsConn.SetDeadline(time.Time{})
 	logger.Debug("handshake complete")
 

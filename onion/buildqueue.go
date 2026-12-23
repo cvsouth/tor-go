@@ -9,23 +9,33 @@ import (
 	"time"
 )
 
-// Limits on how fast a Client has circuits built. A guard refuses all circuits for an
-// hour or more to an address that has two connections to it and creates more than 60 at
-// once and 2 per second after that (the DoSCircuitCreation parameters of the consensus).
-// A client can have a second one after an interruption, because the guard may not notice
-// for a while that the first is dead.
 const (
-	// buildBurst leaves some of the 60 for other traffic, and for second attempts of the
-	// CircuitBuilder.
-	buildBurst    = 40
-	buildInterval = 500 * time.Millisecond
-	// buildReserve is the part of buildBurst that one isolation token leaves for others.
-	// The rest is enough to connect to 10 services without a wait.
-	buildReserve = 10
+	// maxBuilds is how many circuits a Client has built at the same time. C Tor has the
+	// same limit (MaxClientCircuitsPending), but does not count those to introduction and
+	// rendezvous points.
+	maxBuilds = 32
+	// maxTokenBuilds of them can be for one isolation token, so that others can go on
+	// when these all take long.
+	maxTokenBuilds = 24
 	// connectBuilds is how many circuits it takes to connect to a service if none fails.
 	connectBuilds = 3
 	// entryRetry is the wait between attempts to reach a guard while that fails.
 	entryRetry = time.Second
+)
+
+// Limits on how fast a Client has circuits built while Client.SecondLink reports that
+// the guard may count two connections. If such a client creates more than guardBurst
+// circuits at once, and one per buildInterval after that, the guard refuses all of them
+// for an hour or more (the DoSCircuitCreation parameters of the consensus).
+const (
+	guardBurst    = 60
+	buildInterval = 500 * time.Millisecond
+	// buildBurst leaves some of guardBurst for other traffic, and for second attempts of
+	// the CircuitBuilder.
+	buildBurst = 40
+	// buildReserve is the part of buildBurst that one isolation token leaves for others.
+	// The rest is enough to connect to 10 services without a wait.
+	buildReserve = 10
 )
 
 // errBuildLimit is why a connection fails whose turn did not come in time.
@@ -33,19 +43,17 @@ var errBuildLimit = errors.New("too many onion services are being connected to")
 
 // buildQueue decides when a Client begins to build a circuit, and for which connection.
 // Isolation tokens take turns, so that the many connections of one application do not
-// hold up those of another.
-//
-// C Tor instead limits how many circuits are being built at the same time to 32
-// (MaxClientCircuitsPending), without those to introduction and rendezvous points. In
-// both clients, a circuit that is built and waits for the service does not count.
+// hold up those of another. A circuit that is built and waits for the service does not
+// count.
 type buildQueue struct {
-	interval time.Duration // buildInterval, or 0 for no limit
+	limited func() bool // Whether the limits of the guard apply
 
 	mu       sync.Mutex
 	waiting  [][]*timedBuilder // Those with the same token together, in the order of their turns
+	building []string          // The token of each build in progress
 	last     string            // The token that had the last turn
 	arrivals int
-	full     time.Time   // When buildBurst builds can begin at once again
+	full     time.Time   // When a guard has forgotten all circuits so far
 	timer    *time.Timer // Calls next; nil until there was a wait
 
 	outage  error     // Why the last build did not get past the guard; nil if one did since
@@ -105,35 +113,21 @@ func (q *buildQueue) done(b *timedBuilder, err error) {
 	if b.probe {
 		b.probe, q.probing = false, false
 	}
+	i := slices.Index(q.building, b.isolation)
+	q.building = slices.Delete(q.building, i, i+1)
 	q.next()
 }
 
 // next lets builds begin as far as the limits allow. Caller must hold q.mu.
 func (q *buildQueue) next() {
-	for len(q.waiting) > 0 && (q.outage == nil || !q.probing) {
-		if len(q.waiting) > 1 && q.waiting[0][0].isolation == q.last {
-			q.waiting = append(q.waiting[1:], q.waiting[0])
+	for len(q.building) < maxBuilds && (q.outage == nil || !q.probing) {
+		i := q.nextToken()
+		if i < 0 {
+			return
 		}
-		same := q.waiting[0]
-		burst := time.Duration(buildBurst)
-		if same[0].isolation == q.last { // and no other is waiting
-			burst -= buildReserve
-		}
-		now := time.Now()
-		at := q.full.Add(-(burst - 1) * q.interval)
-		if q.outage != nil && q.probeAt.After(at) {
-			at = q.probeAt
-		}
-		if wait := at.Sub(now); wait > 0 {
-			if q.timer != nil {
-				q.timer.Reset(wait)
-				return
-			}
-			q.timer = time.AfterFunc(wait, func() {
-				q.mu.Lock()
-				defer q.mu.Unlock()
-				q.next()
-			})
+		same := q.waiting[i]
+		if wait := q.untilNext(same[0].isolation); wait > 0 {
+			q.wake(wait)
 			return
 		}
 
@@ -144,18 +138,80 @@ func (q *buildQueue) next() {
 				cmp.Compare(max(a.builds, connectBuilds), max(b.builds, connectBuilds)),
 				cmp.Compare(a.arrival, b.arrival))
 		})
-		q.waiting = append(q.waiting[1:], same)
+		q.waiting = append(slices.Delete(q.waiting, i, i+1), same)
 		q.remove(b)
+		q.building = append(q.building, b.isolation)
 		q.last = b.isolation
-		if q.full.Before(now) {
-			q.full = now
-		}
-		q.full = q.full.Add(q.interval)
+		q.count()
 		b.builds++
 		b.probe = q.outage != nil
 		q.probing = b.probe
 		close(b.turn)
 	}
+}
+
+// nextToken returns which of q.waiting has the next turn, or -1 if none can. The one
+// that had the last turn only gets it if no other can. Caller must hold q.mu.
+func (q *buildQueue) nextToken() int {
+	next := -1
+	for i, same := range q.waiting {
+		building := 0
+		for _, token := range q.building {
+			if token == same[0].isolation {
+				building++
+			}
+		}
+		if building >= maxTokenBuilds {
+			continue
+		}
+		if next = i; same[0].isolation != q.last {
+			break
+		}
+	}
+	return next
+}
+
+// untilNext returns how long the token still has to wait for its turn. Caller must hold
+// q.mu.
+func (q *buildQueue) untilNext(token string) time.Duration {
+	var wait time.Duration
+	if q.limited() {
+		burst := time.Duration(buildBurst)
+		if token == q.last { // and no other is waiting
+			burst -= buildReserve
+		}
+		wait = time.Until(q.full.Add(-(burst - 1) * buildInterval))
+	}
+	if q.outage != nil {
+		wait = max(wait, time.Until(q.probeAt))
+	}
+	return wait
+}
+
+// count notes a new circuit as a guard does, which counts also while it has only one
+// connection from the client. Caller must hold q.mu.
+func (q *buildQueue) count() {
+	now := time.Now()
+	if q.full.Before(now) {
+		q.full = now
+	}
+	q.full = q.full.Add(buildInterval)
+	if most := now.Add(guardBurst * buildInterval); q.full.After(most) {
+		q.full = most
+	}
+}
+
+// wake has next called again after the given time. Caller must hold q.mu.
+func (q *buildQueue) wake(wait time.Duration) {
+	if q.timer != nil {
+		q.timer.Reset(wait)
+		return
+	}
+	q.timer = time.AfterFunc(wait, func() {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		q.next()
+	})
 }
 
 // remove takes b out of the queue, and reports whether it was there. Caller must hold
