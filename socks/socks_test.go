@@ -113,7 +113,7 @@ func TestReadConnectDomain(t *testing.T) {
 	ch := make(chan result, 1)
 
 	go func() {
-		target, err := s.readConnect(server)
+		_, target, err := s.readRequest(server)
 		ch <- result{target, err}
 	}()
 
@@ -125,7 +125,7 @@ func TestReadConnectDomain(t *testing.T) {
 
 	r := <-ch
 	if r.err != nil {
-		t.Fatalf("readConnect failed: %v", r.err)
+		t.Fatalf("readRequest failed: %v", r.err)
 	}
 	if r.target != "example.com:80" {
 		t.Fatalf("got target %q, want example.com:80", r.target)
@@ -145,7 +145,7 @@ func TestReadConnectIPv4(t *testing.T) {
 	ch := make(chan result, 1)
 
 	go func() {
-		target, err := s.readConnect(server)
+		_, target, err := s.readRequest(server)
 		ch <- result{target, err}
 	}()
 
@@ -154,7 +154,7 @@ func TestReadConnectIPv4(t *testing.T) {
 
 	r := <-ch
 	if r.err != nil {
-		t.Fatalf("readConnect failed: %v", r.err)
+		t.Fatalf("readRequest failed: %v", r.err)
 	}
 	if r.target != "1.2.3.4:443" {
 		t.Fatalf("got target %q, want 1.2.3.4:443", r.target)
@@ -185,10 +185,10 @@ func TestReadConnectIPv6(t *testing.T) {
 				reply <- b
 			}()
 
-			target, err := (&Server{}).readConnect(server)
+			_, target, err := (&Server{}).readRequest(server)
 			_ = server.Close()
 			if target != tt.target || (err != nil) != (tt.target == "") {
-				t.Errorf("readConnect = %q, %v; want %q", target, err, tt.target)
+				t.Errorf("readRequest = %q, %v; want %q", target, err, tt.target)
 			}
 			if got := <-reply; err != nil && (len(got) != 10 || got[1] != 0x01) {
 				t.Errorf("reply % x, want general failure", got)
@@ -210,7 +210,7 @@ func TestReadConnectUnsupportedCommand(t *testing.T) {
 	ch := make(chan result, 1)
 
 	go func() {
-		target, err := s.readConnect(server)
+		_, target, err := s.readRequest(server)
 		ch <- result{target, err}
 	}()
 
@@ -415,7 +415,7 @@ func TestReadConnectEmptyDomain(t *testing.T) {
 	ch := make(chan result, 1)
 
 	go func() {
-		target, err := s.readConnect(server)
+		_, target, err := s.readRequest(server)
 		ch <- result{target, err}
 	}()
 

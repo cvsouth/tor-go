@@ -67,7 +67,7 @@ chmod +x tor-client-linux-amd64
 
 ## Using the proxy
 
-The client accepts SOCKS5 connections at `127.0.0.1:9050`, or at another loopback address with `-socks-addr`. Only applications that are set to use this proxy go through Tor.
+The client accepts SOCKS5 connections at `127.0.0.1:9050`, or at another loopback address with `-socks-addr`. Only applications that are set to use this proxy go through Tor. Many of those that have no such setting work with `torsocks`.
 
 - **Names:** Have the application send names to the proxy. With `curl --socks5`, curl looks them up itself, and your DNS server learns which sites you visit. `curl --socks5-hostname` does not do that.
 - **Isolation:** Connections with different SOCKS usernames or passwords never share a circuit. Any values will do, for example `curl --proxy socks5h://alice:1@127.0.0.1:9050`.
@@ -78,7 +78,7 @@ Tor hides where a connection comes from, not what an application says about you.
 
 ### Not supported
 
-- SOCKS4, HTTP proxy requests, UDP, and Tor's RESOLVE command, which `torsocks` needs
+- SOCKS4, HTTP proxy requests and UDP
 - Bridges and pluggable transports, so the client does not work where access to Tor is blocked
 - Networks without IPv4 (destinations with IPv6 addresses do work)
 - Onion services that ask for client authorization
