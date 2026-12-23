@@ -442,6 +442,7 @@ func runSOCKSProxy(ln net.Listener, pool *circpool.Pool, assigner *circpool.Assi
 		<-sigCh
 		fmt.Println("\nShutting down...")
 		_ = srv.Close()
+		onions.Close()
 		pool.Close()
 	}()
 
