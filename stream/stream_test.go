@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"crypto/sha1"
 	"encoding/binary"
+	"errors"
 	"hash"
 	"io"
 	"sync"
@@ -98,12 +99,14 @@ func buildRelayCell(circID uint32, relayCmd uint8, streamID uint16, data []byte,
 }
 
 func TestStreamIDAllocation(t *testing.T) {
-	// Reset counter for test isolation
-	circuit.ResetNextStreamID(1)
+	circ := circuit.NewTestCircuit(0x80000001, nil)
 
 	ids := make(map[uint16]bool)
 	for i := 0; i < 100; i++ {
-		id := circuit.NextStreamID()
+		id, _, err := circ.OpenStream(nil)
+		if err != nil {
+			t.Fatalf("OpenStream: %v", err)
+		}
 		if id == 0 {
 			t.Fatal("stream ID should never be 0")
 		}
@@ -182,8 +185,8 @@ func TestStreamReadWhenClosed(t *testing.T) {
 
 func TestStreamReadWhenEOF(t *testing.T) {
 	s := &Stream{
-		ID:  1,
-		eof: true,
+		ID:     1,
+		endErr: io.EOF,
 	}
 	_, err := s.Read(make([]byte, 10))
 	if err == nil {
@@ -268,13 +271,40 @@ func TestStreamReceivesRelayEnd(t *testing.T) {
 	}
 
 	// Send RELAY_END
-	endCell := buildRelayCell(circID, circuit.RelayEnd, 1, nil, kbEnc, dbRelay)
+	endCell := buildRelayCell(circID, circuit.RelayEnd, 1, []byte{relayEndReasonDone}, kbEnc, dbRelay)
 	reader.ch <- endCell
 
 	buf := make([]byte, 100)
 	_, err = s.Read(buf)
 	if err != io.EOF {
 		t.Fatalf("expected io.EOF, got %v", err)
+	}
+}
+
+func TestReadReturnsEOFOnlyOnceStreamIsMarkedEnded(t *testing.T) {
+	// The read loop queues an END first and closes Done after that. If Read returned
+	// in between, a Close at that moment would send an END on an ended stream.
+	circ := circuit.NewTestCircuit(0x80000001, nil)
+	sr, err := circ.RegisterStream(1)
+	if err != nil {
+		t.Fatalf("RegisterStream: %v", err)
+	}
+	s := &Stream{ID: 1, Circuit: circ, recv: sr, doneCh: make(chan struct{})}
+
+	sr.Cells <- circuit.RelayCell{Cmd: circuit.RelayEnd, StreamID: 1, Data: []byte{relayEndReasonDone}}
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := s.Read(make([]byte, 1))
+		readErr <- err
+	}()
+	select {
+	case err := <-readErr:
+		t.Fatalf("Read returned %v before the stream was marked as ended", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	circ.UnregisterStream(1) // closes Done
+	if err := <-readErr; err != io.EOF {
+		t.Fatalf("Read = %v, want io.EOF", err)
 	}
 }
 
@@ -381,7 +411,7 @@ func TestBeginRegistersBeforeSend(t *testing.T) {
 	circ, kbEnc, dbRelay := testStreamCircuit(circID, reader)
 	circ.StartReadLoop()
 
-	circuit.ResetNextStreamID(100)
+	circ.SetNextStreamIDForTest(100)
 
 	// Begin will register stream, send RELAY_BEGIN, then wait for CONNECTED.
 	// We need to feed RELAY_CONNECTED after Begin sends RELAY_BEGIN.
@@ -410,7 +440,7 @@ func TestCloseUnregistersStream(t *testing.T) {
 	circ, kbEnc, dbRelay := testStreamCircuit(circID, reader)
 	circ.StartReadLoop()
 
-	circuit.ResetNextStreamID(200)
+	circ.SetNextStreamIDForTest(200)
 
 	go func() {
 		time.Sleep(50 * time.Millisecond)
@@ -540,7 +570,7 @@ func TestBeginFailsOnRelayEnd(t *testing.T) {
 	circ, kbEnc, dbRelay := testStreamCircuit(circID, reader)
 	circ.StartReadLoop()
 
-	circuit.ResetNextStreamID(300)
+	circ.SetNextStreamIDForTest(300)
 
 	go func() {
 		time.Sleep(50 * time.Millisecond)
@@ -641,9 +671,10 @@ func TestStreamReadStreamSendMe(t *testing.T) {
 
 	s := &Stream{
 		ID: 1, Circuit: circ, recv: sr, doneCh: make(chan struct{}),
-		streamWindow:       500,
+		streamWindow:       450,
 		streamWindowSignal: make(chan struct{}, 1),
 	}
+	sr.OnSendMe = s.handleSendMe
 
 	// Send a stream-level SENDME followed by DATA
 	sendmeCell := buildRelayCell(circID, circuit.RelaySendMe, 1, nil, kbEnc, dbRelay)
@@ -660,8 +691,8 @@ func TestStreamReadStreamSendMe(t *testing.T) {
 		t.Fatalf("got %q, want %q", buf[:n], "after-sendme")
 	}
 	// StreamWindow should have been incremented by 50 from the SENDME
-	if s.streamWindow != 550 {
-		t.Fatalf("streamWindow = %d, want 550", s.streamWindow)
+	if s.streamWindow != 500 {
+		t.Fatalf("streamWindow = %d, want 500", s.streamWindow)
 	}
 }
 
@@ -672,7 +703,7 @@ func TestConcurrentClose(t *testing.T) {
 	circ, kbEnc, dbRelay := testStreamCircuit(circID, reader)
 	circ.StartReadLoop()
 
-	circuit.ResetNextStreamID(400)
+	circ.SetNextStreamIDForTest(400)
 
 	go func() {
 		time.Sleep(50 * time.Millisecond)
@@ -698,8 +729,8 @@ func TestConcurrentClose(t *testing.T) {
 	// No panic = success
 }
 
-func TestClosedChannelReturnsEOF(t *testing.T) {
-	// When the cells channel is closed (circuit cleanup), Read should return io.EOF.
+func TestCircuitDeathIsNotEOF(t *testing.T) {
+	// When the circuit dies, data may be missing, so Read must not return io.EOF.
 	const circID = uint32(0x80000001)
 	circ := circuit.NewTestCircuit(circID, nil)
 
@@ -717,16 +748,14 @@ func TestClosedChannelReturnsEOF(t *testing.T) {
 		streamWindowSignal: make(chan struct{}, 1),
 	}
 
-	// Close the cells channel directly to simulate circuit death.
-	// NOTE: This bypasses cellsOnce and the receiver won't be cleaned up via
-	// cleanupAllStreams since no read loop is started. This is acceptable for
-	// this test because we only need to verify Read returns io.EOF on a closed channel.
-	close(sr.Cells)
+	if err := circ.Destroy(); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
 
 	buf := make([]byte, 100)
 	_, readErr := s.Read(buf)
-	if readErr != io.EOF {
-		t.Fatalf("expected io.EOF, got %v", readErr)
+	if errors.Is(readErr, io.EOF) || !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected io.ErrUnexpectedEOF, got %v", readErr)
 	}
 }
 
@@ -745,9 +774,10 @@ func TestMultipleSendMeBeforeData(t *testing.T) {
 
 	s := &Stream{
 		ID: 1, Circuit: circ, recv: sr, doneCh: make(chan struct{}),
-		streamWindow:       500,
+		streamWindow:       250,
 		streamWindowSignal: make(chan struct{}, 1),
 	}
+	sr.OnSendMe = s.handleSendMe
 
 	// Send 5 SENDMEs followed by DATA
 	for i := 0; i < 5; i++ {
@@ -766,8 +796,8 @@ func TestMultipleSendMeBeforeData(t *testing.T) {
 		t.Fatalf("got %q, want %q", buf[:n], "finally")
 	}
 	// 5 SENDMEs * 50 = 250 increment
-	if s.streamWindow != 750 {
-		t.Fatalf("streamWindow = %d, want 750", s.streamWindow)
+	if s.streamWindow != 500 {
+		t.Fatalf("streamWindow = %d, want 500", s.streamWindow)
 	}
 }
 
@@ -871,22 +901,9 @@ func TestHandleRelayCellDispatch(t *testing.T) {
 	}
 
 	// RELAY_END cell
-	n, err = s.handleRelayCell(buf, circuit.RelayCell{Cmd: circuit.RelayEnd})
+	n, err = s.handleRelayCell(buf, circuit.RelayCell{Cmd: circuit.RelayEnd, Data: []byte{relayEndReasonDone}})
 	if err != io.EOF {
 		t.Fatalf("handleRelayCell END: expected io.EOF, got n=%d err=%v", n, err)
-	}
-
-	// Reset eof for next sub-test
-	s.eof = false
-
-	// SENDME cell - should return (0, nil) signaling continue
-	s.streamWindow = 500
-	n, err = s.handleRelayCell(buf, circuit.RelayCell{Cmd: circuit.RelaySendMe})
-	if err != nil || n != 0 {
-		t.Fatalf("handleRelayCell SENDME: expected (0, nil), got (%d, %v)", n, err)
-	}
-	if s.streamWindow != 550 {
-		t.Fatalf("streamWindow after SENDME = %d, want 550", s.streamWindow)
 	}
 
 	// Unknown command
@@ -975,6 +992,7 @@ func TestWriteBlocksOnExhaustedStreamWindow(t *testing.T) {
 		recv:               recv,
 		doneCh:             make(chan struct{}),
 	}
+	recv.OnSendMe = s.handleSendMe
 
 	writeDone := make(chan error, 1)
 	go func() {
@@ -990,16 +1008,9 @@ func TestWriteBlocksOnExhaustedStreamWindow(t *testing.T) {
 		// expected: Write is blocking
 	}
 
-	// Send a stream-level SENDME to unblock
+	// Send a stream-level SENDME to unblock. Nobody is reading the stream.
 	sendmeCell := buildRelayCell(circID, circuit.RelaySendMe, 1, nil, kbEnc, dbRelay)
 	reader.ch <- sendmeCell
-
-	// Read must process the SENDME - but Write is blocking, not Read.
-	// The SENDME arrives via the recv channel. We need Read to run concurrently.
-	go func() {
-		buf := make([]byte, 10)
-		_, _ = s.Read(buf) // This will process the SENDME and signal
-	}()
 
 	select {
 	case writeErr := <-writeDone:
@@ -1182,7 +1193,7 @@ func TestWriteTimeout(t *testing.T) {
 }
 
 func TestConcurrentReadWrite(t *testing.T) {
-	// Test that Read and Write can run concurrently: Read delivers SENDMEs that unblock Write.
+	// Test that Read and Write can run concurrently while SENDMEs unblock Write.
 	const circID = uint32(0x80000001)
 	reader := newChannelCellReader()
 	circ, kbEnc, dbRelay := testStreamCircuit(circID, reader)
@@ -1201,6 +1212,7 @@ func TestConcurrentReadWrite(t *testing.T) {
 		recv:               recv,
 		doneCh:             make(chan struct{}),
 	}
+	recv.OnSendMe = s.handleSendMe
 
 	// Write 5 chunks of 1 byte each. Window is 2, so after 2 writes it blocks.
 	// We need to send SENDMEs to unblock.
@@ -1216,7 +1228,7 @@ func TestConcurrentReadWrite(t *testing.T) {
 		writeDone <- nil
 	}()
 
-	// Run a Read goroutine that processes SENDMEs
+	// Run a Read goroutine
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
@@ -1327,6 +1339,7 @@ func TestMultipleWritersBlockAndUnblock(t *testing.T) {
 		recv:               recv,
 		doneCh:             make(chan struct{}),
 	}
+	recv.OnSendMe = s.handleSendMe
 
 	const writers = 5
 	writeDone := make(chan error, writers)
@@ -1343,17 +1356,6 @@ func TestMultipleWritersBlockAndUnblock(t *testing.T) {
 		t.Fatal("writer should be blocked")
 	case <-time.After(50 * time.Millisecond):
 	}
-
-	// Run Read to process SENDMEs
-	go func() {
-		buf := make([]byte, 100)
-		for {
-			_, readErr := s.Read(buf)
-			if readErr != nil {
-				return
-			}
-		}
-	}()
 
 	// Send a SENDME with enough window for all writers
 	sendme := buildRelayCell(circID, circuit.RelaySendMe, 1, nil, kbEnc, dbRelay)
@@ -1520,27 +1522,16 @@ func TestSendMeV1ErrorPropagation(t *testing.T) {
 // --- Bug fix tests ---
 
 func TestBeginTimeoutWhenNoResponse(t *testing.T) {
-	// Begin should time out if no RELAY_CONNECTED arrives within the timeout.
-	// We use a very short timeout by temporarily reducing beginTimeout.
-	// Since we can't modify the const, we verify the timeout path exists by
-	// checking that Begin returns an appropriate error when the circuit provides
-	// no response and recv.Done is not closed.
-	//
-	// To test without waiting 30s, we close recv.Done to trigger
-	// the circuit-death path (which is adjacent to the timeout path).
-	// The timeout case is structurally verified by its presence in the select.
-	//
-	// For a true timeout test, we verify that Begin's select includes the
-	// time.After case by checking the error message format.
-
+	// Begin should fail when the circuit dies before RELAY_CONNECTED arrives.
+	// TestBeginTimeoutSendsEnd covers the timeout itself.
 	const circID = uint32(0x80000001)
 	reader := newChannelCellReader()
 	circ, _, _ := testStreamCircuit(circID, reader)
 	circ.StartReadLoop()
 
-	circuit.ResetNextStreamID(500)
+	circ.SetNextStreamIDForTest(500)
 
-	// Kill the circuit to avoid waiting 30s
+	// Kill the circuit
 	go func() {
 		time.Sleep(50 * time.Millisecond)
 		close(reader.ch)
@@ -1560,7 +1551,7 @@ func TestBeginUnregistersOnTimeout(t *testing.T) {
 	circ, kbEnc, dbRelay := testStreamCircuit(circID, reader)
 	circ.StartReadLoop()
 
-	circuit.ResetNextStreamID(501)
+	circ.SetNextStreamIDForTest(501)
 
 	// Send RELAY_END to reject the stream
 	go func() {
@@ -1750,7 +1741,7 @@ func TestBeginDirSendsRelayBeginDir(t *testing.T) {
 	circ, kbEnc, dbRelay := testStreamCircuit(circID, reader)
 	circ.StartReadLoop()
 
-	circuit.ResetNextStreamID(400)
+	circ.SetNextStreamIDForTest(400)
 
 	go func() {
 		time.Sleep(50 * time.Millisecond)
@@ -1782,7 +1773,7 @@ func TestBeginDirFailsOnRelayEnd(t *testing.T) {
 	circ, kbEnc, dbRelay := testStreamCircuit(circID, reader)
 	circ.StartReadLoop()
 
-	circuit.ResetNextStreamID(401)
+	circ.SetNextStreamIDForTest(401)
 
 	go func() {
 		time.Sleep(50 * time.Millisecond)
@@ -1803,7 +1794,7 @@ func TestBeginDirCircuitDied(t *testing.T) {
 	circ, _, _ := testStreamCircuit(circID, reader)
 	circ.StartReadLoop()
 
-	circuit.ResetNextStreamID(402)
+	circ.SetNextStreamIDForTest(402)
 
 	// Close the reader so the read loop ends, causing circuit-died.
 	close(reader.ch)

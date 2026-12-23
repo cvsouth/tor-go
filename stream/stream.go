@@ -13,6 +13,7 @@ import (
 var _ io.ReadWriteCloser = (*Stream)(nil)
 
 const (
+	relayEndReasonMisc = 1
 	relayEndReasonDone = 6
 )
 
@@ -20,7 +21,8 @@ const (
 const streamWindowTimeout = 30 * time.Second
 
 // beginTimeout is how long Begin waits for RELAY_CONNECTED before giving up.
-const beginTimeout = 30 * time.Second
+// It is a variable so that tests can shorten it.
+var beginTimeout = 30 * time.Second
 
 // Stream represents a Tor stream over a circuit.
 type Stream struct {
@@ -28,7 +30,7 @@ type Stream struct {
 	Circuit *circuit.Circuit
 	buf     []byte
 	closed  atomic.Bool
-	eof     bool
+	endErr  error                   // what Read returns once the relay has ended the stream
 	recv    *circuit.StreamReceiver // per-stream cell channel from circuit dispatch
 	doneCh  chan struct{}           // stream-level done signaling
 
@@ -59,60 +61,108 @@ func BeginDir(circ *circuit.Circuit) (*Stream, error) {
 
 // beginCommon contains the shared logic for Begin and BeginDir.
 func beginCommon(circ *circuit.Circuit, cmd uint8, payload []byte) (*Stream, error) {
-	id := circuit.NextStreamID()
+	s := &Stream{
+		Circuit:            circ,
+		streamWindow:       initStreamWindow,
+		streamWindowSignal: make(chan struct{}, 1),
+		doneCh:             make(chan struct{}),
+	}
 
 	// Register with circuit dispatch BEFORE sending the relay command
-	recv, err := circ.RegisterStream(id)
+	var err error
+	s.ID, s.recv, err = circ.OpenStream(s.handleSendMe)
 	if err != nil {
 		return nil, fmt.Errorf("register stream: %w", err)
 	}
 
-	if err := circ.SendRelay(cmd, id, payload); err != nil {
-		circ.UnregisterStream(id)
+	if err := circ.SendRelay(cmd, s.ID, payload); err != nil {
+		circ.UnregisterStream(s.ID)
 		return nil, fmt.Errorf("send relay cmd %d: %w", cmd, err)
 	}
 
-	// Wait for RELAY_CONNECTED (or RELAY_END on failure)
+	if err := s.waitConnected(); err != nil {
+		// Unless the relay has ended the stream itself, this tells it to: it may
+		// still be connecting, and would keep the stream open for nobody.
+		_ = s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// waitConnected waits for RELAY_CONNECTED (or RELAY_END on failure).
+func (s *Stream) waitConnected() error {
+	timer := time.NewTimer(beginTimeout)
+	defer timer.Stop()
+
+	rc, err := s.nextCell(timer.C)
+	if err != nil {
+		return fmt.Errorf("waiting for CONNECTED: %w", err)
+	}
+	switch rc.Cmd {
+	case circuit.RelayConnected:
+		return nil
+	case circuit.RelayEnd:
+		return fmt.Errorf("stream rejected: RELAY_END reason=%d", endReason(rc))
+	default:
+		return fmt.Errorf("unexpected relay command %d while waiting for CONNECTED", rc.Cmd)
+	}
+}
+
+// endReason returns the reason in a RELAY_END cell. One without a reason counts as
+// REASON_MISC (tor-spec §6.3).
+func endReason(rc circuit.RelayCell) uint8 {
+	if len(rc.Data) == 0 {
+		return relayEndReasonMisc
+	}
+	return rc.Data[0]
+}
+
+// nextCell waits for the stream's next cell. A nil timeout means no time limit.
+func (s *Stream) nextCell(timeout <-chan time.Time) (circuit.RelayCell, error) {
+	rc, err := s.receive(timeout)
+	if err == nil && rc.Cmd == circuit.RelayEnd {
+		// The read loop closes Done right after it queues an END. Wait for that, so
+		// that the stream counts as ended from here on and Close sends nothing.
+		<-s.recv.Done
+	}
+	return rc, err
+}
+
+// receive takes a cell from the queue. Cells that are already queued come first, so
+// that nothing the relay sent before the stream or circuit ended is lost.
+func (s *Stream) receive(timeout <-chan time.Time) (circuit.RelayCell, error) {
 	select {
-	case rc, ok := <-recv.Cells:
-		if !ok {
-			circ.UnregisterStream(id)
-			return nil, fmt.Errorf("stream channel closed while waiting for CONNECTED")
-		}
-		switch rc.Cmd {
-		case circuit.RelayConnected:
-			return &Stream{
-				ID:                 id,
-				Circuit:            circ,
-				streamWindow:       initStreamWindow,
-				streamWindowSignal: make(chan struct{}, 1),
-				recv:               recv,
-				doneCh:             make(chan struct{}),
-			}, nil
-		case circuit.RelayEnd:
-			circ.UnregisterStream(id)
-			reason := uint8(0)
-			if len(rc.Data) > 0 {
-				reason = rc.Data[0]
-			}
-			return nil, fmt.Errorf("stream rejected: RELAY_END reason=%d", reason)
+	case rc := <-s.recv.Cells:
+		return rc, nil
+	default:
+	}
+	select {
+	case rc := <-s.recv.Cells:
+		return rc, nil
+	case <-s.recv.Done:
+		select {
+		case rc := <-s.recv.Cells:
+			return rc, nil
 		default:
-			circ.UnregisterStream(id)
-			return nil, fmt.Errorf("unexpected relay command %d while waiting for CONNECTED", rc.Cmd)
 		}
-	case <-recv.Done:
-		circ.UnregisterStream(id)
-		return nil, fmt.Errorf("circuit died while waiting for CONNECTED")
-	case <-time.After(beginTimeout):
-		circ.UnregisterStream(id)
-		return nil, fmt.Errorf("timeout waiting for RELAY_CONNECTED")
+		if s.closed.Load() {
+			return circuit.RelayCell{}, fmt.Errorf("stream closed during read")
+		}
+		return circuit.RelayCell{}, fmt.Errorf("circuit closed before the stream ended: %w", io.ErrUnexpectedEOF)
+	case <-s.doneCh:
+		return circuit.RelayCell{}, fmt.Errorf("stream closed during read")
+	case <-timeout:
+		return circuit.RelayCell{}, fmt.Errorf("timeout")
 	}
 }
 
 // Write sends data through the stream as RELAY_DATA cells.
 // Data is split into chunks of up to 498 bytes (MaxRelayDataLen).
 // Respects send-side flow control windows. Blocks when either the stream-level
-// or circuit-level window is exhausted, waiting for SENDMEs to arrive via Read.
+// or circuit-level window is exhausted, waiting for SENDMEs from the relay.
+//
+// Once the relay has ended the stream or the circuit is gone, Write returns an error
+// that wraps io.ErrClosedPipe. Data that arrived before that can still be read.
 func (s *Stream) Write(p []byte) (int, error) {
 	if s.closed.Load() {
 		return 0, fmt.Errorf("stream closed")
@@ -120,12 +170,16 @@ func (s *Stream) Write(p []byte) (int, error) {
 
 	total := 0
 	for len(p) > 0 {
+		if err := s.writeErr(nil); err != nil {
+			return total, err
+		}
+
 		// Wait for stream-level window, then atomically check-and-decrement
 		// to avoid TOCTOU: another writer could consume the window between
 		// waitStreamWindow returning and the decrement.
 		for {
 			if err := s.waitStreamWindow(); err != nil {
-				return total, err
+				return total, s.writeErr(err)
 			}
 			s.windowMu.Lock()
 			if s.streamWindow <= 0 {
@@ -139,12 +193,12 @@ func (s *Stream) Write(p []byte) (int, error) {
 
 		// Wait for circuit-level window, then atomically check-and-decrement
 		for {
-			if err := s.Circuit.WaitCircuitWindow(s.doneCh); err != nil {
+			if err := s.Circuit.WaitCircuitWindow(s.doneCh, s.recv.Done); err != nil {
 				// Restore stream window credit since we already decremented it
 				s.windowMu.Lock()
 				s.streamWindow++
 				s.windowMu.Unlock()
-				return total, err
+				return total, s.writeErr(err)
 			}
 			if s.Circuit.TryDecrementCircuitWindow() {
 				break
@@ -162,13 +216,41 @@ func (s *Stream) Write(p []byte) (int, error) {
 			s.streamWindow++
 			s.windowMu.Unlock()
 			s.Circuit.RestoreCircuitWindow()
-			return total, fmt.Errorf("send RELAY_DATA: %w", err)
+			return total, s.writeErr(fmt.Errorf("send RELAY_DATA: %w", err))
 		}
 
 		total += len(chunk)
 		p = p[len(chunk):]
 	}
 	return total, nil
+}
+
+// ended returns an error if the relay has ended the stream or the circuit is gone, so
+// that nobody would receive what we send.
+func (s *Stream) ended() error {
+	select {
+	case <-s.Circuit.Done():
+		return fmt.Errorf("circuit closed: %w", io.ErrClosedPipe)
+	default:
+	}
+	select {
+	case <-s.recv.Done:
+		return fmt.Errorf("stream ended by the relay: %w", io.ErrClosedPipe)
+	default:
+		return nil
+	}
+}
+
+// writeErr returns the reason why nothing can be written to the stream any more, or
+// err if there is none.
+func (s *Stream) writeErr(err error) error {
+	if s.closed.Load() {
+		return fmt.Errorf("stream closed")
+	}
+	if ended := s.ended(); ended != nil {
+		return ended
+	}
+	return err
 }
 
 // waitStreamWindow blocks until streamWindow > 0 or the stream/circuit dies or times out.
@@ -197,7 +279,7 @@ func (s *Stream) waitStreamWindow() error {
 			timer.Reset(streamWindowTimeout)
 			continue
 		case <-s.recv.Done:
-			return fmt.Errorf("circuit died while waiting for stream window")
+			return fmt.Errorf("stream ended while waiting for stream window")
 		case <-s.doneCh:
 			return fmt.Errorf("stream closed while waiting for stream window")
 		case <-timer.C:
@@ -209,12 +291,16 @@ func (s *Stream) waitStreamWindow() error {
 // Read receives data from the stream.
 // It reads RELAY_DATA cells from the per-stream channel and buffers their contents.
 //
+// Read returns io.EOF only if the relay reported that the destination closed the
+// stream normally. If the stream or its circuit ended in any other way, it returns
+// an error that wraps io.ErrUnexpectedEOF, because data may be missing.
+//
 // Read is NOT safe for concurrent use from multiple goroutines. The internal
 // buffer (s.buf) and other read state are not synchronized. Callers must
 // serialize access externally if needed. This is standard for io.Reader.
 func (s *Stream) Read(p []byte) (int, error) {
-	if s.eof {
-		return 0, io.EOF
+	if s.endErr != nil {
+		return 0, s.endErr
 	}
 	if s.closed.Load() {
 		return 0, io.EOF
@@ -227,60 +313,20 @@ func (s *Stream) Read(p []byte) (int, error) {
 		return n, nil
 	}
 
-	// Read from per-stream channel, looping on SENDME cells.
-	// Uses a two-phase approach to avoid losing buffered cells when
-	// a done channel fires concurrently with pending cell data.
 	for {
-		// Phase 1: drain buffered cells first (non-blocking)
-		select {
-		case rc, ok := <-s.recv.Cells:
-			if n, err, done := s.receiveCell(p, rc, ok); done {
-				return n, err
-			}
-			continue // SENDME - loop again
-		default:
+		rc, err := s.nextCell(nil)
+		if err != nil {
+			return 0, err
 		}
-
-		// Phase 2: blocking wait (includes done channels)
-		select {
-		case rc, ok := <-s.recv.Cells:
-			if n, err, done := s.receiveCell(p, rc, ok); done {
-				return n, err
-			}
-			continue // SENDME - loop again
-		case <-s.recv.Done:
-			// Circuit died - drain any remaining buffered cells before giving up
-			select {
-			case rc, ok := <-s.recv.Cells:
-				if n, err, done := s.receiveCell(p, rc, ok); done {
-					return n, err
-				}
-			default:
-			}
-			return 0, fmt.Errorf("stream or circuit closed during read")
-		case <-s.doneCh:
-			return 0, fmt.Errorf("stream closed during read")
+		// An empty DATA cell carries nothing to return, so go on to the next cell.
+		if n, err := s.handleRelayCell(p, rc); n > 0 || err != nil {
+			return n, err
 		}
 	}
-}
-
-// receiveCell processes a single cell read from the recv.Cells channel.
-// Returns (n, err, done=true) when the caller should return (n, err),
-// or (0, nil, false) when the caller should continue looping (e.g., SENDME).
-func (s *Stream) receiveCell(p []byte, rc circuit.RelayCell, ok bool) (int, error, bool) {
-	if !ok {
-		return 0, io.EOF, true
-	}
-	n, err := s.handleRelayCell(p, rc)
-	if err != nil {
-		return n, err, true
-	}
-	return n, nil, n > 0
 }
 
 // handleRelayCell processes a single relay cell received during Read.
-// Returns (n, nil) with n > 0 for data cells, (0, nil) for SENDME cells
-// (caller should continue looping), or (0, err) for errors.
+// Returns (n, nil) for data cells or (0, err) when the stream is over.
 func (s *Stream) handleRelayCell(p []byte, rc circuit.RelayCell) (int, error) {
 	switch rc.Cmd {
 	case circuit.RelayData:
@@ -293,18 +339,12 @@ func (s *Stream) handleRelayCell(p []byte, rc circuit.RelayCell) (int, error) {
 		}
 		return n, nil
 	case circuit.RelayEnd:
-		s.eof = true
-		return 0, io.EOF
-	case circuit.RelaySendMe:
-		s.windowMu.Lock()
-		s.streamWindow += streamSendMeWindow
-		s.windowMu.Unlock()
-		// Signal any writer waiting on stream window (non-blocking)
-		select {
-		case s.streamWindowSignal <- struct{}{}:
-		default:
+		if reason := endReason(rc); reason != relayEndReasonDone {
+			s.endErr = fmt.Errorf("stream ended early: RELAY_END reason=%d: %w", reason, io.ErrUnexpectedEOF)
+		} else {
+			s.endErr = io.EOF
 		}
-		return 0, nil // signal caller to continue
+		return 0, s.endErr
 	default:
 		return 0, fmt.Errorf("unexpected relay command %d on stream", rc.Cmd)
 	}
@@ -317,7 +357,8 @@ func (s *Stream) StreamWindow() int {
 	return s.streamWindow
 }
 
-// Close sends RELAY_END to close the stream.
+// Close closes the stream, and sends RELAY_END unless the relay has already ended it
+// or the circuit is gone.
 func (s *Stream) Close() error {
 	if s.closed.Swap(true) {
 		return nil // already closed
@@ -328,7 +369,9 @@ func (s *Stream) Close() error {
 		close(s.doneCh)
 	})
 
-	err := s.Circuit.SendRelay(circuit.RelayEnd, s.ID, []byte{relayEndReasonDone})
-	s.Circuit.UnregisterStream(s.ID)
-	return err
+	defer s.Circuit.UnregisterStream(s.ID)
+	if s.ended() != nil {
+		return nil
+	}
+	return s.Circuit.SendRelay(circuit.RelayEnd, s.ID, []byte{relayEndReasonDone})
 }

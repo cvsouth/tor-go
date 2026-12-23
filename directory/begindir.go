@@ -2,6 +2,7 @@ package directory
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -35,7 +36,8 @@ func FetchViaBeginDir(circ *circuit.Circuit, urlPath string, maxResponseBytes in
 
 	// urlPath is used verbatim — callers are trusted to provide valid URL paths (no encoding is applied).
 	httpReq := fmt.Sprintf("GET %s HTTP/1.0\r\nHost: tor\r\nAccept-Encoding: identity\r\n\r\n", urlPath)
-	if _, err := s.Write([]byte(httpReq)); err != nil {
+	// If the stream is already over, the reason, or even a response, is waiting to be read.
+	if _, err := s.Write([]byte(httpReq)); err != nil && !errors.Is(err, io.ErrClosedPipe) {
 		return nil, fmt.Errorf("write HTTP request: %w", err)
 	}
 

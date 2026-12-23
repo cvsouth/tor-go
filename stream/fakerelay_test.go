@@ -67,6 +67,7 @@ type relayMsg struct {
 type fakeCirc struct {
 	net       *fakeNet
 	id        uint32
+	sendMu    sync.Mutex // keeps cells in the order they were encrypted in
 	mu        sync.Mutex
 	hops      []*relayHop
 	msgs      chan relayMsg // messages from the client, except EXTEND2
@@ -278,6 +279,8 @@ func (fc *fakeCirc) build(hop int, cellCmd, cmd uint8, streamID uint16, data []b
 
 // send makes hop originate a message. It fails silently once the link is closed.
 func (fc *fakeCirc) send(hop int, cmd uint8, streamID uint16, data []byte) {
+	fc.sendMu.Lock()
+	defer fc.sendMu.Unlock()
 	_ = fc.net.send(fc.build(hop, cell.CmdRelay, cmd, streamID, data))
 }
 
