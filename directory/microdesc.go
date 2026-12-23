@@ -53,7 +53,9 @@ func (r *Relay) applyMicrodescriptor(text string) bool {
 
 	r.ExitPolicy = "reject 1-65535" // what a missing "p" line means
 	for line := range strings.Lines(text) {
-		keyword, args, _ := strings.Cut(strings.TrimSpace(line), " ")
+		// Cloned because text is part of a response with hundreds of microdescriptors,
+		// which would stay in memory as long as the relay does.
+		keyword, args, _ := strings.Cut(strings.Clone(strings.TrimSpace(line)), " ")
 		switch keyword {
 		case "family":
 			r.Family = parseFamily(args)
