@@ -426,6 +426,22 @@ func TestMinPathFraction(t *testing.T) {
 	}
 }
 
+func TestExtendByEd25519ID(t *testing.T) {
+	// C Tor takes values outside the range from 0 to 1 for the nearest one in it.
+	for line, want := range map[string]bool{
+		"": false, "params x=1\n": false, "params ExtendByEd25519ID=0 x=1\n": false,
+		"params ExtendByEd25519ID=1\n": true, "params ExtendByEd25519ID=2\n": true, "params ExtendByEd25519ID=-1\n": false,
+	} {
+		c, err := ParseConsensus(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.ExtendByEd25519ID(); got != want {
+			t.Errorf("%q: %v, want %v", line, got, want)
+		}
+	}
+}
+
 func TestPathFraction(t *testing.T) {
 	guard := RelayFlags{Running: true, Valid: true, Fast: true, Guard: true}
 	middle := RelayFlags{Running: true, Valid: true, Fast: true}

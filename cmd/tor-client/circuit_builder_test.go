@@ -149,6 +149,8 @@ type loopbackRelay struct {
 	onCell func(conn int32, c cell.Cell) bool
 	// onExtend, if set, is called when a circuit is to be extended to a relay.
 	onExtend func(circID uint32, relay [20]byte) extendAnswer
+	// onExtend2, if set, is called with each EXTEND2 message.
+	onExtend2 func(msg []byte)
 }
 
 // extendAnswer is what comes of extending a circuit to a relay.
@@ -328,6 +330,9 @@ func sendReply(out *cell.Writer, reply cell.Cell) {
 // extend reports whether a circuit can be extended as an EXTEND2 message asks for. If
 // not, it returns the answer, or nil if there is none.
 func (r *loopbackRelay) extend(circID uint32, msg []byte) (reply cell.Cell, works bool) {
+	if r.onExtend2 != nil {
+		r.onExtend2(msg)
+	}
 	if r.onExtend == nil {
 		return nil, true
 	}

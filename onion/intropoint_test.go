@@ -264,6 +264,7 @@ func TestParseLinkSpecifiersPrefersIPv4(t *testing.T) {
 		{"IPv4 first", [][]byte{ipv4, ipv6}, "192.0.2.1", 9001},
 		{"IPv6 first", [][]byte{ipv6, ipv4}, "192.0.2.1", 9001},
 		{"IPv6 only", [][]byte{ipv6}, "2001:db8::1", 443},
+		{"two of IPv4", [][]byte{ipv4, {0x00, 6, 192, 0, 2, 2, 0, 80}}, "192.0.2.1", 9001},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

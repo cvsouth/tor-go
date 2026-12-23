@@ -166,6 +166,7 @@ func (b *circuitBuilder) Build() (*circuit.Circuit, io.Closer, error) {
 	if !b.guards.Succeeded(guard.Identity) {
 		return nil, nil, errors.Join(errors.New("a better guard may work again"), closer.Close())
 	}
+	circ.ExtendByEd25519ID = b.consensus.ExtendByEd25519ID()
 	for _, relay := range []*directory.Relay{middle, exit} {
 		if err := circ.Extend(relayInfo(relay), nil); err != nil {
 			return nil, nil, errors.Join(err, closer.Close())

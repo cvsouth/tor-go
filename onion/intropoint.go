@@ -3,6 +3,7 @@ package onion
 import (
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -17,7 +18,7 @@ const introPointPrefix = "introduction-point "
 
 // IntroPoint represents a parsed introduction point from a v3 HS descriptor.
 type IntroPoint struct {
-	// LinkSpecifiers is the raw link specifiers block for use in EXTEND2.
+	// LinkSpecifiers is the raw link specifiers block. See ParseLinkSpecifiers.
 	LinkSpecifiers []byte
 	// OnionKey is the ntor onion key of the introduction point relay (curve25519).
 	OnionKey [32]byte
@@ -42,6 +43,10 @@ type ParsedLinkSpecs struct {
 
 // ParseLinkSpecifiers parses the NSPEC-prefixed link specifier block
 // (as stored in IntroPoint.LinkSpecifiers) into structured fields.
+//
+// EXTEND2 is built from these fields, as in C Tor. rend-spec would have clients copy
+// the block, but then a service could make its visitors send what no other client does.
+// As in C Tor too, the first IPv4 address counts, but the last of each identity.
 func ParseLinkSpecifiers(data []byte) (*ParsedLinkSpecs, error) {
 	if len(data) < 1 {
 		return nil, fmt.Errorf("link specifiers too short")
@@ -65,7 +70,7 @@ func ParseLinkSpecifiers(data []byte) (*ParsedLinkSpecs, error) {
 
 		switch lstype {
 		case 0x00: // IPv4: 4 bytes IP + 2 bytes port
-			if lslen != 6 {
+			if lslen != 6 || hasIPv4 {
 				continue
 			}
 			result.Address = net.IP(lsdata[:4]).String()
@@ -125,6 +130,11 @@ func DecryptAndParseDescriptor(outer *DescriptorOuter, blindedKey [32]byte, subc
 		outer.RevisionCounter,
 		"hsdir-encrypted-data",
 	)
+	if errors.Is(err, errDescriptorMAC) {
+		// The service has signed this layer, so the client most likely lacks the key that
+		// the service gave to those it lets in. Descriptors hide whether there is one.
+		return nil, fmt.Errorf("the onion service may need client authorization, which is not supported: decrypt second layer: %w", err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("decrypt second layer: %w", err)
 	}

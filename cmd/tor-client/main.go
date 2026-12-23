@@ -746,6 +746,7 @@ func (cb *circuitBuilder) beginCircuit(path []*directory.Relay, err error) (*unf
 		_ = c.Close()
 		return nil, errors.New("a guard that was used before may work again")
 	}
+	c.ExtendByEd25519ID = cb.currentConsensus().ExtendByEd25519ID()
 	begun := &unfinishedCircuit{BuiltCircuit: &onion.BuiltCircuit{Circuit: c.Circuit, LinkCloser: c}}
 	for _, relay := range path[1:] {
 		begun.rest = append(begun.rest, relayInfoFromConsensus(relay))
