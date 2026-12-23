@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cvsouth/tor-go/cell"
@@ -21,6 +22,8 @@ type CircuitReceiver struct {
 	done      chan struct{} // writable; Done is read-only alias
 	doneOnce  sync.Once
 	cellsOnce sync.Once
+
+	unregistered atomic.Bool // set by UnregisterCircuit
 }
 
 // closeDone closes the done channel (idempotent).
@@ -37,9 +40,14 @@ func (cr *CircuitReceiver) closeCells() {
 	})
 }
 
-// ReadCell reads a cell from the circuit's channel.
+// ReadCell reads a cell from the circuit's channel. Cells that were queued when
+// the link died are still returned, before the error. After UnregisterCircuit
+// they are not: the circuit is gone.
 // This satisfies the circuit.CellReader interface.
 func (cr *CircuitReceiver) ReadCell() (cell.Cell, error) {
+	if cr.unregistered.Load() {
+		return nil, fmt.Errorf("circuit receiver done")
+	}
 	select {
 	case c, ok := <-cr.Cells:
 		if !ok {
@@ -47,6 +55,15 @@ func (cr *CircuitReceiver) ReadCell() (cell.Cell, error) {
 		}
 		return c, nil
 	case <-cr.Done:
+		// Both cases may have been ready. The link closes Done only after it
+		// has queued its last cell, so hand out what is left first.
+		select {
+		case c, ok := <-cr.Cells:
+			if ok {
+				return c, nil
+			}
+		default:
+		}
 		return nil, fmt.Errorf("circuit receiver done")
 	}
 }
@@ -62,6 +79,7 @@ type Link struct {
 	// RelayAddr is the relay's IP:port we connected to.
 	RelayAddr string
 	// CircIDs tracks allocated circuit IDs on this link to prevent collisions.
+	// Guarded by circuitsMu; use ClaimCircID and ReleaseCircID.
 	CircIDs map[uint32]bool
 
 	// Circuit dispatch table for the link read loop.
@@ -75,6 +93,8 @@ type Link struct {
 
 // ClaimCircID registers a circuit ID on this link. Returns false if already in use.
 func (l *Link) ClaimCircID(id uint32) bool {
+	l.circuitsMu.Lock()
+	defer l.circuitsMu.Unlock()
 	if l.CircIDs == nil {
 		l.CircIDs = make(map[uint32]bool)
 	}
@@ -87,16 +107,22 @@ func (l *Link) ClaimCircID(id uint32) bool {
 
 // ReleaseCircID removes a circuit ID from this link's tracking.
 func (l *Link) ReleaseCircID(id uint32) {
+	l.circuitsMu.Lock()
+	defer l.circuitsMu.Unlock()
 	delete(l.CircIDs, id)
 }
 
-// SetDeadline sets a deadline on the underlying connection.
+// SetDeadline sets a deadline on the underlying connection. Until it is
+// cleared, it replaces the deadline that each write has by default.
 func (l *Link) SetDeadline(t time.Time) error {
 	return l.conn.SetDeadline(t)
 }
 
-// Close closes the underlying TLS connection.
+// Close closes the underlying TLS connection and stops the read loop.
 func (l *Link) Close() error {
+	// Closing the connection does not wake a read loop that is waiting for
+	// space in a circuit's queue; closing done does.
+	l.destroy()
 	return l.conn.Close()
 }
 
@@ -145,6 +171,7 @@ func (l *Link) UnregisterCircuit(circID uint32) {
 	l.circuitsMu.Unlock()
 
 	if cr != nil {
+		cr.unregistered.Store(true)
 		cr.closeDone()
 	}
 }
@@ -252,7 +279,7 @@ func HandshakeWithPinning(addr string, expectedEd25519 []byte, logger *slog.Logg
 	}
 
 	// Step 1: TLS connection
-	tlsConn, peerCertHash, err := dialTLS(addr, logger)
+	tlsConn, tcpConn, peerCertHash, err := dialTLS(addr, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -341,11 +368,7 @@ func HandshakeWithPinning(addr string, expectedEd25519 []byte, logger *slog.Logg
 		return nil, fmt.Errorf("send NETINFO: %w", err)
 	}
 
-	// Clear handshake deadline
-	_ = tlsConn.SetDeadline(time.Time{})
-	logger.Info("handshake complete")
-
-	return &Link{
+	l := &Link{
 		conn:                 tlsConn,
 		Version:              negotiated,
 		Reader:               cr,
@@ -354,17 +377,26 @@ func HandshakeWithPinning(addr string, expectedEd25519 []byte, logger *slog.Logg
 		RelayAddr:            addr,
 		circuits:             make(map[uint32]*CircuitReceiver),
 		done:                 make(chan struct{}),
-	}, nil
+	}
+
+	// Clear handshake deadline; from here on each write has its own.
+	tcpConn.onTimeout = l.destroy
+	_ = tlsConn.SetDeadline(time.Time{})
+	logger.Info("handshake complete")
+
+	return l, nil
 }
 
 // dialTLS establishes a TLS connection to the given address and returns the
-// connection along with the SHA-256 hash of the peer's TLS certificate.
-func dialTLS(addr string, logger *slog.Logger) (*tls.Conn, [32]byte, error) {
+// connection, the TCP connection underneath it, and the SHA-256 hash of the
+// peer's TLS certificate.
+func dialTLS(addr string, logger *slog.Logger) (*tls.Conn, *deadlineConn, [32]byte, error) {
 	logger.Info("connecting", "addr", addr)
-	tcpConn, err := net.DialTimeout("tcp", addr, 10*time.Second)
+	rawConn, err := net.DialTimeout("tcp", addr, 10*time.Second)
 	if err != nil {
-		return nil, [32]byte{}, fmt.Errorf("tcp dial: %w", err)
+		return nil, nil, [32]byte{}, fmt.Errorf("tcp dial: %w", err)
 	}
+	tcpConn := &deadlineConn{Conn: rawConn, timeout: writeTimeout}
 
 	tlsConfig := &tls.Config{
 		// Tor relays use self-signed certificates. Authentication is performed
@@ -387,7 +419,7 @@ func dialTLS(addr string, logger *slog.Logger) (*tls.Conn, [32]byte, error) {
 	_ = tlsConn.SetDeadline(time.Now().Add(30 * time.Second))
 	if err := tlsConn.Handshake(); err != nil {
 		_ = tcpConn.Close()
-		return nil, [32]byte{}, fmt.Errorf("tls handshake: %w", err)
+		return nil, nil, [32]byte{}, fmt.Errorf("tls handshake: %w", err)
 	}
 	logger.Info("tls established", "version", tlsConn.ConnectionState().Version)
 
@@ -395,13 +427,13 @@ func dialTLS(addr string, logger *slog.Logger) (*tls.Conn, [32]byte, error) {
 	state := tlsConn.ConnectionState()
 	if len(state.PeerCertificates) == 0 {
 		_ = tlsConn.Close()
-		return nil, [32]byte{}, fmt.Errorf("no peer TLS certificate")
+		return nil, nil, [32]byte{}, fmt.Errorf("no peer TLS certificate")
 	}
 	peerCertDER := state.PeerCertificates[0].Raw
 	peerCertHash := sha256.Sum256(peerCertDER)
 	logger.Debug("peer TLS cert hash", "sha256", fmt.Sprintf("%x", peerCertHash))
 
-	return tlsConn, peerCertHash, nil
+	return tlsConn, tcpConn, peerCertHash, nil
 }
 
 // checkPinning verifies that actualKey matches expectedKey using constant-time

@@ -58,9 +58,25 @@ func (e *poolEntry) isHealthy(maxAge time.Duration) bool {
 	return true
 }
 
-// destroy tears down the circuit and closes the link.
+// destroyTimeout is how long destroy waits for the guard to take the DESTROY
+// cell before it closes the link anyway.
+const destroyTimeout = 2 * time.Second
+
+// destroy tears down the circuit and closes the link. A guard that has stopped
+// reading blocks the DESTROY cell for as long as the link is open, so the wait
+// for it is bounded; closing the link then ends the blocked write.
 func (e *poolEntry) destroy() {
-	_ = e.circ.Destroy()
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		_ = e.circ.Destroy()
+	}()
+	timer := time.NewTimer(destroyTimeout)
+	defer timer.Stop()
+	select {
+	case <-sent:
+	case <-timer.C:
+	}
 	if e.closer != nil {
 		_ = e.closer.Close()
 	}
@@ -110,10 +126,13 @@ func NewPool(builder CircuitBuilder, config PoolConfig) *Pool {
 // Get returns an available circuit, blocking up to GetTimeout if none are
 // ready. Returns an error if the pool is closed or the timeout expires.
 func (p *Pool) Get() (*circuit.Circuit, error) {
+	return p.getBefore(time.Now().Add(p.config.GetTimeout))
+}
+
+// getBefore is Get with an explicit deadline.
+func (p *Pool) getBefore(deadline time.Time) (*circuit.Circuit, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-
-	deadline := time.Now().Add(p.config.GetTimeout)
 
 	for {
 		// Try to pop a healthy circuit from the ready slice.
@@ -170,8 +189,22 @@ func (p *Pool) Return(circ *circuit.Circuit) {
 		p.mu.Unlock()
 	} else {
 		p.mu.Unlock()
-		entry.destroy()
 		p.signalFiller()
+		entry.destroy()
+	}
+}
+
+// discard destroys a checked-out circuit, whatever its state, and has the
+// filler build a replacement.
+func (p *Pool) discard(circ *circuit.Circuit) {
+	p.mu.Lock()
+	entry, ok := p.inUse[circ]
+	delete(p.inUse, circ)
+	p.mu.Unlock()
+
+	if ok {
+		p.signalFiller()
+		entry.destroy()
 	}
 }
 
@@ -184,24 +217,26 @@ func (p *Pool) Close() {
 		close(p.done)
 		p.wg.Wait()
 
+		// Take all circuits, ready and in use. We keep the map allocated to
+		// avoid races with concurrent Return calls after Close.
 		p.mu.Lock()
 		p.closed = true
-
-		// Destroy all ready circuits.
-		for _, entry := range p.ready {
-			entry.destroy()
-		}
+		entries := p.ready
 		p.ready = nil
-
-		// Destroy in-use circuits. We keep the map allocated to avoid
-		// races with concurrent Return calls after Close.
 		for circ, entry := range p.inUse {
-			entry.destroy()
+			entries = append(entries, entry)
 			delete(p.inUse, circ)
 		}
-
 		p.cond.Broadcast()
 		p.mu.Unlock()
+
+		// Destroy them outside the lock and at the same time, because each
+		// one can take up to destroyTimeout.
+		var wg sync.WaitGroup
+		for _, entry := range entries {
+			wg.Go(entry.destroy)
+		}
+		wg.Wait()
 	})
 }
 

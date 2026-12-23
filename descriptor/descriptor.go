@@ -22,21 +22,22 @@ type RelayInfo struct {
 	Fingerprint    string         // Hex fingerprint string (uppercase, no spaces)
 	SigningKey     *rsa.PublicKey // RSA public key from the signing-key PEM block
 	SignatureBytes []byte         // Raw bytes from the router-signature PEM block
+	Ed25519ID      [32]byte       // Ed25519 identity key; zero if unknown
 }
 
-// pemAccumulator tracks state for accumulating multi-line PEM blocks.
-type pemAccumulator int
-
-const (
-	pemNone       pemAccumulator = iota
-	pemSigningKey                // accumulating signing-key PEM block
-	pemSignature                 // accumulating router-signature PEM block
-)
-
 // ParseDescriptor parses a relay server descriptor text, verifies the RSA
-// signature and fingerprint cross-check, and extracts RelayInfo.
+// signature and fingerprint cross-check, and extracts RelayInfo. Fields are
+// read only from the bytes the signature covers; other text is ignored.
 func ParseDescriptor(text string) (*RelayInfo, error) {
-	info, signingKey, derBytes, sigBytes, err := parseDescriptorFields(text)
+	signedContent, rest, err := extractSignedContent(text)
+	if err != nil {
+		return nil, err
+	}
+	info, signingKey, derBytes, err := parseDescriptorFields(signedContent)
+	if err != nil {
+		return nil, err
+	}
+	sigBytes, err := parseSignaturePEM(rest)
 	if err != nil {
 		return nil, err
 	}
@@ -46,8 +47,7 @@ func ParseDescriptor(text string) (*RelayInfo, error) {
 		return nil, err
 	}
 
-	// Verify RSA signature: signed content is from "router " through "router-signature\n"
-	if err := verifyDescriptorSignature(text, signingKey, sigBytes); err != nil {
+	if err := verifyDescriptorSignature(signedContent, signingKey, sigBytes); err != nil {
 		return nil, err
 	}
 
@@ -57,114 +57,101 @@ func ParseDescriptor(text string) (*RelayInfo, error) {
 	return info, nil
 }
 
-// maxPEMBytes is the upper bound on accumulated PEM data (8 KB).
+// maxPEMBytes is the upper bound on the size of a PEM block (8 KB).
 const maxPEMBytes = 8 * 1024
 
 // descriptorParseState holds state accumulated during line-by-line descriptor parsing.
 type descriptorParseState struct {
 	info           *RelayInfo
-	accumState     pemAccumulator
+	inSigningKey   bool // accumulating the signing-key PEM block
 	signingKeyPEM  strings.Builder
-	signaturePEM   strings.Builder
 	hasRouter      bool
 	hasFingerprint bool
 	hasNtorKey     bool
 	hasSigningKey  bool
-	hasSignature   bool
 }
 
-// parseDescriptorFields parses all descriptor fields using line-by-line iteration,
-// including multi-line PEM blocks for signing-key and router-signature.
-// Returns the parsed RelayInfo, the RSA signing key, its DER bytes, and the signature bytes.
-func parseDescriptorFields(text string) (*RelayInfo, *rsa.PublicKey, []byte, []byte, error) {
+// parseDescriptorFields parses all fields of the signed content using line-by-line
+// iteration, including the multi-line PEM block for signing-key.
+// Returns the parsed RelayInfo, the RSA signing key, and its DER bytes.
+func parseDescriptorFields(signedContent string) (*RelayInfo, *rsa.PublicKey, []byte, error) {
 	s := &descriptorParseState{info: &RelayInfo{}}
 
-	for _, line := range strings.Split(text, "\n") {
+	for _, line := range strings.Split(signedContent, "\n") {
 		if err := s.parseLine(line); err != nil {
-			return nil, nil, nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 
 	if err := s.validateRequired(); err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	signingKey, derBytes, err := parseSigningKeyPEM(s.signingKeyPEM.String())
 	if err != nil {
-		return nil, nil, nil, nil, err
-	}
-	sigBytes, err := parseSignaturePEM(s.signaturePEM.String())
-	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, err
 	}
 
-	return s.info, signingKey, derBytes, sigBytes, nil
+	return s.info, signingKey, derBytes, nil
 }
 
 // parseLine handles a single line of descriptor text, including PEM accumulation.
+// dir-spec allows each of these items at most once, so a repeat is an error.
 func (s *descriptorParseState) parseLine(line string) error {
-	if s.accumState != pemNone {
-		return s.accumulatePEM(line)
+	if s.inSigningKey {
+		return s.accumulateSigningKey(line)
 	}
 	trimmed := strings.TrimSpace(line)
 	switch {
 	case strings.HasPrefix(trimmed, "router "):
+		if s.hasRouter {
+			return errRepeated("router")
+		}
 		if err := parseRouterLine(s.info, trimmed); err != nil {
 			return err
 		}
 		s.hasRouter = true
 	case strings.HasPrefix(trimmed, "fingerprint "):
+		if s.hasFingerprint {
+			return errRepeated("fingerprint")
+		}
 		if err := parseFingerprintLine(s.info, trimmed); err != nil {
 			return err
 		}
 		s.hasFingerprint = true
 	case strings.HasPrefix(trimmed, "ntor-onion-key "):
+		if s.hasNtorKey {
+			return errRepeated("ntor-onion-key")
+		}
 		if err := parseNtorKeyLine(s.info, trimmed); err != nil {
 			return err
 		}
 		s.hasNtorKey = true
 	case trimmed == "signing-key":
-		s.accumState = pemSigningKey
-	case trimmed == "router-signature":
-		s.accumState = pemSignature
+		if s.hasSigningKey {
+			return errRepeated("signing-key")
+		}
+		s.inSigningKey = true
 	}
 	return nil
 }
 
-// accumulatePEM appends a line to the active PEM block and checks for end markers.
-func (s *descriptorParseState) accumulatePEM(line string) error {
-	var buf *strings.Builder
-	var endMarker string
-	var done *bool
-	switch s.accumState {
-	case pemSigningKey:
-		buf = &s.signingKeyPEM
-		endMarker = "-----END RSA PUBLIC KEY-----"
-		done = &s.hasSigningKey
-	case pemSignature:
-		buf = &s.signaturePEM
-		endMarker = "-----END SIGNATURE-----"
-		done = &s.hasSignature
-	default:
-		return nil
-	}
-	buf.WriteString(line)
-	buf.WriteString("\n")
-	if buf.Len() > maxPEMBytes {
-		return fmt.Errorf("%s: PEM block exceeds %d bytes", pemLabel(s.accumState), maxPEMBytes)
-	}
-	if strings.TrimRight(line, "\r") == endMarker {
-		s.accumState = pemNone
-		*done = true
-	}
-	return nil
+func errRepeated(keyword string) error {
+	return fmt.Errorf("%s: appears more than once", keyword)
 }
 
-func pemLabel(state pemAccumulator) string {
-	if state == pemSigningKey {
-		return "signing-key"
+// accumulateSigningKey appends a line to the signing-key PEM block and checks for its end marker.
+func (s *descriptorParseState) accumulateSigningKey(line string) error {
+	s.signingKeyPEM.WriteString(line)
+	s.signingKeyPEM.WriteString("\n")
+	if s.signingKeyPEM.Len() > maxPEMBytes {
+		return fmt.Errorf("signing-key: PEM block exceeds %d bytes", maxPEMBytes)
 	}
-	return "router-signature"
+	if strings.TrimRight(line, "\r") == "-----END RSA PUBLIC KEY-----" {
+		s.inSigningKey = false
+		s.hasSigningKey = true
+	}
+	return nil
 }
 
 // validateRequired checks that all required fields were found during parsing.
@@ -178,8 +165,6 @@ func (s *descriptorParseState) validateRequired() error {
 		return fmt.Errorf("missing ntor-onion-key line")
 	case !s.hasSigningKey:
 		return fmt.Errorf("signing-key: PEM block not found or incomplete")
-	case !s.hasSignature:
-		return fmt.Errorf("router-signature: PEM block not found or incomplete")
 	}
 	return nil
 }
@@ -197,16 +182,17 @@ func parseSigningKeyPEM(pemText string) (*rsa.PublicKey, []byte, error) {
 	return signingKey, pemBlock.Bytes, nil
 }
 
-// parseSignaturePEM extracts and base64-decodes the signature bytes from a SIGNATURE PEM block.
-func parseSignaturePEM(pemText string) ([]byte, error) {
-	beginMarker := "-----BEGIN SIGNATURE-----"
-	endMarker := "-----END SIGNATURE-----"
-	beginIdx := strings.Index(pemText, beginMarker)
-	endIdx := strings.Index(pemText, endMarker)
-	if beginIdx < 0 || endIdx < 0 {
-		return nil, fmt.Errorf("router-signature: malformed PEM block")
+// parseSignaturePEM extracts and base64-decodes the signature bytes from the first
+// SIGNATURE PEM block in text, which is what follows the signed content.
+func parseSignaturePEM(text string) ([]byte, error) {
+	_, body, hasBegin := strings.Cut(text, "-----BEGIN SIGNATURE-----")
+	b64, _, hasEnd := strings.Cut(body, "-----END SIGNATURE-----")
+	if !hasBegin || !hasEnd {
+		return nil, fmt.Errorf("router-signature: PEM block not found or incomplete")
 	}
-	b64 := pemText[beginIdx+len(beginMarker) : endIdx]
+	if len(b64) > maxPEMBytes {
+		return nil, fmt.Errorf("router-signature: PEM block exceeds %d bytes", maxPEMBytes)
+	}
 	b64 = strings.NewReplacer("\n", "", "\r", "", " ", "").Replace(b64)
 	sigBytes, err := base64.StdEncoding.DecodeString(b64)
 	if err != nil {
@@ -268,11 +254,7 @@ func verifyDescriptorFingerprint(derBytes []byte, fingerprint string) error {
 	return nil
 }
 
-func verifyDescriptorSignature(text string, signingKey *rsa.PublicKey, sigBytes []byte) error {
-	signedContent, err := extractSignedContent(text)
-	if err != nil {
-		return err
-	}
+func verifyDescriptorSignature(signedContent string, signingKey *rsa.PublicKey, sigBytes []byte) error {
 	digest := sha1.Sum([]byte(signedContent))
 	// crypto.Hash(0) is required because Tor uses raw PKCS#1 v1.5 signatures:
 	// the SHA-1 digest is padded directly without an ASN.1 DigestInfo prefix,
@@ -283,29 +265,33 @@ func verifyDescriptorSignature(text string, signingKey *rsa.PublicKey, sigBytes 
 	return nil
 }
 
-// extractSignedContent returns the signed portion of a relay descriptor:
-// from "router " through "router-signature\n" (inclusive).
-// Both markers must appear at the start of a line.
-func extractSignedContent(text string) (string, error) {
+// extractSignedContent returns the signed portion of a relay descriptor, from
+// "router " through "router-signature\n" (inclusive), and the text after it.
+// Both markers must appear at the start of a line. This is the only definition
+// of what the signature covers: fields must not be read from anywhere else.
+func extractSignedContent(text string) (signedContent, rest string, err error) {
 	// Normalize CRLF to LF so marker searches work regardless of line-ending style.
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 
 	startIdx := strings.Index(text, "router ")
 	if startIdx < 0 {
-		return "", fmt.Errorf("signed content: 'router ' not found")
+		return "", "", fmt.Errorf("signed content: 'router ' not found")
 	}
 	// "router " must be at start of text or start of a line
 	if startIdx != 0 && text[startIdx-1] != '\n' {
-		return "", fmt.Errorf("signed content: 'router ' not found at start of line")
+		return "", "", fmt.Errorf("signed content: 'router ' not found at start of line")
 	}
+	// Look for the end only after the start: an earlier one is not part of this descriptor.
+	text = text[startIdx:]
 	marker := "router-signature\n"
 	endIdx := strings.Index(text, marker)
 	if endIdx < 0 {
-		return "", fmt.Errorf("signed content: 'router-signature' not found")
+		return "", "", fmt.Errorf("signed content: 'router-signature' not found")
 	}
-	// "router-signature" must be at start of text or start of a line
-	if endIdx != 0 && text[endIdx-1] != '\n' {
-		return "", fmt.Errorf("signed content: 'router-signature' not found at start of line")
+	// "router-signature" must be at start of a line (endIdx > 0, as text starts with "router ")
+	if text[endIdx-1] != '\n' {
+		return "", "", fmt.Errorf("signed content: 'router-signature' not found at start of line")
 	}
-	return text[startIdx : endIdx+len(marker)], nil
+	endIdx += len(marker)
+	return text[:endIdx], text[endIdx:], nil
 }
