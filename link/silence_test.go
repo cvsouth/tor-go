@@ -100,6 +100,46 @@ func TestDeadLinkIsReplacedAndClosed(t *testing.T) {
 	})
 }
 
+// TestSilentLinkIsReported checks that the report comes before anything that waits on the
+// link is told, as that may make a new attempt at once.
+func TestSilentLinkIsReported(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newLinkNet(t)
+		n.handshake = time.Second
+		var l *Link
+		reports := 0
+		var want time.Time
+		n.links.OnSilent = func(relay Relay, opened time.Time) {
+			reports++
+			if relay != testRelay || !opened.Equal(want) {
+				t.Errorf("got relay %v, opened %v; want %v, %v", relay, opened, testRelay, want)
+			}
+			select {
+			case <-l.Silent():
+				t.Error("the link's circuits were told first")
+			default:
+			}
+			if other := n.get(testRelay); other.Link == l {
+				t.Error("a new circuit got the silent link")
+			}
+		}
+		l = n.get(testRelay).Link
+		want = time.Now()
+		n.serve(false)
+		n.handshake = 0 // OnSilent must not block
+		time.Sleep(time.Hour)
+		l.ExpectAnswer()
+		time.Sleep(testAfter + silentAfter)
+		if !isSilent(l) || reports != 1 {
+			t.Errorf("link is silent: %v, reports: %d; want one", isSilent(l), reports)
+		}
+		time.Sleep(time.Hour)
+		if reports != 1 {
+			t.Errorf("%d reports, want 1", reports)
+		}
+	})
+}
+
 // TestAnsweredTestKeepsLink is about an answer that does not come although the guard
 // is fine, for example because an exit cannot reach a website.
 func TestAnsweredTestKeepsLink(t *testing.T) {

@@ -3,6 +3,7 @@ package link
 import (
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"sync"
 	"time"
 )
@@ -27,6 +28,14 @@ type Relay struct {
 // "Channels". A link is closed some minutes after its last circuit has ended.
 // The zero value is ready for use.
 type Links struct {
+	// Dial opens a TCP connection to a relay, for example through a proxy. If it is
+	// nil, the connection is direct. Set it before the first call of Get.
+	Dial func(addr string) (net.Conn, error)
+	// OnSilent, if set, is called when a link that was opened at the given time goes
+	// silent (see Link.Silent), before its circuits are told. It must not block. Set it
+	// before the first call of Get.
+	OnSilent func(relay Relay, opened time.Time)
+
 	mu   sync.Mutex
 	open map[Relay]*sharedLink // The links that take new circuits
 
@@ -102,6 +111,9 @@ func (ls *Links) connect(s *sharedLink, logger *slog.Logger) {
 	dial := ls.dial
 	if dial == nil {
 		dial = func(relay Relay, logger *slog.Logger) (*Link, error) {
+			if ls.Dial != nil {
+				return handshake(ls.Dial, relay.Addr, relay.Ed25519ID[:], logger)
+			}
 			return HandshakeWithPinning(relay.Addr, relay.Ed25519ID[:], logger)
 		}
 	}
@@ -117,21 +129,26 @@ func (ls *Links) connect(s *sharedLink, logger *slog.Logger) {
 	}
 	s.link, s.openedAt = l, time.Now()
 	l.Watch(logger)
+	l.watch.onSilent = func() { ls.silent(s) }
 	l.StartReadLoop()
 	go func() {
-		select {
-		case <-l.Silent():
-			ls.mu.Lock()
-			ls.retire(s)
-			ls.mu.Unlock()
-		case <-l.LinkDone():
-		}
 		<-l.LinkDone()
 		_ = l.Close()
 		ls.mu.Lock()
 		defer ls.mu.Unlock()
 		ls.retire(s)
 	}()
+}
+
+// silent handles a link that has gone silent.
+func (ls *Links) silent(s *sharedLink) {
+	ls.mu.Lock()
+	ls.retire(s)
+	opened := s.openedAt
+	ls.mu.Unlock()
+	if ls.OnSilent != nil {
+		ls.OnSilent(s.relay, opened)
+	}
 }
 
 // expired reports whether the link is dead or too old for new circuits. Caller
