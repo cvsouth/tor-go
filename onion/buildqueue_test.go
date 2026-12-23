@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/cvsouth/tor-go/circuit"
 	"github.com/cvsouth/tor-go/descriptor"
 	"github.com/cvsouth/tor-go/directory"
 )
@@ -166,6 +167,9 @@ func TestClientKeepsToGuardLimit(t *testing.T) {
 					}
 					_ = conn.Close()
 				})
+				// One after the other, as the last turn can take longer in another order: a
+				// token that is the only one left waits until there is a reserve for others.
+				synctest.Wait()
 			}
 			wg.Wait()
 			var want time.Duration // The simulated network takes no time
@@ -435,5 +439,66 @@ func TestBuildQueueForgets(t *testing.T) {
 		if len(q.queue.waiting) != 0 || len(q.queue.building) != 0 || q.queue.probing {
 			t.Errorf("%d tokens are still waiting, and %d builds are not over", len(q.queue.waiting), len(q.queue.building))
 		}
+	})
+}
+
+// TestClientOutageJoined checks that a connection which waits for an attempt that began
+// before it still has all of its own time, and does not start over if the attempt fails
+// for another reason.
+func TestClientOutageJoined(t *testing.T) {
+	joined := []time.Duration{0, time.Minute, 100 * time.Second, 109 * time.Second}
+	for _, outage := range []time.Duration{115 * time.Second, time.Hour} {
+		testClient(t, 3, func(c *clientTest) {
+			start := time.Now()
+			c.network.build = func(string) error {
+				if time.Since(start) < outage {
+					return fmt.Errorf("%w: no network", ErrNoEntry)
+				}
+				return nil
+			}
+			c.network.begin = func(n int) uint8 {
+				if n <= len(joined)-1 {
+					return 0 // They all have to notice that the first circuit is dead
+				}
+				return circuit.RelayConnected
+			}
+			var wg sync.WaitGroup
+			for _, at := range joined {
+				wg.Go(func() {
+					time.Sleep(at)
+					conn, err := c.Connect(c.svc.addr, 80, "")
+					took := time.Since(start) - at
+					switch {
+					case at+connectTimeout < outage:
+						if err == nil || took != connectTimeout {
+							t.Errorf("connection from %v on: %v after %v, want an error after %v", at, err, took, connectTimeout)
+						}
+					case err != nil:
+						t.Errorf("connection from %v on failed after %v: %v", at, took, err)
+					default:
+						_ = conn.Close()
+						if late := at + took - outage; late > beginTimeout+5*time.Second {
+							t.Errorf("connection from %v on was made %v after the outage", at, late)
+						}
+					}
+				})
+			}
+			wg.Wait()
+		})
+	}
+
+	testClient(t, 3, func(c *clientTest) {
+		c.network.hsdir = func(int) string { time.Sleep(5 * time.Second); return "" }
+		var wg sync.WaitGroup
+		for i := range 3 {
+			wg.Go(func() {
+				time.Sleep(time.Duration(i) * time.Second)
+				if _, err := c.Connect(c.svc.addr, 80, ""); err == nil {
+					t.Error("connected without a descriptor")
+				}
+			})
+		}
+		wg.Wait()
+		c.checkNetwork(0, 6) // One attempt
 	})
 }
