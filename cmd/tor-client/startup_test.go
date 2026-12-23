@@ -1,0 +1,278 @@
+package main
+
+import (
+	"bufio"
+	"errors"
+	"log/slog"
+	"os"
+	"os/exec"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/cvsouth/tor-go/directory"
+)
+
+// attempts runs startUp until the given number of attempts has failed and one more
+// succeeds. It returns when each was made, counted from the first.
+func attempts(failures int, online func() bool) []time.Duration {
+	start := time.Now()
+	var made []time.Duration
+	startUp(func() error {
+		made = append(made, time.Since(start))
+		if len(made) <= failures {
+			return errors.New("no luck")
+		}
+		return nil
+	}, online)
+	return made
+}
+
+// TestStartUpBacksOff verifies that a client that cannot start keeps trying, and
+// that it waits longer and longer, so that it does not flood the authorities.
+func TestStartUpBacksOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		made := attempts(100, func() bool { return true })
+		if len(made) != 101 {
+			t.Fatalf("%d attempts, want 101", len(made))
+		}
+		upper := minRefreshRetry + time.Second
+		var last time.Duration
+		for i := range made[1:] {
+			wait := made[i+1] - made[i]
+			if wait < minRefreshRetry || wait > min(upper, maxRefreshRetry) {
+				t.Errorf("wait %d is %v, want %v to %v", i, wait, minRefreshRetry, min(upper, maxRefreshRetry))
+			}
+			upper = max(minRefreshRetry+time.Second, wait*3)
+			last = max(last, wait)
+		}
+		if last < 10*time.Minute {
+			t.Errorf("the longest wait is %v, so the waits do not grow", last)
+		}
+	})
+}
+
+// TestStartUpWaitsForNetwork verifies that the client starts soon after the network
+// connection comes up, however long that takes, and that the attempts it made
+// without one do not make it wait longer afterwards.
+func TestStartUpWaitsForNetwork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const up = 5*time.Hour + 7*time.Minute
+		start := time.Now()
+		online := func() bool { return time.Since(start) >= up }
+		made := attempts(20, online)
+
+		first := slices.IndexFunc(made, func(at time.Duration) bool { return at >= up })
+		if first < 0 || made[first] > up+changeCheckInterval {
+			t.Fatalf("attempts at %v, want one within %v of %v", made, changeCheckInterval, up)
+		}
+		if limit := int(up/maxRefreshRetry) + 1; first > limit {
+			t.Errorf("%d attempts without a network, want at most %d", first, limit)
+		}
+		if wait := made[first+1] - made[first]; wait > minRefreshRetry+time.Second {
+			t.Errorf("waited %v after the first attempt with a network, want about %v", wait, minRefreshRetry)
+		}
+	})
+}
+
+// TestStartUpWithCacheButNoNetwork verifies that a client that has all it needs in
+// its cache still waits for a network connection.
+func TestStartUpWithCacheButNoNetwork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const up = 42 * time.Second
+		start := time.Now()
+		made := attempts(0, func() bool { return time.Since(start) >= up })
+		if took := time.Since(start); took < up || took > up+changeCheckInterval || len(made) != 2 {
+			t.Errorf("started after %v and %d attempts, want 2 attempts and just over %v", took, len(made), up)
+		}
+	})
+}
+
+// setClockAt makes the clock differ from the time by the given amount from the
+// given moment on.
+func setClockAt(t *testing.T, at time.Time, by time.Duration) {
+	saved := timeOfDay
+	t.Cleanup(func() { timeOfDay = saved })
+	timeOfDay = func() time.Time {
+		if now := time.Now().Round(0); time.Since(at) < 0 {
+			return now
+		} else {
+			return now.Add(by)
+		}
+	}
+}
+
+// TestStartUpNoticesClock verifies that the client tries again soon after the clock
+// is set, in either direction, but not because of a small correction.
+func TestStartUpNoticesClock(t *testing.T) {
+	for _, tc := range []struct {
+		set    time.Duration
+		notice bool
+	}{
+		{26 * time.Hour, true}, {-26 * time.Hour, true}, {2 * time.Second, false}, {-2 * time.Second, false},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			setClockAt(t, time.Now().Add(20*time.Second), tc.set)
+			made := attempts(1, func() bool { return true })
+			if soon := made[1] <= 20*time.Second+changeCheckInterval; soon != tc.notice {
+				t.Errorf("clock set by %v after 20s: tried again after %v", tc.set, made[1])
+			}
+		})
+	}
+}
+
+// TestFetchNewerConsensusWrongClock verifies that the client uses a consensus that
+// is not valid according to its clock if there is no better one, that a single
+// server cannot make it do so, and that it does not download the same consensus
+// from every server.
+func TestFetchNewerConsensusWrongClock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(96 * time.Hour)
+		hours := func(h int) *directory.Consensus { return hourlyConsensus(time.Now().Add(time.Duration(h) * time.Hour)) }
+		// The names say from when each is valid. They are valid for 3 hours.
+		sent := map[string]*directory.Consensus{
+			"+30h": hours(30), "+6h": hours(6), "-1h": hours(-1), "-8h": hours(-8), "-9h": hours(-9), "-40h": hours(-40),
+		}
+		verify := func(text string, _ []directory.KeyCert) (*directory.Consensus, error) {
+			if sent[text] == nil {
+				return nil, errors.New("bad signature")
+			}
+			return sent[text], nil
+		}
+		for _, tc := range []struct {
+			name    string
+			current string
+			servers []string
+			asked   int
+			use     string
+			err     string
+		}{
+			{"slow clock", "", []string{"forged", "+6h", "-1h"}, 2, "+6h", ""},
+			{"slow clock, nothing newer", "+6h", []string{"+6h", "+6h", "-1h"}, 2, "+6h", ""},
+			{"very slow clock", "", []string{"+30h", "-1h"}, 1, "", "clock is slow"},
+			{"fast clock", "", []string{"-9h", "forged", "-8h", "-1h"}, 3, "-8h", ""},
+			{"fast clock, the first is newer", "", []string{"-8h", "-9h", "-1h"}, 2, "-8h", ""},
+			{"fast clock, newer than the current one", "-9h", []string{"-8h", "-8h", "-1h"}, 2, "-8h", ""},
+			{"fast clock, nothing newer", "-8h", []string{"-9h", "-8h", "-1h"}, 2, "-8h", ""},
+			{"very fast clock", "", []string{"-40h", "-40h", "-1h"}, 2, "", "clock seems to be fast"},
+			{"one server out of date", "", []string{"-8h", "-1h"}, 2, "-1h", ""},
+			{"only one server answers", "", []string{"forged", "-8h", "forged"}, 3, "-8h", ""},
+			{"no server answers", "-8h", []string{"forged", "forged"}, 2, "", "no directory supplied"},
+			{"current one is valid", "-1h", []string{"-8h", "-8h", "-1h"}, 2, "", "no directory supplied"},
+		} {
+			asked := 0
+			fetch := func(server dirServer) (*bootstrapData, error) {
+				asked++
+				return &bootstrapData{consensusText: server.name}, nil
+			}
+			cache := &directory.Cache{Dir: t.TempDir()}
+			got, err := fetchNewerConsensus(testServers(tc.servers...), fetch, verify, sent[tc.current], cache, testLogger())
+			if got != sent[tc.use] || (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) {
+				t.Errorf("%s: got %+v, %v; want that of %q, error %q", tc.name, got, err, tc.use, tc.err)
+			}
+			if asked != tc.asked {
+				t.Errorf("%s: asked %d servers, want %d", tc.name, asked, tc.asked)
+			}
+			cached := tc.use
+			if tc.use == tc.current {
+				cached = ""
+			}
+			if text, _ := cache.LoadRecentConsensus(directory.ReasonablyLiveTime); text != cached {
+				t.Errorf("%s: cached the consensus of %q, want that of %q", tc.name, text, cached)
+			}
+		}
+	})
+}
+
+// TestWarnAboutClock verifies that the client, when it uses a consensus that is not
+// valid according to the clock, tells the user, and otherwise does not.
+func TestWarnAboutClock(t *testing.T) {
+	for hours, want := range map[time.Duration]string{6: "clock is slow", -8: "clock seems to be fast", -1: ""} {
+		var out strings.Builder
+		warnAboutClock(hourlyConsensus(time.Now().Add(hours*time.Hour)), slog.New(slog.NewTextHandler(&out, nil)))
+		if want == "" && out.Len() > 0 || !strings.Contains(out.String(), want) {
+			t.Errorf("valid from %d hours from now: got %q, want %q", hours, out.String(), want)
+		}
+	}
+}
+
+// TestNotReady verifies that the user is told what the client waits for.
+func TestNotReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		slow := &clockError{now: now, validAfter: now.Add(6 * time.Hour), validUntil: now.Add(9 * time.Hour)}
+		fast := &clockError{now: now, validAfter: now.Add(-9 * time.Hour), validUntil: now.Add(-6 * time.Hour)}
+		other := errors.New("no directory supplied a valid new consensus")
+		for _, tc := range []struct {
+			name    string
+			err     error
+			offline bool
+			want    []string
+		}{
+			{"slow clock", slow, false, []string{"clock is slow", clockTime(now), clockTime(slow.validAfter), "check the date", "Trying again in 1m30s"}},
+			{"fast clock", fast, false, []string{"clock seems to be fast", clockTime(now), clockTime(fast.validUntil), "check the date", "Trying again in 1m30s"}},
+			{"no network", other, true, []string{"no network connection", "will start when there is one"}},
+			{"only the network is missing", nil, true, []string{"no network connection", "will start when there is one"}},
+			{"other", other, false, []string{other.Error(), "firewall", "clock says " + clockTime(now)[:10], "Trying again in 1m30s"}},
+		} {
+			got := notReady(tc.err, tc.offline, 90*time.Second)
+			for _, want := range append(tc.want, "Not ready", "proxy is not running", "Ctrl-C") {
+				if !strings.Contains(got, want) {
+					t.Errorf("%s: %q is missing from:\n%s", tc.name, want, got)
+				}
+			}
+		}
+	})
+}
+
+func TestHasRoute(t *testing.T) {
+	if hasRoute([]string{"not an address"}) {
+		t.Error("found a route to an address that does not exist")
+	}
+	if !hasRoute([]string{"not an address", "127.0.0.1:9"}) {
+		t.Error("found no route to this computer")
+	}
+}
+
+// TestInterruptWhileNotReady runs the client in another process, where it cannot
+// start, and verifies that it says so, keeps running, and ends on Ctrl-C.
+func TestInterruptWhileNotReady(t *testing.T) {
+	const child = "TOR_CLIENT_TEST_NOT_READY"
+	if os.Getenv(child) != "" {
+		directory.DirAuthorities = nil // so that it fails at once, without the network
+		main()
+		return
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("cannot send an interrupt to another process")
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestInterruptWhileNotReady$")
+	cmd.Env = append(os.Environ(), child+"=1", "HOME="+t.TempDir())
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	timeout := time.AfterFunc(20*time.Second, func() { _ = cmd.Process.Kill() })
+	lines, waiting := bufio.NewScanner(out), false
+	for lines.Scan() {
+		if strings.Contains(lines.Text(), "Press Ctrl-C to quit") {
+			waiting = true
+			if err := cmd.Process.Signal(os.Interrupt); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	_ = cmd.Wait()
+	if !waiting {
+		t.Error("the client ended instead of waiting")
+	}
+	if !timeout.Stop() {
+		t.Error("the client did not end on Ctrl-C")
+	}
+}

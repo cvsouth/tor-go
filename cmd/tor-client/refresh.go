@@ -11,10 +11,6 @@ import (
 )
 
 const (
-	// maxConsensusExpired is how long after it expires a consensus is still used
-	// if no newer one can be fetched. dir-spec calls that "reasonably live".
-	maxConsensusExpired = 24 * time.Hour
-
 	// Limits on the time to wait after a failed refresh before the next attempt.
 	minRefreshRetry = time.Minute
 	maxRefreshRetry = 30 * time.Minute
@@ -38,13 +34,17 @@ func refreshConsensus(
 	var retry time.Duration
 	for waitUntil(ctx, next) {
 		current := cb.currentConsensus()
+		if timeOfDay().Before(next) { // The clock was set back, so next is too late
+			next = refreshTime(current)
+			continue
+		}
 		consensus, err := fetch()
 		if err == nil && !consensus.ValidAfter.After(current.ValidAfter) {
 			err = errors.New("there is no newer consensus")
 		}
 		if err != nil {
 			retry = refreshRetry(retry)
-			next = time.Now().Add(retry)
+			next = timeOfDay().Add(retry)
 			cb.logger.Warn("consensus refresh failed", "error", err,
 				"current_valid_until", current.ValidUntil, "retry_in", retry.Round(time.Second))
 			continue
@@ -53,6 +53,7 @@ func refreshConsensus(
 		retry = 0
 		next = refreshTime(consensus)
 		cb.logger.Info("consensus refreshed", "valid_until", consensus.ValidUntil)
+		warnAboutClock(consensus, cb.logger)
 		completeConsensus(ctx, cb, next, fetchMissing)
 	}
 }
@@ -71,7 +72,7 @@ func completeConsensus(ctx context.Context, cb *circuitBuilder, due time.Time, f
 			return
 		}
 		wait = refreshRetry(wait)
-		next := time.Now().Add(wait)
+		next := timeOfDay().Add(wait)
 		if next.After(due) || !waitUntil(ctx, next) {
 			return
 		}
@@ -85,18 +86,17 @@ func completeConsensus(ctx context.Context, cb *circuitBuilder, due time.Time, f
 	}
 }
 
-// reasonablyLive reports whether the consensus is live or expired no more than
-// maxConsensusExpired ago.
-func reasonablyLive(c *directory.Consensus) bool {
-	expired := time.Since(c.ValidUntil)
-	return directory.ValidateFreshness(c) == nil || expired > 0 && expired <= maxConsensusExpired
-}
-
 // refreshTime picks a random time to replace a consensus at, so that clients do
 // not all ask at once. It is no earlier than 3/4 of a consensus interval after
 // the consensus stops being fresh, and no later than 7/8 of the time from then
-// until it expires (dir-spec, "Downloading network-status documents").
+// until it expires (dir-spec, "Downloading network-status documents"). If the clock
+// is outside the time that the consensus is valid, it cannot be compared with those
+// times, and the result is one to two intervals from now.
 func refreshTime(c *directory.Consensus) time.Time {
+	if directory.ValidateFreshness(c) != nil {
+		interval := c.FreshUntil.Sub(c.ValidAfter)
+		return timeOfDay().Add(interval + rand.N(max(interval, 1)))
+	}
 	earliest := c.FreshUntil.Add(c.FreshUntil.Sub(c.ValidAfter) * 3 / 4)
 	window := c.ValidUntil.Sub(earliest) * 7 / 8
 	return earliest.Add(rand.N(max(window, 1)))
@@ -110,14 +110,14 @@ func refreshRetry(previous time.Duration) time.Duration {
 	return min(maxRefreshRetry, minRefreshRetry+rand.N(upper-minRefreshRetry))
 }
 
-// waitUntil waits until the clock reaches t. It returns false if ctx is done
-// first. Timers stand still while the computer is suspended, so it checks the
-// clock at least once a minute.
+// waitUntil waits until the clock reaches t, or is set back. It returns false if
+// ctx is done first. Timers stand still while the computer is suspended, so it
+// checks the clock at least once a minute.
 func waitUntil(ctx context.Context, t time.Time) bool {
-	t = t.Round(0) // compare the time of day, which goes on during suspend
+	watch := watchClock()
 	for {
-		wait := time.Until(t)
-		if wait <= 0 {
+		wait := t.Sub(timeOfDay())
+		if wait <= 0 || watch.jump() <= -clockJump {
 			return ctx.Err() == nil
 		}
 		select {

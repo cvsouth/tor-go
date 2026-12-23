@@ -1,0 +1,161 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/cvsouth/tor-go/directory"
+)
+
+const (
+	// changeCheckInterval is how often a client that cannot start looks whether
+	// the clock or the network connection has changed.
+	changeCheckInterval = 5 * time.Second
+
+	// clockJump is how far the clock must move, more than the time that passed, to
+	// count as having been set.
+	clockJump = time.Minute
+
+	// maxExpiredAnswers is how many directories have to send an expired consensus
+	// before the client stops asking others. A single one could be out of date.
+	maxExpiredAnswers = 2
+)
+
+// startUp calls try until it succeeds and there is a network connection, as reported
+// by online. With a good cache, try can succeed without one. The wait between
+// attempts is random and grows, because an attempt can ask every directory
+// authority. It ends early if the clock is set, the computer wakes up, or a missing
+// network connection comes up.
+func startUp(try func() error, online func() bool) {
+	var retry time.Duration
+	for {
+		err := try()
+		offline := !online()
+		if err == nil && !offline {
+			return
+		}
+		wait := maxRefreshRetry
+		if offline {
+			retry = 0 // the attempt reached nobody, so it does not count
+		} else {
+			retry = refreshRetry(retry)
+			wait = retry
+		}
+		fmt.Print(notReady(err, offline, wait))
+		waitForChange(wait, func() bool { return offline && online() })
+	}
+}
+
+// waitForChange waits for the given time, or until changed returns true, the clock
+// is set or the computer has been suspended.
+func waitForChange(wait time.Duration, changed func() bool) {
+	watch := watchClock()
+	for {
+		left := wait - time.Since(watch.start)
+		if left <= 0 || watch.jump().Abs() >= clockJump || changed() {
+			return
+		}
+		time.Sleep(min(left, changeCheckInterval))
+	}
+}
+
+// timeOfDay reads the clock. The result has no monotonic reading, so the difference
+// between two of them shows if the clock was set in between.
+var timeOfDay = func() time.Time { return time.Now().Round(0) } // Changed by tests
+
+// clockWatch notices when the clock is set.
+type clockWatch struct{ start, clock time.Time }
+
+func watchClock() clockWatch { return clockWatch{time.Now(), timeOfDay()} }
+
+// jump returns how far the clock has been set forward, or back if it is negative.
+// That includes time during which the computer was suspended.
+func (w clockWatch) jump() time.Duration {
+	return timeOfDay().Sub(w.clock) - time.Since(w.start)
+}
+
+// hasNetwork reports whether there is a route to a directory authority or, in case
+// only those are blocked, to the rest of the Internet.
+func hasNetwork() bool {
+	addrs := []string{"192.0.2.1:9"} // reserved for documentation
+	for _, auth := range directory.DirAuthorities {
+		addrs = append(addrs, net.JoinHostPort(auth.Address, strconv.Itoa(int(auth.ORPort))))
+	}
+	return hasRoute(addrs)
+}
+
+// hasRoute reports whether there is a route to any of the addresses. To connect a
+// UDP socket looks that up without sending anything.
+func hasRoute(addrs []string) bool {
+	return slices.ContainsFunc(addrs, func(addr string) bool {
+		conn, err := net.Dial("udp", addr)
+		if err != nil {
+			return false
+		}
+		_ = conn.Close()
+		return true
+	})
+}
+
+// notReady tells the user why the client has not started and what it waits for. The
+// error is nil if only the network connection is missing.
+func notReady(err error, offline bool, wait time.Duration) string {
+	reason, next := fmt.Sprintf("%v.", err), fmt.Sprintf("Trying again in %s.", wait.Round(time.Second))
+	var clock *clockError
+	switch {
+	case offline:
+		reason, next = "there is no network connection.", "It will start when there is one."
+	case errors.As(err, &clock) && clock.slow():
+		reason += "\nPlease check the date, the time and the time zone."
+	case clock != nil:
+		reason += "\nPlease check the date, the time and the time zone. If they are right, the Tor network has no newer consensus."
+	default:
+		reason += fmt.Sprintf("\nA firewall can cause this, or a wrong clock: this computer's clock says %s.", clockTime(time.Now()))
+	}
+	return fmt.Sprintf("\nNot ready: %s\nThe proxy is not running yet. %s Press Ctrl-C to quit.\n\n", reason, next)
+}
+
+// clockError means that a consensus with valid signatures is not valid at the time
+// that this computer's clock shows.
+type clockError struct {
+	now                    time.Time
+	validAfter, validUntil time.Time
+}
+
+// checkClock returns nil if the consensus, whose signatures are valid, is valid now.
+func checkClock(c *directory.Consensus) *clockError {
+	if directory.ValidateFreshness(c) == nil {
+		return nil
+	}
+	return &clockError{now: time.Now(), validAfter: c.ValidAfter, validUntil: c.ValidUntil}
+}
+
+// warnAboutClock warns the user if the consensus, which the client uses, is not
+// valid now.
+func warnAboutClock(c *directory.Consensus, logger *slog.Logger) {
+	if err := checkClock(c); err != nil {
+		logger.Warn("please check the date, the time and the time zone", "problem", err)
+	}
+}
+
+// slow reports whether the clock is slow. That is certain, as the authorities do
+// not sign a consensus long before it becomes valid. A clock that seems to be fast
+// may be right: the consensus can also be an old one.
+func (e *clockError) slow() bool { return e.now.Before(e.validAfter) }
+
+func (e *clockError) Error() string {
+	if e.slow() {
+		return fmt.Sprintf("this computer's clock is slow: it says %s, but the consensus is only valid from %s",
+			clockTime(e.now), clockTime(e.validAfter))
+	}
+	return fmt.Sprintf("this computer's clock seems to be fast: it says %s, but the consensus expired at %s",
+		clockTime(e.now), clockTime(e.validUntil))
+}
+
+// clockTime formats a time like the clock that the user sees.
+func clockTime(t time.Time) string { return t.Local().Format("2006-01-02 15:04 MST") }

@@ -65,7 +65,7 @@ func directoryAuthorities(logger *slog.Logger) []dirServer {
 // that comes from another relay (DoSBeginDirLimitEnabled in the consensus).
 func directoryCaches(cb *circuitBuilder, n int) []dirServer {
 	consensus := cb.currentConsensus()
-	if consensus == nil || !reasonablyLive(consensus) {
+	if consensus == nil || !consensus.ReasonablyLive() {
 		return nil
 	}
 	var servers []dirServer

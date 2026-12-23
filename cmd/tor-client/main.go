@@ -40,10 +40,7 @@ func main() {
 	cache := &directory.Cache{Dir: directory.DefaultCacheDir()}
 	cb := &circuitBuilder{logger: logger}
 	cb.guards.Dir, cb.guards.Logger = cache.Dir, logger // before bootstrap, which may build circuits
-	if err := bootstrap(consensusFromCache(cache), cb, cache); err != nil {
-		fmt.Printf("Bootstrap failed: %v\n", err)
-		os.Exit(1)
-	}
+	startUp(func() error { return bootstrap(consensusFromCache(cache), cb, cache) }, hasNetwork)
 
 	fmt.Println("\nStarting circuit pool...")
 	go refreshConsensus(context.Background(), cb, func() (*directory.Consensus, error) {
@@ -81,9 +78,10 @@ type bootstrapData struct {
 	keyCerts      []directory.KeyCert
 }
 
-// bootstrap gives the circuit builder a live consensus with enough
-// microdescriptors to build circuits. It starts from the given one, which comes
-// from the cache and may be nil or expired. What is missing is fetched: from
+// bootstrap gives the circuit builder a consensus with enough microdescriptors to
+// build circuits. It is valid now, unless the directories have no such consensus,
+// or the clock is wrong. bootstrap starts from the given one, which comes from the
+// cache and may be nil or expired. What is missing is fetched: from
 // directory caches if circuits to them can be built with what there is, and
 // otherwise, as on the first start, from the directory authorities.
 func bootstrap(consensus *directory.Consensus, cb *circuitBuilder, cache *directory.Cache) error {
@@ -100,6 +98,7 @@ func bootstrap(consensus *directory.Consensus, cb *circuitBuilder, cache *direct
 	if err != nil {
 		return err
 	}
+	warnAboutClock(consensus, cb.logger)
 	cb.setConsensus(consensus)
 	return nil
 }
@@ -114,15 +113,17 @@ func setFirstConsensus(cb *circuitBuilder, consensus *directory.Consensus) {
 }
 
 // fetchConsensus fetches a consensus that is newer than the one the circuit
-// builder has, if any, and those of its microdescriptors that are not cached.
+// builder has, if any, and those of its microdescriptors that are not cached. If
+// there is no newer one, it returns the one that the circuit builder has.
 func fetchConsensus(cb *circuitBuilder, cache *directory.Cache) (*directory.Consensus, error) {
 	fetch := func(server dirServer) (*bootstrapData, error) {
 		keyCerts, _ := cache.LoadKeyCerts() // new ones are fetched if there are none
 		return fetchDocuments(server, keyCerts, directory.ValidateSignatures)
 	}
-	consensus, err := fetchNewerConsensus(consensusServers(cb), fetch, verifyConsensus, cb.currentConsensus(), cache, cb.logger)
-	if err != nil {
-		return nil, err
+	current := cb.currentConsensus()
+	consensus, err := fetchNewerConsensus(consensusServers(cb), fetch, verifyConsensus, current, cache, cb.logger)
+	if err != nil || consensus == current {
+		return consensus, err
 	}
 	loadMicrodescriptors(consensus, cache)
 	if err := populateMicrodescriptors(consensus, cb, cache); err != nil {
@@ -132,15 +133,15 @@ func fetchConsensus(cb *circuitBuilder, cache *directory.Cache) (*directory.Cons
 }
 
 // consensusFromCache returns the cached consensus with its cached
-// microdescriptors, or nil if there is none or it does not validate. It may have
-// expired, but not so long ago that no circuits can be built from it.
+// microdescriptors, or nil if there is none or it does not validate. It need not
+// be valid now, as long as it is good enough to build circuits from.
 func consensusFromCache(cache *directory.Cache) *directory.Consensus {
 	data := loadFromCache(cache)
 	if data == nil {
 		return nil
 	}
 	consensus, err := verifyConsensus(data.consensusText, data.keyCerts)
-	if err == nil && !reasonablyLive(consensus) {
+	if err == nil && !consensus.ReasonablyLive() {
 		err = directory.ValidateFreshness(consensus)
 	}
 	if err != nil {
@@ -154,7 +155,7 @@ func consensusFromCache(cache *directory.Cache) *directory.Consensus {
 // loadFromCache attempts to load consensus and key certs from the local cache.
 // Returns nil if either is missing.
 func loadFromCache(cache *directory.Cache) *bootstrapData {
-	consensusText, hasCons := cache.LoadRecentConsensus(maxConsensusExpired)
+	consensusText, hasCons := cache.LoadRecentConsensus(directory.ReasonablyLiveTime)
 	keyCerts, err := cache.LoadKeyCerts()
 	if !hasCons || err != nil || len(keyCerts) == 0 {
 		return nil
@@ -166,6 +167,11 @@ func loadFromCache(cache *directory.Cache) *bootstrapData {
 // fetchNewerConsensus asks each of the servers in turn, using fetch, until one
 // supplies a consensus and key certs that pass verify. It must be newer than the
 // current one, if any, so that a server that sends an old one has no effect.
+//
+// A consensus that has expired is only used if two servers sent one, or if nobody
+// has a better one. Then either this computer's clock is fast, or the authorities
+// have not made a new one, and asking the others would only repeat the download. If
+// that consensus is no newer than the current one, the result is the current one.
 func fetchNewerConsensus(
 	servers []dirServer,
 	fetch func(dirServer) (*bootstrapData, error),
@@ -173,31 +179,53 @@ func fetchNewerConsensus(
 	current *directory.Consensus, cache *directory.Cache, logger *slog.Logger,
 ) (*directory.Consensus, error) {
 	fmt.Println("Fetching consensus...")
+	best, expired := current, 0
+	var bestData *bootstrapData
 	for _, server := range servers {
-		data, err := fetch(server)
+		data, consensus, err := fetchVerified(server, fetch, verify)
 		if err != nil {
 			logger.Warn("consensus fetch failed", "directory", server.name, "error", err)
 			continue
 		}
-		consensus, err := verify(data.consensusText, data.keyCerts)
-		if err == nil {
-			err = directory.ValidateFreshness(consensus)
+		problem := checkClock(consensus)
+		if best == nil || consensus.ValidAfter.After(best.ValidAfter) {
+			best, bestData = consensus, data
+			if problem == nil || problem.slow() {
+				break // there is no newer one
+			}
 		}
-		if err == nil && current != nil && !consensus.ValidAfter.After(current.ValidAfter) {
-			err = errors.New("it is not newer than the one in use")
+		logger.Warn("the consensus has expired, or is not newer than the one in use", "directory", server.name, "valid_until", consensus.ValidUntil)
+		if problem != nil {
+			expired++
 		}
-		if err != nil {
-			logger.Warn("directory sent an unusable consensus", "directory", server.name, "error", err)
-			continue
+		if expired == maxExpiredAnswers {
+			break
 		}
-		cacheBootstrapData(data, cache, logger)
-		newest, err := cache.SaveNewestConsensus(data.consensusText, consensus, data.keyCerts)
-		if err != nil {
-			logger.Warn("failed to cache consensus", "error", err)
-		}
-		return newest, nil
 	}
-	return nil, errors.New("no directory supplied a valid new consensus")
+
+	switch {
+	case best == nil, best == current && (expired == 0 || checkClock(current) == nil):
+		return nil, errors.New("no directory supplied a valid new consensus")
+	case !best.ReasonablyLive():
+		return nil, checkClock(best)
+	case best == current:
+		return current, nil
+	}
+	return cacheConsensus(best, bestData, cache, logger), nil
+}
+
+// fetchVerified fetches a consensus from the server and verifies it.
+func fetchVerified(
+	server dirServer,
+	fetch func(dirServer) (*bootstrapData, error),
+	verify func(string, []directory.KeyCert) (*directory.Consensus, error),
+) (*bootstrapData, *directory.Consensus, error) {
+	data, err := fetch(server)
+	if err != nil {
+		return nil, nil, err
+	}
+	consensus, err := verify(data.consensusText, data.keyCerts)
+	return data, consensus, err
 }
 
 // shuffleAuthorities returns a shuffled copy of DirAuthorities to distribute
@@ -207,6 +235,17 @@ func shuffleAuthorities() []directory.DirAuthority {
 	copy(auths, directory.DirAuthorities)
 	rand.Shuffle(len(auths), func(i, j int) { auths[i], auths[j] = auths[j], auths[i] })
 	return auths
+}
+
+// cacheConsensus saves a new consensus and its key certs to the local cache. It
+// returns the consensus to use, which is the cached one if that is newer.
+func cacheConsensus(consensus *directory.Consensus, data *bootstrapData, cache *directory.Cache, logger *slog.Logger) *directory.Consensus {
+	cacheBootstrapData(data, cache, logger)
+	newest, err := cache.SaveNewestConsensus(data.consensusText, consensus, data.keyCerts)
+	if err != nil {
+		logger.Warn("failed to cache consensus", "error", err)
+	}
+	return newest
 }
 
 // cacheBootstrapData saves fetched key certs to the local cache.
@@ -421,8 +460,8 @@ func (cb *circuitBuilder) setConsensus(consensus *directory.Consensus) {
 }
 
 func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
-	if validUntil := cb.currentConsensus().ValidUntil; time.Since(validUntil) > maxConsensusExpired {
-		return nil, fmt.Errorf("not building circuits from a consensus that expired at %s", validUntil.Format(time.RFC3339))
+	if c := cb.currentConsensus(); !c.ReasonablyLive() {
+		return nil, fmt.Errorf("not building circuits: %w", checkClock(c))
 	}
 	for attempt := 0; attempt < 3; attempt++ {
 		built, err := cb.tryBuildCircuit(target)
