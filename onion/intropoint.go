@@ -68,29 +68,23 @@ func ParseLinkSpecifiers(data []byte) (*ParsedLinkSpecs, error) {
 		lsdata := data[off : off+lslen]
 		off += lslen
 
-		switch lstype {
-		case 0x00: // IPv4: 4 bytes IP + 2 bytes port
-			if lslen != 6 || hasIPv4 {
+		switch [2]int{int(lstype), lslen} { // Those with a wrong length are ignored
+		case [2]int{0x00, 6}: // IPv4: 4 bytes IP + 2 bytes port
+			if hasIPv4 {
 				continue
 			}
 			result.Address = net.IP(lsdata[:4]).String()
 			result.ORPort = binary.BigEndian.Uint16(lsdata[4:6])
 			hasIPv4 = true
-		case 0x01: // IPv6: 16 bytes IP + 2 bytes port
-			if lslen != 18 || hasIPv4 {
+		case [2]int{0x01, 18}: // IPv6: 16 bytes IP + 2 bytes port
+			if hasIPv4 {
 				continue
 			}
 			result.Address = net.IP(lsdata[:16]).String()
 			result.ORPort = binary.BigEndian.Uint16(lsdata[16:18])
-		case 0x02: // RSA identity: 20 bytes
-			if lslen != 20 {
-				continue
-			}
+		case [2]int{0x02, 20}: // RSA identity
 			copy(result.Identity[:], lsdata)
-		case 0x03: // Ed25519 identity: 32 bytes
-			if lslen != 32 {
-				continue
-			}
+		case [2]int{0x03, 32}: // Ed25519 identity
 			copy(result.Ed25519ID[:], lsdata)
 			result.HasEd25519 = true
 		}
