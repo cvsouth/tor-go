@@ -179,8 +179,14 @@ func (n *fakeNetwork) exits(target string) []int {
 // startProxy runs a SOCKS server on the fake network and returns its address.
 func startProxy(t *testing.T, n circpool.CircuitBuilder, config circpool.PoolConfig) string {
 	t.Helper()
+	return startServer(t, n, config, &Server{})
+}
+
+// startServer is startProxy for a server that already has some of its fields set.
+func startServer(t *testing.T, n circpool.CircuitBuilder, config circpool.PoolConfig, s *Server) string {
+	t.Helper()
 	pool := circpool.NewPool(n, config)
-	s := &Server{Logger: slog.New(slog.DiscardHandler), Assigner: circpool.NewAssigner(pool)}
+	s.Logger, s.Assigner = slog.New(slog.DiscardHandler), circpool.NewAssigner(pool)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -285,6 +291,41 @@ func TestCredentialsIsolateStreams(t *testing.T) {
 		if elsewhere := exitFor(group.auth, "b.example"); elsewhere != exit {
 			t.Errorf("%q is on several circuits", group.name)
 		}
+	}
+}
+
+// TestOnionDialer checks that the code that connects to onion services learns which
+// connections it must keep apart.
+func TestOnionDialer(t *testing.T) {
+	requests := make(chan circpool.Request, 1)
+	proxy := startServer(t, newFakeNetwork(acceptAll), circpool.PoolConfig{Size: 1}, &Server{
+		OnionDialer: func(req circpool.Request) (io.ReadWriteCloser, error) {
+			requests <- req
+			_, remote := net.Pipe()
+			return remote, nil
+		},
+		OnionHandler: func(string, uint16) (io.ReadWriteCloser, error) {
+			t.Error("the handler was used instead of the dialer")
+			return nil, fmt.Errorf("refused")
+		},
+	})
+	dial := func(auth *login) circpool.Request {
+		t.Helper()
+		if _, reply := connect(t, proxy, auth, "name.onion.", 81); reply != 0 {
+			t.Fatalf("connect as %v: reply %d", auth, reply)
+		}
+		return <-requests
+	}
+
+	if req := dial(nil); req.Host != "name.onion" || req.Port != 81 || req.Isolation != "" {
+		t.Errorf("without credentials: %+v", req)
+	}
+	alice := dial(&login{"alice", "1"}).Isolation
+	if alice == "" || alice != dial(&login{"alice", "1"}).Isolation {
+		t.Errorf("isolation %q is not the same for the same credentials", alice)
+	}
+	if bob := dial(&login{"bob", "1"}).Isolation; bob == "" || bob == alice {
+		t.Errorf("alice has isolation %q and bob %q", alice, bob)
 	}
 }
 

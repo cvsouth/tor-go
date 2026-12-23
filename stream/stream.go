@@ -1,3 +1,5 @@
+// Package stream opens connections through a circuit, to destinations on the internet or
+// to the directory server of the circuit's last relay.
 package stream
 
 import (
@@ -208,6 +210,9 @@ func (s *Stream) receive(timeout <-chan time.Time, silent <-chan struct{}) (circ
 // or circuit-level window is exhausted, waiting for SENDMEs from the relay.
 // There is no time limit on that, because the receiver may just be slow. Close
 // ends a Write that is blocked.
+//
+// Write can be called at the same time as Read. If several goroutines call Write at the
+// same time, their data can get mixed.
 //
 // Once the relay has ended the stream or the circuit is gone, Write returns an error
 // that wraps io.ErrClosedPipe. Data that arrived before that can still be read. After

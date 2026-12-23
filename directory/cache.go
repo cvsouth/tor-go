@@ -62,7 +62,7 @@ type cachedRelay struct {
 
 // LoadConsensus attempts to load a cached consensus. Returns the consensus text
 // and true if the cache is valid (valid-until has not passed), or empty string
-// and false if no valid cache exists.
+// and false if no valid cache exists. It does not check the signatures.
 func (c *Cache) LoadConsensus() (string, bool) {
 	return c.LoadRecentConsensus(0)
 }

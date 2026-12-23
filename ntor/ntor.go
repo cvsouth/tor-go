@@ -1,3 +1,5 @@
+// Package ntor implements the client side of the ntor handshake, which sets up the keys
+// for one hop of a circuit.
 package ntor
 
 import (
