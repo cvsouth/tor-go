@@ -46,7 +46,7 @@ func startUp(try func() error, online func() bool) {
 			retry = refreshRetry(retry)
 			wait = retry
 		}
-		fmt.Print(notReady(err, offline, wait))
+		fmt.Print(hideRelays(notReady(err, offline, wait)))
 		waitForChange(wait, func() bool { return offline && online() })
 	}
 }

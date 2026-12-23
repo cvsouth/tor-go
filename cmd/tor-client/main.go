@@ -25,7 +25,7 @@ import (
 )
 
 func main() {
-	debugLog := flag.String("debug-log", "", "write a debug log, which includes relay addresses, to `file`")
+	debugLog := flag.String("debug-log", "", "write a debug log to `file`. It names your guard and the other relays used, which can show which onion services you visited")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 	if *showVersion {
@@ -35,11 +35,12 @@ func main() {
 
 	logger, logFile := setupLogging(*debugLog)
 	defer func() { _ = logFile.Close() }()
+	slog.SetDefault(logger) // Some messages go to the default logger
 
 	fmt.Printf("=== Daphne Tor Client %s ===\n", currentVersion())
 	fmt.Println()
 
-	cache := &directory.Cache{Dir: directory.DefaultCacheDir()}
+	cache := &directory.Cache{Dir: cacheDir(logger)}
 	cb := &circuitBuilder{logger: logger}
 	cb.guards.Dir, cb.guards.Logger = cache.Dir, logger // before bootstrap, which may build circuits
 	startUp(func() error { return bootstrap(consensusFromCache(cache), cb, cache) }, hasNetwork)
@@ -60,7 +61,7 @@ func main() {
 // setupLogging logs to stdout and, if debugLog is not empty, in more detail to
 // that file. The returned file is nil if there is none.
 func setupLogging(debugLog string) (*slog.Logger, *os.File) {
-	stdoutHandler := slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})
+	stdoutHandler := slog.NewTextHandler(os.Stdout, logOptions(slog.LevelInfo, hideRelays))
 	if debugLog == "" {
 		return slog.New(stdoutHandler), nil
 	}
@@ -69,7 +70,7 @@ func setupLogging(debugLog string) (*slog.Logger, *os.File) {
 		fmt.Fprintf(os.Stderr, "failed to create log file: %v\n", err)
 		os.Exit(1)
 	}
-	fileHandler := slog.NewJSONHandler(logFile, &slog.HandlerOptions{Level: slog.LevelDebug})
+	fileHandler := slog.NewJSONHandler(logFile, logOptions(slog.LevelDebug, hideOwnAddress))
 	logger := slog.New(&multiHandler{handlers: []slog.Handler{fileHandler, stdoutHandler}})
 	return logger, logFile
 }
@@ -392,7 +393,6 @@ func countNtorKeys(relays []directory.Relay) int {
 }
 
 func runSOCKSProxy(pool *circpool.Pool, assigner *circpool.Assigner, cb *circuitBuilder, logger *slog.Logger) {
-	socksAddr := "127.0.0.1:9050"
 	fmt.Printf("\nStarting SOCKS5 proxy on %s...\n", socksAddr)
 
 	srv := &socks.Server{
@@ -521,7 +521,7 @@ func (cb *circuitBuilder) tryBuildCircuit(target *descriptor.RelayInfo) (*onion.
 		return nil, fmt.Errorf("extend to last hop: %w", err)
 	}
 
-	cb.logger.Info("onion circuit built", "circID", fmt.Sprintf("0x%08x", c.ID))
+	cb.logger.Debug("onion circuit built", "circID", fmt.Sprintf("0x%08x", c.ID))
 
 	return &onion.BuiltCircuit{
 		Circuit:    c.Circuit,

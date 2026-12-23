@@ -4,15 +4,21 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"time"
 )
 
-// DefaultCacheDir returns the default cache directory (~/.daphne/tor-cache/).
+// DefaultCacheDir returns the default cache directory (~/.daphne/tor-cache/), or ""
+// if the user has no home directory.
 func DefaultCacheDir() string {
 	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
+	if err != nil { // HOME is not set, as in some services
+		u, err := user.Current()
+		if err != nil || u.HomeDir == "" {
+			return ""
+		}
+		home = u.HomeDir
 	}
 	return filepath.Join(home, ".daphne", "tor-cache")
 }
