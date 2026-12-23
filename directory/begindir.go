@@ -2,10 +2,13 @@ package directory
 
 import (
 	"bufio"
+	"compress/gzip"
+	"compress/zlib"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -21,6 +24,7 @@ import (
 const (
 	fetchIdleTimeout = time.Minute
 	fetchTimeout     = 10 * time.Minute
+	directTimeout    = 30 * time.Second // for a request without a circuit
 	maxHeaderBytes   = 64 * 1024
 )
 
@@ -57,9 +61,9 @@ func fetchViaBeginDir(circ *circuit.Circuit, urlPath string, maxResponseBytes in
 	defer r.timer.Stop()
 
 	// urlPath is used verbatim — callers are trusted to provide valid URL paths (no encoding is applied).
-	httpReq := fmt.Sprintf("GET %s HTTP/1.0\r\nHost: tor\r\nAccept-Encoding: identity\r\n\r\n", urlPath)
+	hops, addr := circ.LastRelay()
 	var body []byte
-	if _, err = s.Write([]byte(httpReq)); err == nil || errors.Is(err, io.ErrClosedPipe) {
+	if _, err = s.Write(httpRequest(urlPath, addr, hops > 1)); err == nil || errors.Is(err, io.ErrClosedPipe) {
 		// Even if the stream is already over, a response or the reason is waiting to be read.
 		body, err = readHTTPResponse(bufio.NewReader(r), urlPath, maxResponseBytes)
 	} else {
@@ -70,6 +74,38 @@ func fetchViaBeginDir(circ *circuit.Circuit, urlPath string, maxResponseBytes in
 		return nil, fmt.Errorf("%w: %s", errFetchTimeout, urlPath)
 	}
 	return body, err
+}
+
+// httpRequest formats a request for urlPath to a directory at addr, an address and
+// port. It must be the same, byte for byte, as what C Tor sends (see
+// directory_send_command there), or directories could tell the two apart. That
+// includes no Accept-Encoding if the request is anonymous. The encodings are those
+// of a C Tor without the optional lzma and zstd.
+func httpRequest(urlPath, addr string, anonymous bool) []byte {
+	encodings := "Accept-Encoding: deflate, gzip, identity\r\n"
+	if anonymous {
+		encodings = ""
+	}
+	host := strings.TrimSuffix(addr, ":80")
+	return fmt.Appendf(nil, "GET %s HTTP/1.0\r\nHost: %s\r\n%s\r\n", urlPath, host, encodings)
+}
+
+// fetchDirect is FetchViaBeginDir without a circuit: it connects to the directory
+// port at addr. It does not use net/http, whose requests name Go as the client.
+func fetchDirect(addr, urlPath string, maxResponseBytes int) ([]byte, error) {
+	deadline := time.Now().Add(directTimeout)
+	conn, err := (&net.Dialer{Deadline: deadline}).Dial("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
+	if _, err := conn.Write(httpRequest(urlPath, addr, false)); err != nil {
+		return nil, fmt.Errorf("write HTTP request: %w", err)
+	}
+	return readHTTPResponse(bufio.NewReader(conn), urlPath, maxResponseBytes)
 }
 
 // timedReader reads from a stream and closes it, which ends a blocked read,
@@ -123,7 +159,11 @@ func readHTTPResponse(r *bufio.Reader, urlPath string, maxResponseBytes int) ([]
 		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, urlPath)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxResponseBytes)+1))
+	content, err := decompress(resp)
+	if err != nil {
+		return nil, fmt.Errorf("read response body: %w", err)
+	}
+	body, err := io.ReadAll(io.LimitReader(content, int64(maxResponseBytes)+1))
 	if err != nil {
 		return nil, fmt.Errorf("read response body: %w", err)
 	}
@@ -131,4 +171,18 @@ func readHTTPResponse(r *bufio.Reader, urlPath string, maxResponseBytes int) ([]
 		return nil, fmt.Errorf("response exceeded %d byte limit for %s", maxResponseBytes, urlPath)
 	}
 	return body, nil
+}
+
+// decompress returns the body of resp without its Content-Encoding.
+func decompress(resp *http.Response) (io.Reader, error) {
+	switch encoding := resp.Header.Get("Content-Encoding"); encoding {
+	case "", "identity":
+		return resp.Body, nil
+	case "deflate":
+		return zlib.NewReader(resp.Body)
+	case "gzip":
+		return gzip.NewReader(resp.Body)
+	default:
+		return nil, fmt.Errorf("unknown content encoding %q", encoding)
+	}
 }

@@ -12,6 +12,8 @@ import (
 	"hash"
 	"io"
 	"log/slog"
+	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +30,8 @@ type Hop struct {
 	kb cipher.Stream // Backward AES-128-CTR (relay→client)
 	df hash.Hash     // Forward running SHA-1 digest
 	db hash.Hash     // Backward running SHA-1 digest
+
+	addr string // Address and OR port of the relay; empty for an onion service's hop
 }
 
 // MaxRelayEarly is the maximum number of RELAY_EARLY cells per circuit (tor-spec §5.6).
@@ -222,6 +226,7 @@ func CreateWithin(timeout time.Duration, l *link.Link, relayInfo *descriptor.Rel
 		abandon(true)
 		return nil, fmt.Errorf("init hop: %w", err)
 	}
+	hop.addr = orAddr(relayInfo)
 
 	return &Circuit{
 		ID:               circID,
@@ -437,6 +442,20 @@ func (c *Circuit) lastHop() int {
 	c.rmu.Lock()
 	defer c.rmu.Unlock()
 	return len(c.Hops) - 1
+}
+
+// LastRelay returns the number of hops, and the address and OR port of the last.
+func (c *Circuit) LastRelay() (hops int, addr string) {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+	if len(c.Hops) == 0 {
+		return 0, ""
+	}
+	return len(c.Hops), c.Hops[len(c.Hops)-1].addr
+}
+
+func orAddr(relay *descriptor.RelayInfo) string {
+	return net.JoinHostPort(relay.Address, strconv.Itoa(int(relay.ORPort)))
 }
 
 // randomStreamID picks where a circuit's stream IDs start. A fixed start, or one
