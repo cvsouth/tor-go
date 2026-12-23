@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cvsouth/tor-go/circpool"
 	"github.com/cvsouth/tor-go/circuit"
 	"github.com/cvsouth/tor-go/stream"
 )
@@ -854,7 +855,7 @@ func TestEarlyEndOfStreamIsLogged(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			srv.handleOnion(proxy, "secret.onion", 80)
+			srv.handleOnion(proxy, circpool.Request{Host: "secret.onion", Port: 80})
 			_ = proxy.Close()
 		}()
 		_, _ = io.Copy(io.Discard, client)
