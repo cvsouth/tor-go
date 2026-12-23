@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -73,12 +74,38 @@ func ResolveOnionService(address string, consensus *directory.Consensus, builder
 		cb = builder[0]
 	}
 
-	descriptorText, err := fetchDescriptorFromHSDirs(hsdirs, blindedKey, cb)
-	if err != nil {
-		return nil, err
-	}
+	// Ask in random order, so that no one HSDir is always the first to answer.
+	rand.Shuffle(len(hsdirs), func(i, j int) { hsdirs[i], hsdirs[j] = hsdirs[j], hsdirs[i] })
 
-	outer, err := ParseDescriptorOuter(descriptorText)
+	return fetchDescriptorFromHSDirs(hsdirs, blindedKey, subcred, cb)
+}
+
+// fetchDescriptorFromHSDirs asks the HSDirs in turn until one returns a usable
+// descriptor. HSDirs are not trusted: a bad reply is treated like no reply.
+func fetchDescriptorFromHSDirs(hsdirs []*directory.Relay, blindedKey, subcred [32]byte, cb CircuitBuilder) (*ConnectResult, error) {
+	var lastErr error
+	for _, hsdir := range hsdirs {
+		text, err := fetchFromHSDir(hsdir, blindedKey, cb)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		result, err := openDescriptor(text, blindedKey, subcred)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		return result, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no reachable HSDirs")
+	}
+	return nil, fmt.Errorf("failed to fetch descriptor from all HSDirs: %w", lastErr)
+}
+
+// openDescriptor authenticates and decrypts a descriptor.
+func openDescriptor(text string, blindedKey, subcred [32]byte) (*ConnectResult, error) {
+	outer, err := ParseDescriptorOuter(text, blindedKey, time.Now())
 	if err != nil {
 		return nil, fmt.Errorf("parse descriptor: %w", err)
 	}
@@ -98,24 +125,6 @@ func ResolveOnionService(address string, consensus *directory.Consensus, builder
 		Subcred:     subcred,
 		Descriptor:  outer,
 	}, nil
-}
-
-func fetchDescriptorFromHSDirs(hsdirs []*directory.Relay, blindedKey [32]byte, cb CircuitBuilder) (string, error) {
-	var lastErr error
-	for _, hsdir := range hsdirs {
-		text, err := fetchFromHSDir(hsdir, blindedKey, cb)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if text != "" {
-			return text, nil
-		}
-	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("no reachable HSDirs")
-	}
-	return "", fmt.Errorf("failed to fetch descriptor from all HSDirs: %w", lastErr)
 }
 
 func fetchFromHSDir(hsdir *directory.Relay, blindedKey [32]byte, cb CircuitBuilder) (string, error) {
@@ -170,7 +179,9 @@ type BuiltCircuit struct {
 // CircuitBuilder abstracts the ability to build a 3-hop Tor circuit.
 type CircuitBuilder interface {
 	// BuildCircuit builds a 3-hop circuit. If target is non-nil, it is used
-	// as the last hop instead of a randomly selected exit.
+	// as the last hop instead of a randomly selected exit. The circuit's read
+	// loop must not be running yet: the introduction and rendezvous messages
+	// are read with ReceiveRelaySetup, which cannot be used once it is.
 	BuildCircuit(target *descriptor.RelayInfo) (*BuiltCircuit, error)
 }
 

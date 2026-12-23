@@ -317,10 +317,12 @@ func (pb *poolBuilder) Build() (*circuit.Circuit, io.Closer, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	built.Circuit.StartReadLoop()
 	return built.Circuit, built.LinkCloser, nil
 }
 
-// circuitBuilder implements onion.CircuitBuilder.
+// circuitBuilder implements onion.CircuitBuilder. It leaves starting the read
+// loop to the caller, as that interface requires.
 type circuitBuilder struct {
 	consensus *directory.Consensus
 	logger    *slog.Logger
@@ -406,7 +408,6 @@ func (cb *circuitBuilder) tryBuildCircuit(target *descriptor.RelayInfo) (*onion.
 		return nil, fmt.Errorf("extend to last hop: %w", err)
 	}
 
-	c.StartReadLoop()
 	cb.logger.Info("onion circuit built", "circID", fmt.Sprintf("0x%08x", c.ID))
 
 	return &onion.BuiltCircuit{
