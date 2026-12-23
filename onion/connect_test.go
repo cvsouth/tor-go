@@ -434,6 +434,7 @@ func TestConnectOnionServiceLostRendezvous(t *testing.T) {
 			t.Fatalf("no connection after %d introductions in %v: %v", len(network.intros), time.Since(start), err)
 		}
 		_ = conn.Close()
+		time.Sleep(circuitLinger) // until the circuit is closed too
 	})
 }
 
