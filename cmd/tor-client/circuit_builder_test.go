@@ -23,6 +23,7 @@ import (
 	"math/big"
 	"net"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -98,6 +99,12 @@ type loopbackRelay struct {
 	edID      ed25519.PublicKey
 	ntorPriv  []byte
 	ntorPub   []byte
+
+	// serveDir answers a directory request. If it is nil, the relay echoes data.
+	serveDir func(path string) string
+	// manyRequests makes it take more than one directory request on a circuit, as
+	// authorities do and directory caches do not.
+	manyRequests bool
 
 	conns atomic.Int32 // connections accepted so far
 	// onCell, if set, is called for each cell before it is handled, with the number
@@ -253,7 +260,7 @@ func (r *loopbackRelay) serve(tcp net.Conn) error {
 			if err != nil {
 				return err
 			}
-			_ = out.WriteCell(reply)
+			sendReply(out, reply)
 			if hop != nil {
 				circuits[id] = append(circuits[id], *hop)
 			}
@@ -263,14 +270,21 @@ func (r *loopbackRelay) serve(tcp net.Conn) error {
 	}
 }
 
-// answer replies to a relay cell as the last hop. For EXTEND2 it also returns
-// the new hop.
+// sendReply sends what answer returned.
+func sendReply(out *cell.Writer, reply cell.Cell) {
+	if reply != nil {
+		_ = out.WriteCell(reply)
+	}
+}
+
+// answer replies to a relay cell as the last hop, or returns nil if it needs no
+// reply. For EXTEND2 it also returns the new hop.
 func (r *loopbackRelay) answer(hops []relayHop, c cell.Cell) (cell.Cell, *relayHop, error) {
 	msg := slices.Clone(c.Payload())
 	for _, h := range hops {
 		h.kf.XORKeyStream(msg, msg)
 	}
-	last := hops[len(hops)-1]
+	last := &hops[len(hops)-1]
 	digest := [4]byte(msg[5:9])
 	clear(msg[5:9])
 	_, _ = last.df.Write(msg)
@@ -290,8 +304,25 @@ func (r *loopbackRelay) answer(hops []relayHop, c cell.Cell) (cell.Cell, *relayH
 		replyCmd = circuit.RelayRendezvousEstablished
 	case circuit.RelayBegin:
 		replyCmd = circuit.RelayConnected
-	case circuit.RelayData: // echo it
+	case circuit.RelayBeginDir:
+		replyCmd = circuit.RelayConnected
+		if last.usedDir && !r.manyRequests {
+			return nil, nil, fmt.Errorf("second directory request on a circuit, which directory caches refuse")
+		}
+		last.usedDir = true
+	case circuit.RelayData:
 		replyCmd, replyData = circuit.RelayData, data
+		if r.serveDir != nil {
+			last.request += string(data)
+			if !strings.HasSuffix(last.request, "\r\n\r\n") {
+				return nil, nil, nil
+			}
+			body := r.serveDir(strings.Fields(last.request)[1])
+			last.request = ""
+			replyData = fmt.Appendf(nil, "HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+		}
+	case circuit.RelayEnd:
+		return nil, nil, nil
 	default:
 		return nil, nil, fmt.Errorf("unexpected relay command %d", msg[0])
 	}
@@ -313,6 +344,9 @@ func (r *loopbackRelay) answer(hops []relayHop, c cell.Cell) (cell.Cell, *relayH
 type relayHop struct {
 	kf, kb cipher.Stream
 	df, db hash.Hash
+
+	usedDir bool   // has had a directory request
+	request string // the directory request as far as received
 }
 
 // ntorReply does the relay's side of the ntor handshake (tor-spec) with the
@@ -350,6 +384,6 @@ func (r *loopbackRelay) ntorReply(client []byte) ([]byte, relayHop) {
 		_, _ = h.Write(seed)
 		return h
 	}
-	hop := relayHop{stream(keys[40:56]), stream(keys[56:72]), digest(keys[:20]), digest(keys[20:40])}
+	hop := relayHop{kf: stream(keys[40:56]), kb: stream(keys[56:72]), df: digest(keys[:20]), db: digest(keys[20:40])}
 	return slices.Concat([]byte{0, 64}, pk, auth), hop
 }

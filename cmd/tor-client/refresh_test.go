@@ -44,7 +44,7 @@ func inRefreshTest(t *testing.T, fetch func() (*directory.Consensus, error), tes
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			refreshConsensus(ctx, cb, fetch)
+			refreshConsensus(ctx, cb, fetch, nil)
 		}()
 		test(t, cb)
 		cancel()
@@ -176,4 +176,86 @@ func TestRefreshConsensusBackOffRestarts(t *testing.T) {
 	if wait := retried.Sub(failed); wait > minRefreshRetry+time.Second {
 		t.Fatalf("first retry of the second outage came after %s", wait)
 	}
+}
+
+// TestCompleteConsensus verifies that the client goes on asking for missing
+// microdescriptors, but not forever, and that it does not change the consensus
+// that others are using.
+func TestCompleteConsensus(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		missing  int
+		sends    []int // the number of microdescriptors that each attempt gets
+		due      time.Duration
+		attempts int
+		left     int
+	}{
+		{"nothing missing", 0, nil, 24 * time.Hour, 0, 0},
+		{"all at once", 5, []int{5}, 24 * time.Hour, 1, 0},
+		{"in parts", 5, []int{2, 0, 3}, 24 * time.Hour, 3, 0},
+		{"some that nobody has", 5, []int{2}, 24 * time.Hour, maxMicrodescRetries, 3},
+		{"consensus due for replacement", 5, []int{5}, 30 * time.Second, 0, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				original := latestConsensus()
+				original.Relays = make([]directory.Relay, 5)
+				for i := range original.Relays[tc.missing:] {
+					original.Relays[tc.missing+i].HasNtorKey = true
+				}
+				cb := &circuitBuilder{consensus: original, logger: testLogger()}
+				last, attempts := time.Now(), 0
+				completeConsensus(t.Context(), cb, time.Now().Add(tc.due), func(c *directory.Consensus) {
+					if wait := time.Since(last); wait < minRefreshRetry || wait > maxRefreshRetry {
+						t.Errorf("attempt %d came after %s", attempts+1, wait)
+					}
+					last = time.Now()
+					if attempts++; attempts > len(tc.sends) {
+						return
+					}
+					for i, left := 0, tc.sends[attempts-1]; left > 0; i++ {
+						if !c.Relays[i].HasNtorKey {
+							c.Relays[i].HasNtorKey = true
+							left--
+						}
+					}
+				})
+				if attempts != tc.attempts {
+					t.Errorf("%d attempts, want %d", attempts, tc.attempts)
+				}
+				if left := countMissingNtorKeys(cb.currentConsensus().Relays); left != tc.left {
+					t.Errorf("%d microdescriptors missing in the end, want %d", left, tc.left)
+				}
+				if got := countMissingNtorKeys(original.Relays); got != tc.missing {
+					t.Errorf("changed the consensus that was in use: %d missing, want %d", got, tc.missing)
+				}
+			})
+		})
+	}
+}
+
+// TestRefreshConsensusCompletes verifies that missing microdescriptors are asked
+// for again both at the start and after each refresh.
+func TestRefreshConsensusCompletes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		incomplete := func() *directory.Consensus {
+			c := latestConsensus()
+			c.Relays = make([]directory.Relay, 1)
+			return c
+		}
+		cb := &circuitBuilder{consensus: incomplete(), logger: testLogger()}
+		ctx, cancel := context.WithTimeout(t.Context(), 24*time.Hour)
+		defer cancel()
+		refreshes, completed := 0, 0
+		refreshConsensus(ctx, cb, func() (*directory.Consensus, error) {
+			refreshes++
+			return incomplete(), nil
+		}, func(c *directory.Consensus) {
+			completed++
+			c.Relays[0].HasNtorKey = true
+		})
+		if refreshes < 8 || completed != refreshes+1 {
+			t.Errorf("asked for missing microdescriptors %d times in %d refreshes", completed, refreshes)
+		}
+	})
 }
