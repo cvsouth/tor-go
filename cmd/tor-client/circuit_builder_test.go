@@ -246,6 +246,8 @@ func (r *loopbackRelay) serve(tcp net.Conn) error {
 		case cell.CmdNetInfo:
 		case cell.CmdDestroy:
 			delete(circuits, id)
+		case cell.CmdCreateFast: // a test whether the link still works
+			_ = out.WriteCell(cell.NewFixedCell(id, cell.CmdCreatedFast))
 		case cell.CmdCreate2:
 			reply, hop := r.ntorReply(c.Payload()[4:88])
 			created := cell.NewFixedCell(id, cell.CmdCreated2)

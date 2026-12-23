@@ -116,8 +116,16 @@ func (ls *Links) connect(s *sharedLink, logger *slog.Logger) {
 		return
 	}
 	s.link, s.openedAt = l, time.Now()
+	l.Watch(logger)
 	l.StartReadLoop()
 	go func() {
+		select {
+		case <-l.Silent():
+			ls.mu.Lock()
+			ls.retire(s)
+			ls.mu.Unlock()
+		case <-l.LinkDone():
+		}
 		<-l.LinkDone()
 		_ = l.Close()
 		ls.mu.Lock()

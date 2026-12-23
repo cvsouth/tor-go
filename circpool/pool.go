@@ -60,12 +60,10 @@ type poolEntry struct {
 	createdAt time.Time
 }
 
-// isHealthy returns true if the circuit is alive and not expired.
+// isHealthy returns true if the circuit takes streams and is not expired.
 func (e *poolEntry) isHealthy(maxAge time.Duration) bool {
-	select {
-	case <-e.circ.Done():
+	if !e.circ.AcceptsStreams() {
 		return false
-	default:
 	}
 	if maxAge > 0 && time.Since(e.createdAt) >= maxAge {
 		return false
