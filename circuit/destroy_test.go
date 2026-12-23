@@ -1,8 +1,10 @@
 package circuit
 
 import (
+	"encoding/binary"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -312,6 +314,33 @@ func TestReadCellBeforeReturnsQueuedCellsAfterClose(t *testing.T) {
 		}
 		if _, err := readCellBefore(recv, deadline); err == nil {
 			t.Fatal("expected an error once the queue is empty")
+		}
+	}
+}
+
+func TestReceiveCreated2ReturnsQueuedCellAfterClose(t *testing.T) {
+	const circID = 0x80000001
+	created := cell.NewFixedCell(circID, cell.CmdCreated2)
+	binary.BigEndian.PutUint16(created.Payload(), 64)
+	created.Payload()[2] = 0x42
+
+	for i := 0; i < 100; i++ { // as above, one try proves little
+		for _, queued := range []cell.Cell{created, cell.NewFixedCell(circID, cell.CmdDestroy)} {
+			l := link.NewTestLink(nil, cell.NewWriter(io.Discard))
+			recv, err := l.RegisterCircuit(circID)
+			if err != nil {
+				t.Fatalf("RegisterCircuit: %v", err)
+			}
+			recv.Cells <- queued
+			l.UnregisterCircuit(circID)
+
+			data, err := receiveCreated2(recv)
+			if queued.Command() == cell.CmdCreated2 && (err != nil || data[0] != 0x42) {
+				t.Fatalf("try %d: queued CREATED2 was lost: %v", i, err)
+			}
+			if queued.Command() == cell.CmdDestroy && (err == nil || !strings.Contains(err.Error(), "DESTROY")) {
+				t.Fatalf("try %d: queued DESTROY was lost: %v", i, err)
+			}
 		}
 	}
 }

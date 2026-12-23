@@ -189,7 +189,7 @@ func Create(l *link.Link, relayInfo *descriptor.RelayInfo, logger *slog.Logger) 
 	}
 
 	// Read response from link's circuit channel with a timeout.
-	// We use select directly instead of SetDeadline, because SetDeadline on
+	// The timeout is a select instead of SetDeadline, because SetDeadline on
 	// the TLS connection would interrupt the link read loop's in-progress reads.
 	serverData, err := receiveCreated2(linkRecv)
 	if err != nil {
@@ -845,23 +845,18 @@ func (c *Circuit) AddHop(hop *Hop) {
 	c.wmu.Unlock()
 }
 
+// createTimeout bounds the wait for a CREATED2 reply from the first relay.
+const createTimeout = 30 * time.Second
+
 // receiveCreated2 reads a CREATED2 response from the link circuit receiver and
 // returns the 64-byte server handshake data. It returns an error if the link
 // dies, times out, or sends an unexpected response.
 func receiveCreated2(linkRecv *link.CircuitReceiver) ([64]byte, error) {
 	var serverData [64]byte
 
-	var resp cell.Cell
-	select {
-	case c, ok := <-linkRecv.Cells:
-		if !ok {
-			return serverData, fmt.Errorf("read CREATED2: circuit receiver channel closed")
-		}
-		resp = c
-	case <-linkRecv.Done:
-		return serverData, fmt.Errorf("read CREATED2: circuit receiver done")
-	case <-time.After(30 * time.Second):
-		return serverData, fmt.Errorf("read CREATED2: timeout waiting for CREATED2")
+	resp, err := readCellBefore(linkRecv, time.Now().Add(createTimeout))
+	if err != nil {
+		return serverData, fmt.Errorf("read CREATED2: %w", err)
 	}
 
 	cmd := resp.Command()
