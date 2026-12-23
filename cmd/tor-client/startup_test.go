@@ -243,6 +243,7 @@ func TestInterruptWhileNotReady(t *testing.T) {
 	const child = "TOR_CLIENT_TEST_NOT_READY"
 	if os.Getenv(child) != "" {
 		directory.DirAuthorities = nil // so that it fails at once, without the network
+		os.Args = []string{"tor-client", "-socks-addr", "127.0.0.1:0"}
 		main()
 		return
 	}

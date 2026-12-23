@@ -290,7 +290,9 @@ func TestRefreshConsensusCompletes(t *testing.T) {
 			return c
 		}
 		cb := &circuitBuilder{consensus: incomplete(), logger: testLogger()}
-		ctx, cancel := context.WithTimeout(t.Context(), 24*time.Hour)
+		// End at a request, and not at a time that can fall between a refresh and the
+		// request after it. The time limit is only reached if requests are missing.
+		ctx, cancel := context.WithTimeout(t.Context(), 7*24*time.Hour)
 		defer cancel()
 		refreshes, completed := 0, 0
 		refreshConsensus(ctx, cb, func() (*directory.Consensus, error) {
@@ -299,8 +301,11 @@ func TestRefreshConsensusCompletes(t *testing.T) {
 		}, func(c *directory.Consensus) {
 			completed++
 			c.Relays[0].HasNtorKey = true
+			if completed == 9 {
+				cancel()
+			}
 		})
-		if refreshes < 8 || completed != refreshes+1 {
+		if refreshes != 8 || completed != 9 {
 			t.Errorf("asked for missing microdescriptors %d times in %d refreshes", completed, refreshes)
 		}
 	})
