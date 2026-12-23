@@ -111,7 +111,7 @@ func (s *Stream) waitConnected() error {
 	timer := time.NewTimer(beginTimeout)
 	defer timer.Stop()
 
-	rc, err := s.nextCell(timer.C)
+	rc, err := s.nextCell(timer.C, s.Circuit.LinkSilent())
 	if err != nil {
 		return fmt.Errorf("waiting for CONNECTED: %w", err)
 	}
@@ -134,9 +134,10 @@ func endReason(rc circuit.RelayCell) uint8 {
 	return rc.Data[0]
 }
 
-// nextCell waits for the stream's next cell. A nil timeout means no time limit.
-func (s *Stream) nextCell(timeout <-chan time.Time) (circuit.RelayCell, error) {
-	rc, err := s.receive(timeout)
+// nextCell waits for the stream's next cell, but no longer than until something
+// arrives on timeout or silent is closed. Both can be nil.
+func (s *Stream) nextCell(timeout <-chan time.Time, silent <-chan struct{}) (circuit.RelayCell, error) {
+	rc, err := s.receive(timeout, silent)
 	if err == nil && rc.Cmd == circuit.RelayEnd {
 		// The read loop closes Done right after it queues an END. Wait for that, so
 		// that the stream counts as ended from here on and Close sends nothing.
@@ -147,7 +148,7 @@ func (s *Stream) nextCell(timeout <-chan time.Time) (circuit.RelayCell, error) {
 
 // receive takes a cell from the queue. Cells that are already queued come first, so
 // that nothing the relay sent before the stream or circuit ended is lost.
-func (s *Stream) receive(timeout <-chan time.Time) (circuit.RelayCell, error) {
+func (s *Stream) receive(timeout <-chan time.Time, silent <-chan struct{}) (circuit.RelayCell, error) {
 	select {
 	case rc := <-s.recv.Cells:
 		return rc, nil
@@ -170,6 +171,8 @@ func (s *Stream) receive(timeout <-chan time.Time) (circuit.RelayCell, error) {
 		return circuit.RelayCell{}, fmt.Errorf("stream closed during read")
 	case <-timeout:
 		return circuit.RelayCell{}, fmt.Errorf("timeout")
+	case <-silent:
+		return circuit.RelayCell{}, fmt.Errorf("nothing arrives from the guard")
 	}
 }
 
@@ -325,7 +328,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 	}
 
 	for {
-		rc, err := s.nextCell(nil)
+		rc, err := s.nextCell(nil, nil)
 		if err != nil {
 			return 0, err
 		}
