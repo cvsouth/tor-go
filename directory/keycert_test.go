@@ -1,6 +1,7 @@
 package directory
 
 import (
+	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
@@ -8,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -31,31 +33,42 @@ func fingerprintFromKey(pub *rsa.PublicKey) string {
 	return strings.ToUpper(hex.EncodeToString(digest[:]))
 }
 
-// buildTestKeyCert generates a test key certificate text with the given parameters.
-// signingKey is used as the dir-signing-key. identityKey is used as the
-// dir-identity-key; its DER SHA-1 must equal fingerprint for the cert to be valid.
-func buildTestKeyCert(fingerprint string, expires time.Time, signingKey, identityKey *rsa.PublicKey) string {
-	sigDER := x509.MarshalPKCS1PublicKey(signingKey)
-	sigPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: sigDER})
+// buildTestKeyCert generates a correctly signed key certificate. The DER SHA-1
+// of identityKey must equal fingerprint for the cert to be valid.
+func buildTestKeyCert(t *testing.T, fingerprint string, expires time.Time, signingKey, identityKey *rsa.PrivateKey) string {
+	t.Helper()
+	header := fmt.Sprintf("dir-key-certificate-version 3\nfingerprint %s\ndir-key-published 2025-01-01 00:00:00\ndir-key-expires %s\n",
+		fingerprint, expires.UTC().Format("2006-01-02 15:04:05"))
+	return signTestKeyCert(t, header, signingKey, identityKey)
+}
 
-	idDER := x509.MarshalPKCS1PublicKey(identityKey)
-	idPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: idDER})
+// signTestKeyCert completes a certificate that starts with the given header
+// lines: it adds both keys and both signatures.
+func signTestKeyCert(t *testing.T, header string, signingKey, identityKey *rsa.PrivateKey) string {
+	t.Helper()
+	idDER := x509.MarshalPKCS1PublicKey(&identityKey.PublicKey)
+	body := header +
+		"dir-identity-key\n" + rsaPublicKeyPEM(&identityKey.PublicKey) +
+		"dir-signing-key\n" + rsaPublicKeyPEM(&signingKey.PublicKey) +
+		"dir-key-crosscert\n" + rsaSignaturePEM(t, "ID SIGNATURE", signingKey, idDER) +
+		"dir-key-certification\n"
+	return body + rsaSignaturePEM(t, "SIGNATURE", identityKey, []byte(body))
+}
 
-	return fmt.Sprintf(`dir-key-certificate-version 3
-fingerprint %s
-dir-key-published 2025-01-01 00:00:00
-dir-key-expires %s
-dir-identity-key
-%sdir-signing-key
-%sdir-key-crosscert
------BEGIN ID SIGNATURE-----
-fake-crosscert
------END ID SIGNATURE-----
-dir-key-certification
------BEGIN SIGNATURE-----
-fake-certification
------END SIGNATURE-----
-`, fingerprint, expires.UTC().Format("2006-01-02 15:04:05"), string(idPEM), string(sigPEM))
+func rsaPublicKeyPEM(key *rsa.PublicKey) string {
+	return string(pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: x509.MarshalPKCS1PublicKey(key)}))
+}
+
+// rsaSignaturePEM signs the SHA-1 digest of content the way Tor does, with no
+// ASN.1 DigestInfo prefix.
+func rsaSignaturePEM(t *testing.T, pemType string, key *rsa.PrivateKey, content []byte) string {
+	t.Helper()
+	digest := sha1.Sum(content)
+	sig, err := rsa.SignPKCS1v15(nil, key, crypto.Hash(0), digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: pemType, Bytes: sig}))
 }
 
 func TestParseKeyCertsValid(t *testing.T) {
@@ -72,7 +85,7 @@ func TestParseKeyCertsValid(t *testing.T) {
 	registerTestFingerprint(t, fp)
 
 	expires := time.Now().Add(365 * 24 * time.Hour)
-	certText := buildTestKeyCert(fp, expires, &signingKey.PublicKey, &identityKey.PublicKey)
+	certText := buildTestKeyCert(t, fp, expires, signingKey, identityKey)
 
 	certs, err := ParseKeyCerts(certText)
 	if err != nil {
@@ -107,7 +120,7 @@ func TestParseKeyCertsExpiredFiltered(t *testing.T) {
 	registerTestFingerprint(t, fp)
 
 	expires := time.Now().Add(-24 * time.Hour) // expired yesterday
-	certText := buildTestKeyCert(fp, expires, &signingKey.PublicKey, &identityKey.PublicKey)
+	certText := buildTestKeyCert(t, fp, expires, signingKey, identityKey)
 
 	certs, err := ParseKeyCerts(certText)
 	if err != nil {
@@ -125,7 +138,7 @@ func TestParseKeyCertsUnknownAuthorityFiltered(t *testing.T) {
 	fp := fingerprintFromKey(&identityKey.PublicKey)
 
 	expires := time.Now().Add(365 * 24 * time.Hour)
-	certText := buildTestKeyCert(fp, expires, &signingKey.PublicKey, &identityKey.PublicKey)
+	certText := buildTestKeyCert(t, fp, expires, signingKey, identityKey)
 
 	certs, err := ParseKeyCerts(certText)
 	if err != nil {
@@ -148,8 +161,8 @@ func TestParseKeyCertsMultiple(t *testing.T) {
 	registerTestFingerprint(t, fp2)
 
 	expires := time.Now().Add(365 * 24 * time.Hour)
-	text := buildTestKeyCert(fp1, expires, &signingKey1.PublicKey, &identityKey1.PublicKey) + "\n" +
-		buildTestKeyCert(fp2, expires, &signingKey2.PublicKey, &identityKey2.PublicKey)
+	text := buildTestKeyCert(t, fp1, expires, signingKey1, identityKey1) + "\n" +
+		buildTestKeyCert(t, fp2, expires, signingKey2, identityKey2)
 
 	certs, err := ParseKeyCerts(text)
 	if err != nil {
@@ -173,23 +186,7 @@ func TestParseKeyCertsIdentityFingerprintMismatch(t *testing.T) {
 	fp := "F533C81CEF0BC0267857C99B2F471ADF249FA232" // moria1
 	expires := time.Now().Add(365 * 24 * time.Hour)
 
-	idDER := x509.MarshalPKCS1PublicKey(&identityKey.PublicKey)
-	idPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: idDER})
-
-	sigDER := x509.MarshalPKCS1PublicKey(&signingKey.PublicKey)
-	sigPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: sigDER})
-
-	certText := fmt.Sprintf(`dir-key-certificate-version 3
-fingerprint %s
-dir-key-published 2025-01-01 00:00:00
-dir-key-expires %s
-dir-identity-key
-%sdir-signing-key
-%sdir-key-certification
------BEGIN SIGNATURE-----
-fake
------END SIGNATURE-----
-`, fp, expires.UTC().Format("2006-01-02 15:04:05"), string(idPEM), string(sigPEM))
+	certText := buildTestKeyCert(t, fp, expires, signingKey, identityKey)
 
 	certs, err := ParseKeyCerts(certText)
 	if err != nil {
@@ -238,22 +235,8 @@ func TestParseKeyCertsMissingExpiry(t *testing.T) {
 	fp := fingerprintFromKey(&identityKey.PublicKey)
 	registerTestFingerprint(t, fp)
 
-	idDER := x509.MarshalPKCS1PublicKey(&identityKey.PublicKey)
-	idPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: idDER})
-
-	sigDER := x509.MarshalPKCS1PublicKey(&signingKey.PublicKey)
-	sigPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: sigDER})
-
-	certText := fmt.Sprintf(`dir-key-certificate-version 3
-fingerprint %s
-dir-key-published 2025-01-01 00:00:00
-dir-identity-key
-%sdir-signing-key
-%sdir-key-certification
------BEGIN SIGNATURE-----
-fake
------END SIGNATURE-----
-`, fp, string(idPEM), string(sigPEM))
+	header := "dir-key-certificate-version 3\nfingerprint " + fp + "\ndir-key-published 2025-01-01 00:00:00\n"
+	certText := signTestKeyCert(t, header, signingKey, identityKey)
 
 	certs, err := ParseKeyCerts(certText)
 	if err != nil {
@@ -271,23 +254,8 @@ func TestParseKeyCertsUnparseableExpiry(t *testing.T) {
 	fp := fingerprintFromKey(&identityKey.PublicKey)
 	registerTestFingerprint(t, fp)
 
-	idDER := x509.MarshalPKCS1PublicKey(&identityKey.PublicKey)
-	idPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: idDER})
-
-	sigDER := x509.MarshalPKCS1PublicKey(&signingKey.PublicKey)
-	sigPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: sigDER})
-
-	certText := fmt.Sprintf(`dir-key-certificate-version 3
-fingerprint %s
-dir-key-published 2025-01-01 00:00:00
-dir-key-expires not-a-date
-dir-identity-key
-%sdir-signing-key
-%sdir-key-certification
------BEGIN SIGNATURE-----
-fake
------END SIGNATURE-----
-`, fp, string(idPEM), string(sigPEM))
+	header := "dir-key-certificate-version 3\nfingerprint " + fp + "\ndir-key-published 2025-01-01 00:00:00\ndir-key-expires not-a-date\n"
+	certText := signTestKeyCert(t, header, signingKey, identityKey)
 
 	certs, err := ParseKeyCerts(certText)
 	if err != nil {
@@ -479,5 +447,81 @@ func TestFetchKeyCertsNilCircuit(t *testing.T) {
 	_, err := FetchKeyCerts(nil)
 	if err == nil {
 		t.Fatal("expected error for nil circuit")
+	}
+}
+
+// TestParseKeyCertsForged covers certificates that pair a trusted authority's
+// identity key, which is public, with a signing key the authority never
+// certified. Accepting any of them lets an attacker forge a consensus.
+func TestParseKeyCertsForged(t *testing.T) {
+	newKey := func() *rsa.PrivateKey {
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	identityKey, signingKey, attackerKey := newKey(), newKey(), newKey()
+	fp := fingerprintFromKey(&identityKey.PublicKey)
+	registerTestFingerprint(t, fp)
+	expires := time.Now().Add(365 * 24 * time.Hour)
+	valid := buildTestKeyCert(t, fp, expires, signingKey, identityKey)
+	signingPEM, attackerPEM := rsaPublicKeyPEM(&signingKey.PublicKey), rsaPublicKeyPEM(&attackerKey.PublicKey)
+	idDER := x509.MarshalPKCS1PublicKey(&identityKey.PublicKey)
+	crossCert := rsaSignaturePEM(t, "ID SIGNATURE", signingKey, idDER)
+	attackerCrossCert := rsaSignaturePEM(t, "ID SIGNATURE", attackerKey, idDER)
+
+	swapped := strings.Replace(valid, signingPEM, attackerPEM, 1)
+	swapped = strings.Replace(swapped, crossCert, attackerCrossCert, 1)
+	body := swapped[:strings.Index(swapped, "dir-key-certification\n")+len("dir-key-certification\n")]
+	validBody := valid[:strings.Index(valid, "dir-key-certification\n")+len("dir-key-certification\n")]
+	noCrossCert := strings.Replace(validBody, "dir-key-crosscert\n"+crossCert, "", 1)
+	badCrossCert := strings.Replace(validBody, crossCert, attackerCrossCert, 1)
+
+	tests := map[string]string{
+		"signing key swapped":           swapped,
+		"certified by the wrong key":    body + rsaSignaturePEM(t, "SIGNATURE", attackerKey, []byte(body)),
+		"certification signature empty": body,
+		"no certification":              strings.TrimSuffix(body, "dir-key-certification\n"),
+		"expiry extended":               strings.Replace(valid, expires.UTC().Format("2006"), "2999", 1),
+		"crosscert missing":             noCrossCert + rsaSignaturePEM(t, "SIGNATURE", identityKey, []byte(noCrossCert)),
+		"crosscert by the wrong key":    badCrossCert + rsaSignaturePEM(t, "SIGNATURE", identityKey, []byte(badCrossCert)),
+	}
+	for name, text := range tests {
+		t.Run(name, func(t *testing.T) {
+			certs, err := ParseKeyCerts(text)
+			if err != nil {
+				t.Fatalf("ParseKeyCerts: %v", err)
+			}
+			if len(certs) != 0 {
+				t.Fatal("forged certificate was accepted")
+			}
+		})
+	}
+
+	// Text after the signature is unauthenticated and must not override the
+	// signing key inside it.
+	certs, err := ParseKeyCerts(valid + "dir-signing-key\n" + attackerPEM)
+	if err != nil {
+		t.Fatalf("ParseKeyCerts: %v", err)
+	}
+	if len(certs) != 1 || !certs[0].SigningKey.Equal(&signingKey.PublicKey) {
+		t.Fatalf("signing key taken from outside the signed text: %+v", certs)
+	}
+}
+
+// TestParseOneKeyCertRealAuthority checks a certificate published by a real
+// directory authority, at a fixed time so that the test does not expire.
+func TestParseOneKeyCertRealAuthority(t *testing.T) {
+	text, err := os.ReadFile("testdata/keycert.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := parseOneKeyCert(string(text), time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("real certificate rejected: %v", err)
+	}
+	if cert.Text != string(text) {
+		t.Fatal("certificate text was not kept verbatim")
 	}
 }
