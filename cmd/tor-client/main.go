@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -74,7 +75,7 @@ func main() {
 			saveMicrodescriptors(consensus, cache, logger)
 		}, hasNetwork, requests)
 	}()
-	pool := circpool.NewPool(&poolBuilder{cb: cb, started: requests.started}, circpool.PoolConfig{Size: 3, Logger: logger})
+	pool := circpool.NewPool(&poolBuilder{cb: cb, requests: requests}, circpool.PoolConfig{Size: 3, Logger: logger})
 	assigner := circpool.NewAssigner(pool)
 
 	// It runs from the beginning, as startUp has to know of requests. They wait.
@@ -254,11 +255,13 @@ func fetchNewerConsensus(
 	fmt.Println("Fetching consensus...")
 	best, held, expired := current, current, 0
 	var bestData *bootstrapData
+	var errs []error // one for each server, nil if it sent something valid
 	for server := range inTurn(servers) {
 		data, consensus, err := fetchVerified(server, held, fetch, verify)
 		if errors.Is(err, directory.ErrBadDiff) {
 			held = nil
 		}
+		errs = append(errs, err)
 		if err != nil {
 			logger.Warn("consensus fetch failed", "directory", server.name, "error", err)
 			continue
@@ -281,13 +284,23 @@ func fetchNewerConsensus(
 
 	switch {
 	case best == nil, best == current && (expired == 0 || checkClock(current) == nil):
-		return nil, errors.New("no directory supplied a valid new consensus")
+		return nil, notSupplied(errs)
 	case !best.ReasonablyLive():
 		return nil, checkClock(best)
 	case best == current:
 		return current, nil
 	}
 	return cacheConsensus(best, bestData, cache, logger), nil
+}
+
+// notSupplied returns the error for when no server supplied a valid new consensus, given
+// what became of each. It wraps errNotConnected if none could be reached.
+func notSupplied(errs []error) error {
+	err := errors.New("no directory supplied a valid new consensus")
+	if slices.ContainsFunc(errs, func(err error) bool { return !errors.Is(err, errNotConnected) }) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", err, errNotConnected)
 }
 
 // fetchVerified fetches a consensus from the server and verifies it.
@@ -486,7 +499,7 @@ func runSOCKSProxy(
 ) error {
 	fmt.Printf("\nStarting SOCKS5 proxy on %s...\n", ln.Addr())
 
-	onions := newOnionClient(cb, logger)
+	onions := newOnionClient(cb, requests, logger)
 	srv := &socks.Server{
 		Logger:   logger,
 		Assigner: assigner,
@@ -514,8 +527,8 @@ func runSOCKSProxy(
 	return nil
 }
 
-func newOnionClient(cb *circuitBuilder, logger *slog.Logger) *onion.Client {
-	onions := onion.NewClient(cb, cb.currentConsensus, logger)
+func newOnionClient(cb *circuitBuilder, requests *appRequests, logger *slog.Logger) *onion.Client {
+	onions := onion.NewClient(cb, func() *directory.Consensus { return requests.freshConsensus(cb, true) }, logger)
 	onions.SecondLink = cb.links.MayBeSecond
 	return onions
 }
@@ -534,8 +547,8 @@ func relayInfoFromConsensus(relay *directory.Relay) *descriptor.RelayInfo {
 // poolBuilder wraps circuitBuilder to implement circpool.ExitBuilder.
 // It builds circuits with a random exit that allows the port.
 type poolBuilder struct {
-	cb      *circuitBuilder
-	started <-chan struct{} // if not nil, builds wait until it is closed
+	cb       *circuitBuilder
+	requests *appRequests // if not nil, builds wait until the client has what it needs
 }
 
 func (pb *poolBuilder) Build() (*circuit.Circuit, io.Closer, error) {
@@ -544,8 +557,9 @@ func (pb *poolBuilder) Build() (*circuit.Circuit, io.Closer, error) {
 }
 
 func (pb *poolBuilder) BuildExit(port uint16) (*circuit.Circuit, io.Closer, func(uint16) bool, error) {
-	if pb.started != nil {
-		<-pb.started
+	if pb.requests != nil {
+		<-pb.requests.started
+		pb.requests.freshConsensus(pb.cb, false)
 	}
 	built, exit, err := pb.cb.buildOrdinaryCircuit(buildAttempts, func(consensus *directory.Consensus, guard *directory.Relay) (*directory.Relay, error) {
 		return selectExit(consensus, port, guard)

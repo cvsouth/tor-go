@@ -5,9 +5,12 @@ import (
 	"errors"
 	"math/rand/v2"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cvsouth/tor-go/directory"
+	"github.com/cvsouth/tor-go/onion"
 )
 
 const (
@@ -15,10 +18,119 @@ const (
 	minRefreshRetry = time.Minute
 	maxRefreshRetry = 30 * time.Minute
 
+	// firstReconnect is that time if no directory could be reached. It doubles with each
+	// attempt until it is in those limits. When a computer wakes up, it can take some
+	// seconds after there is a route until the network connection works.
+	firstReconnect = 5 * time.Second
+
 	// maxMicrodescRetries is how often the client asks again for microdescriptors
 	// that are missing from a consensus. There may be some that nobody has.
 	maxMicrodescRetries = 4
 )
+
+// errNothingNewer means that directories did answer, but have no newer consensus.
+var errNothingNewer = errors.New("there is no newer consensus")
+
+// refreshPlan is when refreshConsensus makes its next attempt. Those who need a newer
+// consensus can wait for that.
+type refreshPlan struct {
+	look      chan struct{} // holds an element if refreshConsensus should look at the clock now
+	forOnions atomic.Bool   // whether an onion service has needed it since the last attempt began
+
+	mu       sync.Mutex
+	next     time.Time     // when the next attempt is due, or the present one was
+	early    time.Time     // the same if a request needs it
+	hopeless bool          // whether the one before found that there is nothing newer
+	ended    chan struct{} // closed when the next or present one has ended
+}
+
+// lookNow has refreshConsensus look at the clock, as timers stand still while the computer
+// is suspended.
+func (p *refreshPlan) lookNow() {
+	select {
+	case p.look <- struct{}{}:
+	default:
+	}
+}
+
+// set plans the next attempt after the present one, if any, has ended.
+func (p *refreshPlan) set(next, early time.Time, hopeless bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	close(p.ended)
+	p.next, p.early, p.hopeless, p.ended = next, early, hopeless, make(chan struct{})
+}
+
+// setFor plans the attempt to replace the consensus, which is in use now. If that has
+// expired already, the directories had nothing newer.
+func (p *refreshPlan) setFor(consensus *directory.Consensus) {
+	next := refreshTime(consensus)
+	p.set(next, next, directory.ValidateFreshness(consensus) != nil)
+}
+
+// setAfter plans another attempt after one has failed with err. Without a request it is
+// made after the time retry.
+func (p *refreshPlan) setAfter(err error, retry time.Duration) {
+	now, early := timeOfDay(), retry
+	if worthRepeating(err) {
+		early = min(retry, minRefreshRetry)
+	}
+	p.set(now.Add(retry), now.Add(early), !worthRepeating(err))
+}
+
+// refreshDue returns when the next attempt to replace the circuit builder's consensus is
+// due, or the present one was.
+func (r *appRequests) refreshDue(cb *circuitBuilder) time.Time {
+	p := &r.refresh
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.forOnions.Load() || r.asked.Load() && !cb.currentConsensus().ReasonablyLive() {
+		return p.early
+	}
+	return p.next
+}
+
+// refreshEnd returns a channel that is closed when the next or present attempt to replace
+// the circuit builder's consensus has ended. It returns nil if there is no point in
+// waiting for that, as the one before found nothing newer and the next is not due yet.
+func (r *appRequests) refreshEnd(cb *circuitBuilder) <-chan struct{} {
+	notDue := timeOfDay().Before(r.refreshDue(cb))
+	p := &r.refresh
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if notDue && p.hopeless {
+		return nil
+	}
+	return p.ended
+}
+
+// freshConsensus returns the circuit builder's consensus. If that is too old to build
+// circuits, or to connect to an onion service if onions is true, it first waits until it
+// has been replaced, for up to maxHold. But if the directories have nothing newer, the old
+// one is all there is.
+func (r *appRequests) freshConsensus(cb *circuitBuilder, onions bool) *directory.Consensus {
+	timeout := time.After(maxHold)
+	for {
+		consensus := cb.currentConsensus()
+		moved := onions && onion.PeriodOver(consensus, timeOfDay())
+		if !moved && consensus.ReasonablyLive() {
+			return consensus
+		}
+		if moved {
+			r.refresh.forOnions.Store(true)
+		}
+		r.refresh.lookNow()
+		ended := r.refreshEnd(cb)
+		if ended == nil {
+			return cb.currentConsensus() // It may just have been replaced
+		}
+		select {
+		case <-ended:
+		case <-timeout:
+			return consensus
+		}
+	}
+}
 
 // refreshConsensus replaces the circuit builder's consensus with a newer one from
 // fetch each time it is due, until ctx is done. fetch must return a consensus
@@ -31,53 +143,54 @@ const (
 // attempt does not grow, and the client gets a new consensus soon after the network is
 // back. The attempts that can reach a directory are as far apart as without an outage.
 //
-// If the consensus is too old to build circuits, a request from an application ends the
-// wait after a failed attempt.
+// A request that needs a newer consensus ends the wait after a failed attempt.
 func refreshConsensus(
 	ctx context.Context, cb *circuitBuilder,
 	fetch func() (*directory.Consensus, error), fetchMissing func(*directory.Consensus),
 	online func() bool, requests *appRequests,
 ) {
-	next := refreshTime(cb.currentConsensus())
-	completeConsensus(ctx, cb, next, fetchMissing)
+	plan := &requests.refresh
+	due := func() time.Time { return requests.refreshDue(cb) }
+	plan.setFor(cb.currentConsensus())
+	completeConsensus(ctx, cb, requests, fetchMissing)
 	var retry time.Duration
-	var urgent func() bool // set after a failed attempt
-	for waitUntil(ctx, next, urgent) {
-		connected := waitForChange(ctx, maxRefreshRetry, online)
+	for watch := watchClock(); waitUntil(ctx, due, plan.look); watch = watchClock() {
+		connected := waitForNetwork(ctx, online)
 		if ctx.Err() != nil {
 			return
 		}
 		current := cb.currentConsensus()
-		if timeOfDay().Before(next) && (urgent == nil || !urgent()) { // The clock was set back, so next is too late
-			next = refreshTime(current)
+		if timeOfDay().Before(due()) { // The clock was set back, so that is too late
+			plan.setFor(current)
 			continue
 		}
-		urgent = nil
+		if watch.jump() >= clockJump {
+			retry = 0 // What failed before the computer was suspended may work now
+		}
 		requests.asked.Store(false)
+		plan.forOnions.Store(false)
 		consensus, err := fetch()
 		if err == nil && !consensus.ValidAfter.After(current.ValidAfter) {
-			err = errors.New("there is no newer consensus")
+			err = errNothingNewer
 		}
 		if err != nil && !connected {
-			next = timeOfDay().Add(minRefreshRetry)
+			plan.setAfter(err, minRefreshRetry)
 			cb.logger.Warn("cannot refresh the consensus without an IPv4 network connection", "current_valid_until", current.ValidUntil)
 			continue
 		}
 		if err != nil {
-			retry = refreshRetry(retry)
-			next = timeOfDay().Add(retry)
-			called := requests.callForRetry(err)
-			urgent = func() bool { return !current.ReasonablyLive() && called() }
+			retry = retryAfter(err, retry)
+			plan.setAfter(err, retry)
 			cb.logger.Warn("consensus refresh failed", "error", err,
 				"current_valid_until", current.ValidUntil, "retry_in", retry.Round(time.Second))
 			continue
 		}
 		cb.setConsensus(consensus)
 		retry = 0
-		next = refreshTime(consensus)
+		plan.setFor(consensus)
 		cb.logger.Info("consensus refreshed", "valid_until", consensus.ValidUntil)
 		warnAboutClock(consensus, cb.logger)
-		completeConsensus(ctx, cb, next, fetchMissing)
+		completeConsensus(ctx, cb, requests, fetchMissing)
 	}
 }
 
@@ -86,7 +199,8 @@ func refreshConsensus(
 // attempt. The client can do without them, but whoever supplied the others may
 // have left them out on purpose. It gives up after maxMicrodescRetries attempts,
 // or when the consensus is due to be replaced.
-func completeConsensus(ctx context.Context, cb *circuitBuilder, due time.Time, fetchMissing func(*directory.Consensus)) {
+func completeConsensus(ctx context.Context, cb *circuitBuilder, requests *appRequests, fetchMissing func(*directory.Consensus)) {
+	replaced := func() time.Time { return requests.refreshDue(cb) }
 	var wait time.Duration
 	for range maxMicrodescRetries {
 		current := cb.currentConsensus()
@@ -96,7 +210,7 @@ func completeConsensus(ctx context.Context, cb *circuitBuilder, due time.Time, f
 		}
 		wait = refreshRetry(wait)
 		next := timeOfDay().Add(wait)
-		if next.After(due) || !waitUntil(ctx, next, nil) {
+		if next.After(replaced()) || !waitUntil(ctx, func() time.Time { return next }, requests.refresh.look) || !timeOfDay().Before(replaced()) {
 			return
 		}
 		// Others are reading the current consensus, so change a copy of it.
@@ -133,23 +247,46 @@ func refreshRetry(previous time.Duration) time.Duration {
 	return min(maxRefreshRetry, minRefreshRetry+rand.N(upper-minRefreshRetry))
 }
 
-// waitUntil waits until the clock reaches t, or is set back, or until urgent, if that is
-// not nil, returns true. It returns false if ctx is done first. Timers stand still while
-// the computer is suspended, so it checks the clock at least once a minute.
-func waitUntil(ctx context.Context, t time.Time, urgent func() bool) bool {
-	watch, interval := watchClock(), time.Minute
-	if urgent != nil {
-		interval = changeCheckInterval
+// retryAfter returns how long to wait after an attempt failed with err, given the wait
+// before it, or 0 for the first failure.
+func retryAfter(err error, previous time.Duration) time.Duration {
+	if errors.Is(err, errNotConnected) && previous < minRefreshRetry {
+		return max(firstReconnect, previous*2)
 	}
+	return refreshRetry(previous)
+}
+
+// waitUntil waits until the clock reaches the time that due returns, or is set back. It
+// returns false if ctx is done first. Timers stand still while the computer is
+// suspended, so it checks the clock each time look has an element, and at least once a
+// minute.
+func waitUntil(ctx context.Context, due func() time.Time, look <-chan struct{}) bool {
+	watch := watchClock()
 	for {
-		wait := t.Sub(timeOfDay())
-		if wait <= 0 || watch.jump() <= -clockJump || urgent != nil && urgent() {
+		wait := due().Sub(timeOfDay())
+		if wait <= 0 || watch.jump() <= -clockJump {
 			return ctx.Err() == nil
 		}
 		select {
 		case <-ctx.Done():
 			return false
-		case <-time.After(min(wait, interval)):
+		case <-look:
+		case <-time.After(min(wait, time.Minute)):
+		}
+	}
+}
+
+// waitForNetwork waits until online returns true, and reports whether it did. It gives up
+// after maxRefreshRetry, not counting what came before the computer was suspended, or if
+// ctx is done.
+func waitForNetwork(ctx context.Context, online func() bool) bool {
+	for {
+		watch := watchClock()
+		if waitForChange(ctx, maxRefreshRetry, online) {
+			return true
+		}
+		if ctx.Err() != nil || watch.jump().Abs() < clockJump {
+			return false
 		}
 	}
 }

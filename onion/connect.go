@@ -225,6 +225,13 @@ func TimePeriodFromConsensus(consensus *directory.Consensus) int64 {
 	return TimePeriod(consensus.ValidAfter, defaultTimePeriodLength)
 }
 
+// PeriodOver reports whether services no longer publish descriptors for the time period
+// of the consensus. They stop half a time period after its end (rend-spec-v3, WHEN-HSDESC).
+func PeriodOver(consensus *directory.Consensus, now time.Time) bool {
+	const half = defaultTimePeriodLength / 2 * time.Minute
+	return TimePeriodFromConsensus(consensus) < TimePeriod(now.Add(-half), defaultTimePeriodLength)
+}
+
 // CurrentTimePeriod computes the time period from the current time.
 // Prefer TimePeriodFromConsensus when a consensus is available.
 func CurrentTimePeriod() int64 {
