@@ -18,6 +18,8 @@ const (
 	RelayConnected             uint8 = 4
 	RelaySendMe                uint8 = 5
 	RelayTruncated             uint8 = 9
+	RelayResolve               uint8 = 11
+	RelayResolved              uint8 = 12
 	RelayBeginDir              uint8 = 13
 	RelayExtend2               uint8 = 14
 	RelayExtended2             uint8 = 15

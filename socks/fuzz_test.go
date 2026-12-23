@@ -52,6 +52,10 @@ func FuzzHandleConn(f *testing.F) {
 	f.Add(request("\x03\x0dname.onion:99"))
 	f.Add(request("\x03\x0e::1%name.onion"))
 
+	// Seeds: RESOLVE
+	f.Add([]byte("\x05\x01\x00\x05\xf0\x00\x03\x0bexample.com\x00\x00"))
+	f.Add([]byte("\x05\x01\x00\x05\xf0\x00\x03\x0aname.onion\x00\x00"))
+
 	// Seed: no acceptable authentication method
 	f.Add([]byte("\x05\x01\x02"))
 

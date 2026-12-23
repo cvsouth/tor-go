@@ -36,10 +36,22 @@ const (
 
 var errAppGone = errors.New("the application has closed the connection")
 
-// openStream opens a stream to target. If a circuit turns out not to be up to
-// it, openStream tries others, until ctx is done. If it fails, it also returns the
-// SOCKS reply.
+// openStream opens a stream to target. If it fails, it also returns the SOCKS reply.
 func (s *Server) openStream(ctx context.Context, req circpool.Request, target string) (*stream.Stream, byte, error) {
+	var torStream *stream.Stream
+	reply, err := s.tryCircuits(ctx, req, func(circ *circuit.Circuit) (err error) {
+		torStream, err = stream.Begin(circ, target)
+		return err
+	})
+	if err != nil {
+		return nil, reply, fmt.Errorf("stream begin: %w", err)
+	}
+	return torStream, reply, nil
+}
+
+// tryCircuits calls ask with a circuit for req. If the circuit turns out not to be up to
+// it, tryCircuits tries others, until ctx is done. It returns the SOCKS reply.
+func (s *Server) tryCircuits(ctx context.Context, req circpool.Request, ask func(*circuit.Circuit) error) (byte, error) {
 	start := time.Now()
 	var lastErr error
 	var unresolved []*circuit.Circuit // those whose exits could not resolve the name
@@ -53,15 +65,15 @@ func (s *Server) openStream(ctx context.Context, req circpool.Request, target st
 	}()
 	for len(req.Avoid) < maxAttempts && time.Since(start) < retryWindow {
 		if ctx.Err() != nil {
-			return nil, replyFailure, errAppGone
+			return replyFailure, errAppGone
 		}
 		circ, err := s.getCircuit(req)
 		if err != nil {
 			if errors.Is(err, circpool.ErrNoExit) {
-				return nil, replyNotAllowed, err
+				return replyNotAllowed, err
 			}
 			if lastErr == nil {
-				return nil, replyFailure, fmt.Errorf("get circuit: %w", err)
+				return replyFailure, fmt.Errorf("get circuit: %w", err)
 			}
 			lastErr = errors.Join(lastErr, err)
 			break
@@ -70,11 +82,11 @@ func (s *Server) openStream(ctx context.Context, req circpool.Request, target st
 			break
 		}
 
-		torStream, err := stream.Begin(circ, target)
+		err = ask(circ)
 		if err == nil {
 			resolvable = true
 			s.opened(req, circ)
-			return torStream, replySuccess, nil
+			return replySuccess, nil
 		}
 		req.Avoid = append(req.Avoid, circ)
 		lastErr = err
@@ -88,7 +100,7 @@ func (s *Server) openStream(ctx context.Context, req circpool.Request, target st
 			break
 		}
 	}
-	return nil, failureReply(lastErr), fmt.Errorf("stream begin: %w", lastErr)
+	return failureReply(lastErr), lastErr
 }
 
 // failureReply returns the SOCKS reply for a stream that could not be opened. It is the
@@ -114,6 +126,9 @@ func failureReply(err error) byte {
 func (s *Server) getCircuit(req circpool.Request) (*circuit.Circuit, error) {
 	if s.Assigner != nil {
 		return s.Assigner.Assign(req)
+	}
+	if s.GetCirc == nil {
+		return nil, errors.New("the server has neither an Assigner nor GetCirc")
 	}
 	return s.GetCirc(req.Host)
 }
