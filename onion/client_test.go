@@ -594,8 +594,8 @@ func TestClientLimits(t *testing.T) {
 			})
 		}
 		wg.Wait()
-		if most != maxConnecting {
-			t.Errorf("built %d circuits at the same time, want %d", most, maxConnecting)
+		if most != maxBuilds {
+			t.Errorf("built %d circuits at the same time, want %d", most, maxBuilds)
 		}
 		c.checkOpen(maxUnused + maxLingering)
 		if n := len(c.services); n != maxUnused {

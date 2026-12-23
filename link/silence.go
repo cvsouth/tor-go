@@ -125,6 +125,7 @@ func (l *Link) goSilent() {
 	w.next = nil
 	w.quiet = !w.due
 	if w.quiet {
+		l.lost.Store(true) // if it ends now
 		return
 	}
 	select {
@@ -174,6 +175,9 @@ func (l *Link) heard() {
 	w.last = time.Now()
 	if w.testing {
 		w.last = time.Time{}
+	}
+	if w.quiet {
+		l.lost.Store(false)
 	}
 	w.due, w.quiet = false, false
 	if w.next != nil {

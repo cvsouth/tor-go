@@ -486,7 +486,7 @@ func runSOCKSProxy(
 ) error {
 	fmt.Printf("\nStarting SOCKS5 proxy on %s...\n", ln.Addr())
 
-	onions := onion.NewClient(cb, cb.currentConsensus, logger)
+	onions := newOnionClient(cb, logger)
 	srv := &socks.Server{
 		Logger:   logger,
 		Assigner: assigner,
@@ -512,6 +512,12 @@ func runSOCKSProxy(
 		return err
 	}
 	return nil
+}
+
+func newOnionClient(cb *circuitBuilder, logger *slog.Logger) *onion.Client {
+	onions := onion.NewClient(cb, cb.currentConsensus, logger)
+	onions.SecondLink = cb.links.MayBeSecond
+	return onions
 }
 
 func relayInfoFromConsensus(relay *directory.Relay) *descriptor.RelayInfo {
@@ -620,16 +626,19 @@ const defaultSlowAttempt = 3 * time.Second
 // vanguards-lite has for clients: guard, second-layer relay, rendezvous point; or
 // guard, second-layer relay, middle, target.
 func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
+	if c := cb.currentConsensus(); !c.ReasonablyLive() {
+		return nil, fmt.Errorf("%w: %w", onion.ErrNoEntry, checkClock(c))
+	}
 	if target == nil {
 		return cb.build(circuitAttempts{left: buildAttempts}, func() (*unfinishedCircuit, error) {
-			return cb.beginCircuit(cb.selectOnionPath(nil))
+			return cb.beginOnionCircuit(nil)
 		})
 	}
 	// The part that the target has no influence on is built first, with attempts of its
 	// own.
 	return cb.build(toTarget, func() (*unfinishedCircuit, error) {
-		built, err := cb.build(circuitAttempts{left: buildAttempts}, func() (*unfinishedCircuit, error) {
-			return cb.beginCircuit(cb.selectOnionPath(&target.NodeID))
+		built, err := cb.build(toMiddle, func() (*unfinishedCircuit, error) {
+			return cb.beginOnionCircuit(&target.NodeID)
 		})
 		if err != nil {
 			return nil, err
@@ -637,6 +646,23 @@ func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.Bui
 		return &unfinishedCircuit{built, []*descriptor.RelayInfo{target}}, nil
 	})
 }
+
+// beginOnionCircuit has a guard create a circuit with a path from selectOnionPath.
+func (cb *circuitBuilder) beginOnionCircuit(target *[20]byte) (*unfinishedCircuit, error) {
+	c, err := cb.beginCircuit(cb.selectOnionPath(target))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", onion.ErrNoEntry, err)
+	}
+	return c, nil
+}
+
+// slowGuard is how long a guard can take to fail before toMiddle leaves it to
+// onion.Client to try the next one. If a build takes long, onion.Client thinks that the
+// target does not answer. Without a network, a connection can take 10 seconds to fail.
+const slowGuard = 5 * time.Second
+
+// toMiddle is for the attempts to build the part of a circuit before its target.
+var toMiddle = circuitAttempts{left: buildAttempts, slowGuard: slowGuard}
 
 // toTarget is for the attempts to extend a circuit to a target. If the part before the
 // target cannot be built, there is no point in starting over.
@@ -761,6 +787,7 @@ type circuitAttempts struct {
 	running int
 	left    int // circuits that may still be begun; one more may come if it is 0
 
+	slowGuard     time.Duration // give up if a guard takes longer to fail; never if 0
 	beginFailures int
 	failures      int // of circuits that were begun
 	lastFailure   time.Time
@@ -795,7 +822,9 @@ func (a *circuitAttempts) failed(r attemptResult) bool {
 	switch {
 	case !r.created:
 		a.waiting = false
-		a.beginFailures++
+		if a.beginFailures++; a.slowGuard > 0 && time.Since(r.began) > a.slowGuard {
+			a.beginFailures = buildFailures
+		}
 	case !r.began.Before(a.lastFailure): // otherwise they may have failed together
 		a.failures++
 		a.lastFailure = time.Now()

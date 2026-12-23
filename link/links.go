@@ -36,8 +36,9 @@ type Links struct {
 	// before the first call of Get.
 	OnSilent func(relay Relay, opened time.Time)
 
-	mu   sync.Mutex
-	open map[Relay]*sharedLink // The links that take new circuits
+	mu      sync.Mutex
+	open    map[Relay]*sharedLink // The links that take new circuits
+	counted []countedLink         // See MayBeSecond
 
 	dial func(Relay, *slog.Logger) (*Link, error) // Set by tests; HandshakeWithPinning if nil
 }
@@ -128,6 +129,7 @@ func (ls *Links) connect(s *sharedLink, logger *slog.Logger) {
 		return
 	}
 	s.link, s.openedAt = l, time.Now()
+	ls.opened(s)
 	l.Watch(logger)
 	l.watch.onSilent = func() { ls.silent(s) }
 	l.StartReadLoop()
@@ -137,11 +139,13 @@ func (ls *Links) connect(s *sharedLink, logger *slog.Logger) {
 		ls.mu.Lock()
 		defer ls.mu.Unlock()
 		ls.retire(s)
+		ls.ended(s)
 	}()
 }
 
 // silent handles a link that has gone silent.
 func (ls *Links) silent(s *sharedLink) {
+	s.link.lost.Store(true)
 	ls.mu.Lock()
 	ls.retire(s)
 	opened := s.openedAt
