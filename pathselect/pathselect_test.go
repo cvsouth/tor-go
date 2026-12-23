@@ -177,6 +177,11 @@ func TestSelectExitByPort(t *testing.T) {
 	if exit, err := SelectExitForPort(c, 6667); err != nil || exit.Identity != irc.Identity {
 		t.Errorf("SelectExitForPort(6667) = %v, %v; want the exit that allows it", exit, err)
 	}
+	for _, avoid := range []*directory.Relay{&irc, {Address: irc.Address}} {
+		if exit, err := SelectExitForPort(c, 6667, &web, avoid); err == nil {
+			t.Errorf("SelectExitForPort(6667) = %v, want an error because the only exit is to be avoided", exit)
+		}
+	}
 	if exit, err := SelectExitForPort(c, 25); err == nil {
 		t.Errorf("SelectExitForPort(25) = %v, want an error because no exit allows it", exit)
 	}

@@ -476,8 +476,8 @@ func (pb *poolBuilder) Build() (*circuit.Circuit, io.Closer, error) {
 }
 
 func (pb *poolBuilder) BuildExit(port uint16) (*circuit.Circuit, io.Closer, func(uint16) bool, error) {
-	built, exit, err := pb.cb.buildOrdinaryCircuit(buildAttempts, func(consensus *directory.Consensus) (*directory.Relay, error) {
-		return selectExit(consensus, port)
+	built, exit, err := pb.cb.buildOrdinaryCircuit(buildAttempts, func(consensus *directory.Consensus, guard *directory.Relay) (*directory.Relay, error) {
+		return selectExit(consensus, port, guard)
 	})
 	if err != nil {
 		return nil, nil, nil, err
@@ -492,11 +492,11 @@ func (pb *poolBuilder) HasExit(port uint16) bool {
 }
 
 // selectExit selects an exit that allows the port, or the web ports if it is 0.
-func selectExit(consensus *directory.Consensus, port uint16) (*directory.Relay, error) {
+func selectExit(consensus *directory.Consensus, port uint16, avoid ...*directory.Relay) (*directory.Relay, error) {
 	if port == 0 {
-		return pathselect.SelectExit(consensus)
+		return pathselect.SelectExit(consensus, avoid...)
 	}
-	return pathselect.SelectExitForPort(consensus, port)
+	return pathselect.SelectExitForPort(consensus, port, avoid...)
 }
 
 // circuitBuilder implements onion.CircuitBuilder. It leaves starting the read
@@ -572,9 +572,7 @@ var toTarget = circuitAttempts{left: targetAttempts, beginFailures: buildFailure
 // buildOrdinaryCircuit builds a three-hop circuit that has nothing to do with onion
 // services. chooseLastHop is called for each attempt. lastHop is what it returned for
 // the one that succeeded.
-func (cb *circuitBuilder) buildOrdinaryCircuit(
-	circuits int, chooseLastHop func(*directory.Consensus) (*directory.Relay, error),
-) (built *onion.BuiltCircuit, lastHop *directory.Relay, err error) {
+func (cb *circuitBuilder) buildOrdinaryCircuit(circuits int, chooseLastHop lastHopChooser) (built *onion.BuiltCircuit, lastHop *directory.Relay, err error) {
 	var lastHops sync.Map // An attempt may still add to it when build returns
 	built, err = cb.build(circuitAttempts{left: circuits}, func() (*unfinishedCircuit, error) {
 		path, err := cb.selectOrdinaryPath(chooseLastHop)
@@ -788,17 +786,20 @@ func (cb *circuitBuilder) selectOnionPath(target *[20]byte) ([]*directory.Relay,
 	return []*directory.Relay{guard, second, third}, nil
 }
 
-func (cb *circuitBuilder) selectOrdinaryPath(
-	chooseLastHop func(*directory.Consensus) (*directory.Relay, error),
-) ([]*directory.Relay, error) {
+// lastHopChooser chooses a last hop that can be on a path with the guard.
+type lastHopChooser func(consensus *directory.Consensus, guard *directory.Relay) (*directory.Relay, error)
+
+// selectOrdinaryPath selects the guard before the last hop. Otherwise the client would
+// use another guard for each last hop that is near the first one.
+func (cb *circuitBuilder) selectOrdinaryPath(chooseLastHop lastHopChooser) ([]*directory.Relay, error) {
 	consensus := cb.currentConsensus() // One snapshot, as it may be replaced at any time
-	lastHop, err := chooseLastHop(consensus)
-	if err != nil {
-		return nil, fmt.Errorf("select last hop: %w", err)
-	}
-	guard, err := cb.guards.Select(consensus, lastHop)
+	guard, err := cb.guards.Select(consensus, nil)
 	if err != nil {
 		return nil, fmt.Errorf("select guard: %w", err)
+	}
+	lastHop, err := chooseLastHop(consensus, guard)
+	if err != nil {
+		return nil, fmt.Errorf("select last hop: %w", err)
 	}
 	middle, err := pathselect.SelectMiddle(consensus, guard, lastHop)
 	if err != nil {
