@@ -8,6 +8,13 @@ import (
 	"strings"
 )
 
+// maxIntroPoints is the most introduction points a descriptor may have
+// (rend-spec NUM_INTRO_POINT).
+const maxIntroPoints = 20
+
+// introPointPrefix starts the first line of each introduction point.
+const introPointPrefix = "introduction-point "
+
 // IntroPoint represents a parsed introduction point from a v3 HS descriptor.
 type IntroPoint struct {
 	// LinkSpecifiers is the raw link specifiers block for use in EXTEND2.
@@ -26,7 +33,7 @@ type IntroPoint struct {
 
 // ParsedLinkSpecs holds the extracted fields from link specifiers.
 type ParsedLinkSpecs struct {
-	Address    string // IPv4 or IPv6 address
+	Address    string // IPv4 address, or IPv6 if there is no IPv4
 	ORPort     uint16
 	Identity   [20]byte // RSA identity (SHA-1 fingerprint)
 	Ed25519ID  [32]byte
@@ -41,6 +48,7 @@ func ParseLinkSpecifiers(data []byte) (*ParsedLinkSpecs, error) {
 	}
 	nspec := int(data[0])
 	result := &ParsedLinkSpecs{}
+	hasIPv4 := false
 	off := 1
 	for i := 0; i < nspec; i++ {
 		if off+2 > len(data) {
@@ -62,8 +70,9 @@ func ParseLinkSpecifiers(data []byte) (*ParsedLinkSpecs, error) {
 			}
 			result.Address = net.IP(lsdata[:4]).String()
 			result.ORPort = binary.BigEndian.Uint16(lsdata[4:6])
+			hasIPv4 = true
 		case 0x01: // IPv6: 16 bytes IP + 2 bytes port
-			if lslen != 18 {
+			if lslen != 18 || hasIPv4 {
 				continue
 			}
 			result.Address = net.IP(lsdata[:16]).String()
@@ -162,42 +171,64 @@ func parseFirstLayerPlaintext(text string) ([]byte, error) {
 }
 
 // parseIntroPoints parses the second layer plaintext into introduction points.
+// Like C Tor, it skips malformed ones and rejects a descriptor that has more
+// than maxIntroPoints well-formed ones.
 func parseIntroPoints(text string) ([]IntroPoint, error) {
 	var points []IntroPoint
-	var current *IntroPoint
+	var lastErr error
 
 	lines := strings.Split(text, "\n")
-	for i := 0; i < len(lines); i++ {
-		line := lines[i]
+	for start := 0; start < len(lines); {
+		// An introduction point runs until the next one starts.
+		end := start + 1
+		for end < len(lines) && !strings.HasPrefix(lines[end], introPointPrefix) {
+			end++
+		}
+		section := lines[start:end]
+		start = end
 
-		if strings.HasPrefix(line, "introduction-point ") {
-			if current != nil {
-				points = append(points, *current)
-			}
-			ip, err := parseIntroPointHeader(line)
-			if err != nil {
-				return nil, err
-			}
-			current = ip
+		if !strings.HasPrefix(section[0], introPointPrefix) {
+			continue // descriptor fields before the first introduction point
+		}
+		ip, err := parseIntroPoint(section)
+		if err != nil {
+			lastErr = err
 			continue
 		}
+		points = append(points, *ip)
+	}
 
-		if current == nil {
-			continue
-		}
+	if len(points) > maxIntroPoints {
+		return nil, fmt.Errorf("too many introduction points: %d, maximum %d", len(points), maxIntroPoints)
+	}
+	if len(points) == 0 && lastErr != nil {
+		return nil, fmt.Errorf("no usable introduction points: %w", lastErr)
+	}
+	return points, nil
+}
 
-		newI, err := parseIntroPointLine(current, lines, i, line)
+// parseIntroPoint parses the lines of one introduction point and checks that it
+// has everything needed to use it.
+func parseIntroPoint(lines []string) (*IntroPoint, error) {
+	ip, err := parseIntroPointHeader(lines[0])
+	if err != nil {
+		return nil, err
+	}
+	for i := 1; i < len(lines); i++ {
+		i, err = parseIntroPointLine(ip, lines, i, lines[i])
 		if err != nil {
 			return nil, err
 		}
-		i = newI
 	}
 
-	if current != nil {
-		points = append(points, *current)
+	if _, err := ParseLinkSpecifiers(ip.LinkSpecifiers); err != nil {
+		return nil, err
 	}
-
-	return points, nil
+	var unset [32]byte
+	if ip.OnionKey == unset || ip.AuthKey == unset || ip.EncKey == unset {
+		return nil, fmt.Errorf("introduction point is missing a valid onion-key, auth-key or enc-key")
+	}
+	return ip, nil
 }
 
 func parseIntroPointLine(ip *IntroPoint, lines []string, i int, line string) (int, error) {
@@ -234,7 +265,7 @@ func parseIntroPointLine(ip *IntroPoint, lines []string, i int, line string) (in
 }
 
 func parseIntroPointHeader(line string) (*IntroPoint, error) {
-	b64 := strings.TrimPrefix(line, "introduction-point ")
+	b64 := strings.TrimPrefix(line, introPointPrefix)
 	ls, err := base64.StdEncoding.DecodeString(b64)
 	if err != nil {
 		ls, err = base64.RawStdEncoding.DecodeString(b64)
