@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -251,11 +252,12 @@ func TestAssignedCircuitsAreReplacedWhenTheyDie(t *testing.T) {
 // stuckBuilder builds one circuit, then blocks until stop is closed.
 type stuckBuilder struct {
 	mockBuilder
-	stop chan struct{}
+	tries atomic.Int32
+	stop  chan struct{}
 }
 
 func (b *stuckBuilder) Build() (*circuit.Circuit, io.Closer, error) {
-	if b.builtCount() > 0 {
+	if b.tries.Add(1) > 1 {
 		<-b.stop
 		return nil, nil, errors.New("stopped")
 	}

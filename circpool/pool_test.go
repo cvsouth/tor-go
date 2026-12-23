@@ -157,7 +157,7 @@ func TestPoolGetTimesOut(t *testing.T) {
 func TestPoolGetTimesOutWhenTimerFiresEarly(t *testing.T) {
 	// The builder is stuck, so that only the timeout can end the wait.
 	builder := &stuckBuilder{stop: make(chan struct{})}
-	builder.built = 1
+	builder.tries.Store(1)
 	p := NewPool(builder, PoolConfig{Size: 1, GetTimeout: time.Millisecond})
 	defer p.Close()
 	defer close(builder.stop)
