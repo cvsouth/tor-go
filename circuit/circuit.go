@@ -104,7 +104,8 @@ type Circuit struct {
 	readLoopStarted bool           // true after StartReadLoop; guarded by streamsMu
 	destroyOnce     sync.Once      // ensures done channel closes only once
 	tornDown        atomic.Bool    // set by the first teardown, the only one that detaches from the link
-	destroyCallOnce sync.Once      // ensures Destroy() releases the circuit ID only once
+	destroyCallOnce sync.Once      // ensures Destroy() counts only once in idReleases
+	idReleases      atomic.Int32   // calls of releaseID
 	cellReader      CellReader     // injectable for testing; defaults to Link.Reader
 	setupMu         sync.Mutex     // serializes ReceiveRelaySetup with StartReadLoop
 	setupWg         sync.WaitGroup // tracks in-flight ReceiveRelaySetup calls
@@ -122,6 +123,11 @@ type Circuit struct {
 
 // Create performs a CREATE2/CREATED2 handshake to build a single-hop circuit.
 func Create(l *link.Link, relayInfo *descriptor.RelayInfo, logger *slog.Logger) (*Circuit, error) {
+	return CreateWithin(CreateTimeout, l, relayInfo, logger)
+}
+
+// CreateWithin is Create with a limit on the wait for the relay's reply.
+func CreateWithin(timeout time.Duration, l *link.Link, relayInfo *descriptor.RelayInfo, logger *slog.Logger) (*Circuit, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -166,24 +172,31 @@ func Create(l *link.Link, relayInfo *descriptor.RelayInfo, logger *slog.Logger) 
 		return nil, fmt.Errorf("register circuit: %w", err)
 	}
 
-	// cleanup releases circuit resources on error paths.
-	cleanup := func() {
+	// abandon releases circuit resources on error paths. Other circuits may use
+	// the link, so it stays open and the relay has to be told. That write can
+	// block, and until it is done the ID must not be used again.
+	abandon := func(notifyRelay bool) {
 		l.UnregisterCircuit(circID)
-		l.ReleaseCircID(circID)
+		go func() {
+			if notifyRelay {
+				_ = sendDestroy(l, circID)
+			}
+			l.ReleaseCircID(circID)
+		}()
 	}
 
 	logger.Debug("sending CREATE2", "circID", fmt.Sprintf("0x%08x", circID))
 	if err := l.Writer.WriteCell(create2); err != nil {
-		cleanup()
+		abandon(false)
 		return nil, fmt.Errorf("send CREATE2: %w", err)
 	}
 
 	// Read response from link's circuit channel with a timeout.
 	// The timeout is a select instead of SetDeadline, because SetDeadline on
 	// the TLS connection would interrupt the link read loop's in-progress reads.
-	serverData, err := receiveCreated2(linkRecv)
+	serverData, err := receiveCreated2(linkRecv, timeout)
 	if err != nil {
-		cleanup()
+		abandon(!errors.Is(err, errDestroyedByRelay))
 		return nil, err
 	}
 
@@ -192,7 +205,7 @@ func Create(l *link.Link, relayInfo *descriptor.RelayInfo, logger *slog.Logger) 
 	// Complete ntor handshake
 	km, err := hs.Complete(serverData)
 	if err != nil {
-		cleanup()
+		abandon(true)
 		return nil, fmt.Errorf("ntor complete: %w", err)
 	}
 
@@ -205,7 +218,7 @@ func Create(l *link.Link, relayInfo *descriptor.RelayInfo, logger *slog.Logger) 
 	clear(km.Df[:])
 	clear(km.Db[:])
 	if err != nil {
-		cleanup()
+		abandon(true)
 		return nil, fmt.Errorf("init hop: %w", err)
 	}
 
@@ -930,7 +943,7 @@ func (c *Circuit) SendRelayEarly(payload []byte) error {
 func (c *Circuit) Destroy() error {
 	err := c.teardown(true)
 	if c.Link != nil {
-		c.destroyCallOnce.Do(func() { c.Link.ReleaseCircID(c.ID) })
+		c.destroyCallOnce.Do(c.releaseID)
 	}
 	return err
 }
@@ -938,7 +951,8 @@ func (c *Circuit) Destroy() error {
 // teardown ends the circuit on our side and, if notifyRelay is set, sends DESTROY.
 // The write comes last: a relay that has stopped reading can block it, and that
 // must not keep streams, or the link's read loop, waiting on a dead circuit.
-// The circuit ID stays claimed until the owner calls Destroy.
+// The circuit ID stays claimed until that write is done and the owner has called
+// Destroy, as cells that use it can still be sent before.
 func (c *Circuit) teardown(notifyRelay bool) error {
 	c.destroy()
 	c.cleanupAllStreams()
@@ -946,13 +960,26 @@ func (c *Circuit) teardown(notifyRelay bool) error {
 	if c.Link == nil || !c.tornDown.CompareAndSwap(false, true) {
 		return nil
 	}
+	defer c.releaseID()
 	c.Link.UnregisterCircuit(c.ID)
 	if !notifyRelay {
 		return nil
 	}
-	destroy := cell.NewFixedCell(c.ID, cell.CmdDestroy)
+	return sendDestroy(c.Link, c.ID)
+}
+
+// releaseID is called once by the first teardown and once by Destroy. The second
+// of the two calls makes the circuit ID available again.
+func (c *Circuit) releaseID() {
+	if c.idReleases.Add(1) == 2 {
+		c.Link.ReleaseCircID(c.ID)
+	}
+}
+
+func sendDestroy(l *link.Link, circID uint32) error {
+	destroy := cell.NewFixedCell(circID, cell.CmdDestroy)
 	destroy.Payload()[0] = 0 // reason = NONE
-	return c.Link.Writer.WriteCell(destroy)
+	return l.Writer.WriteCell(destroy)
 }
 
 // NewHop creates a Hop with caller-provided cipher streams and digest hashes.
@@ -970,16 +997,16 @@ func (c *Circuit) AddHop(hop *Hop) {
 	c.wmu.Unlock()
 }
 
-// createTimeout bounds the wait for a CREATED2 reply from the first relay.
-const createTimeout = 30 * time.Second
+// CreateTimeout bounds the wait of Create for a CREATED2 reply from the first relay.
+const CreateTimeout = 30 * time.Second
 
 // receiveCreated2 reads a CREATED2 response from the link circuit receiver and
 // returns the 64-byte server handshake data. It returns an error if the link
 // dies, times out, or sends an unexpected response.
-func receiveCreated2(linkRecv *link.CircuitReceiver) ([64]byte, error) {
+func receiveCreated2(linkRecv *link.CircuitReceiver, timeout time.Duration) ([64]byte, error) {
 	var serverData [64]byte
 
-	resp, err := readCellBefore(linkRecv, time.Now().Add(createTimeout))
+	resp, err := readCellBefore(linkRecv, time.Now().Add(timeout))
 	if err != nil {
 		return serverData, fmt.Errorf("read CREATED2: %w", err)
 	}
@@ -987,7 +1014,7 @@ func receiveCreated2(linkRecv *link.CircuitReceiver) ([64]byte, error) {
 	cmd := resp.Command()
 	if cmd == cell.CmdDestroy {
 		reason := resp.Payload()[0]
-		return serverData, fmt.Errorf("relay sent DESTROY (reason=%d) instead of CREATED2", reason)
+		return serverData, fmt.Errorf("relay sent DESTROY (reason=%d) instead of CREATED2: %w", reason, errDestroyedByRelay)
 	}
 	if cmd != cell.CmdCreated2 {
 		return serverData, fmt.Errorf("expected CREATED2 (11), got command %d", cmd)

@@ -2,7 +2,6 @@ package main
 
 import (
 	"errors"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,7 +14,7 @@ import (
 
 // TestLoadFromCacheMiss verifies that loadFromCache returns nil when
 // no cached consensus exists. This confirms the cache-miss path triggers
-// fetchFromAuthorities (which uses a circuit), not an error.
+// fetching (which uses a circuit), not an error.
 func TestLoadFromCacheMiss(t *testing.T) {
 	cache := &directory.Cache{Dir: t.TempDir()}
 	data := loadFromCache(cache)
@@ -124,8 +123,8 @@ func TestLoadFromCacheExpiredConsensus(t *testing.T) {
 
 // TestCacheBootstrapDataSavesKeyCerts verifies that cacheBootstrapData
 // persists key certificates to disk.
-// Note: consensus caching is tested in validateAndParseConsensus and the
-// cache_test.go round-trip tests; this test focuses on key cert persistence.
+// Note: consensus caching is tested in the directory package; this test
+// focuses on key cert persistence.
 func TestCacheBootstrapDataSavesKeyCerts(t *testing.T) {
 	atKeyCertTime(t, func(t *testing.T) {
 		cache := &directory.Cache{Dir: t.TempDir()}
@@ -176,8 +175,8 @@ func realKeyCerts(t *testing.T) []directory.KeyCert {
 func TestFetchFromAuthoritiesBadDocuments(t *testing.T) {
 	cache := &directory.Cache{Dir: t.TempDir()}
 	asked := make(map[string]int)
-	fetch := func(auth *directory.DirAuthority, _ *slog.Logger) (*bootstrapData, error) {
-		asked[auth.Nickname]++
+	fetch := func(server dirServer) (*bootstrapData, error) {
+		asked[server.name]++
 		if len(asked) == 1 {
 			return nil, errors.New("unreachable")
 		}
@@ -186,12 +185,13 @@ func TestFetchFromAuthoritiesBadDocuments(t *testing.T) {
 			keyCerts:      []directory.KeyCert{{IdentityFingerprint: "A", SigningKeyDigest: "B"}},
 		}, nil
 	}
-	if consensus, err := fetchFromAuthorities(fetch, cache, testLogger()); err == nil {
+	servers := directoryAuthorities(testLogger())
+	if consensus, err := fetchNewerConsensus(servers, fetch, verifyConsensus, nil, cache, testLogger()); err == nil {
 		t.Fatalf("accepted an unsigned consensus: %+v", consensus)
 	}
 	for _, auth := range directory.DirAuthorities {
-		if asked[auth.Nickname] != 1 {
-			t.Errorf("%s was asked %d times, want once", auth.Nickname, asked[auth.Nickname])
+		if n := asked["authority "+auth.Nickname]; n != 1 {
+			t.Errorf("%s was asked %d times, want once", auth.Nickname, n)
 		}
 	}
 	if files, err := os.ReadDir(cache.Dir); err != nil || len(files) != 0 {
@@ -219,11 +219,12 @@ func TestBootstrapBadCache(t *testing.T) {
 			t.Fatal("expected a cache hit")
 		}
 
-		consensus, err := bootstrap(cache, testLogger())
-		if err == nil {
-			t.Fatalf("accepted an unsigned consensus: %+v", consensus)
+		cb := &circuitBuilder{logger: testLogger()}
+		err := bootstrap(consensusFromCache(cache), cb, cache)
+		if err == nil || cb.consensus != nil {
+			t.Fatalf("accepted an unsigned consensus: %+v", cb.consensus)
 		}
-		if !strings.Contains(err.Error(), "no directory authority") {
+		if !strings.Contains(err.Error(), "no directory supplied") {
 			t.Fatalf("did not go on to ask the authorities: %v", err)
 		}
 	})
@@ -240,12 +241,14 @@ func microdescTestConsensus(relays int) *directory.Consensus {
 	return consensus
 }
 
+func noServers() []dirServer { return nil }
+
 // TestFetchMissingMicrodescriptorsAsksUntilEnough verifies that an authority
 // that supplies only the relays of its choice does not decide the client's paths.
 func TestFetchMissingMicrodescriptorsAsksUntilEnough(t *testing.T) {
 	consensus := microdescTestConsensus(300)
 	calls := 0
-	fetch := func(_ *directory.DirAuthority, relays []directory.Relay, _ *slog.Logger) error {
+	fetch := func(_ dirServer, relays []directory.Relay) error {
 		calls++
 		supply := 3 // a complete path, and nothing else
 		switch calls {
@@ -259,7 +262,7 @@ func TestFetchMissingMicrodescriptorsAsksUntilEnough(t *testing.T) {
 		}
 		return nil
 	}
-	if err := fetchMissingMicrodescriptors(fetch, consensus, testLogger()); err != nil {
+	if err := fetchMissingMicrodescriptors(fetch, noServers, directoryAuthorities(testLogger()), consensus, testLogger()); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 3 {
@@ -273,7 +276,7 @@ func TestFetchMissingMicrodescriptorsTooFew(t *testing.T) {
 	for _, supply := range []int{0, 3, 150} {
 		consensus := microdescTestConsensus(300)
 		calls := 0
-		fetch := func(_ *directory.DirAuthority, relays []directory.Relay, _ *slog.Logger) error {
+		fetch := func(_ dirServer, relays []directory.Relay) error {
 			calls++
 			if supply == 0 {
 				return errors.New("unreachable")
@@ -283,7 +286,7 @@ func TestFetchMissingMicrodescriptorsTooFew(t *testing.T) {
 			}
 			return nil
 		}
-		if err := fetchMissingMicrodescriptors(fetch, consensus, testLogger()); err == nil {
+		if err := fetchMissingMicrodescriptors(fetch, noServers, directoryAuthorities(testLogger()), consensus, testLogger()); err == nil {
 			t.Errorf("%d of 300 relays: expected an error", supply)
 		}
 		if calls != len(directory.DirAuthorities) {
@@ -299,10 +302,10 @@ func TestFetchMissingMicrodescriptorsAuthoritiesDown(t *testing.T) {
 	for i := range consensus.Relays[:290] {
 		consensus.Relays[i].HasNtorKey, consensus.Relays[i].HasEd25519 = true, true
 	}
-	fetch := func(*directory.DirAuthority, []directory.Relay, *slog.Logger) error {
+	fetch := func(dirServer, []directory.Relay) error {
 		return errors.New("unreachable")
 	}
-	if err := fetchMissingMicrodescriptors(fetch, consensus, testLogger()); err != nil {
+	if err := fetchMissingMicrodescriptors(fetch, noServers, directoryAuthorities(testLogger()), consensus, testLogger()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -506,7 +509,7 @@ func TestFilterUsefulRelaysEmpty(t *testing.T) {
 func TestE2EBootstrapSequence(t *testing.T) {
 	skipIfShort(t)
 
-	// Try each authority with fallback, mirroring fetchFromAuthorities.
+	// Try each authority with fallback, mirroring fetchNewerConsensus.
 	var data *bootstrapData
 	var succeededAuth string
 	for i := range directory.DirAuthorities {

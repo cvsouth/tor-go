@@ -15,6 +15,12 @@ import (
 	"github.com/cvsouth/tor-go/cell"
 )
 
+// circuitQueueLen is how many cells can wait for a circuit to read them. A relay may
+// send 1000 DATA cells before it needs a circuit-level SENDME, which the circuit
+// only sends as it reads. The rest is room for the other cells of its streams. So
+// a relay that keeps to the protocol never fills the queue.
+const circuitQueueLen = 1500
+
 // CircuitReceiver receives raw cells routed to a circuit by the link read loop.
 type CircuitReceiver struct {
 	Cells     chan cell.Cell
@@ -120,8 +126,6 @@ func (l *Link) SetDeadline(t time.Time) error {
 
 // Close closes the underlying TLS connection and stops the read loop.
 func (l *Link) Close() error {
-	// Closing the connection does not wake a read loop that is waiting for
-	// space in a circuit's queue; closing done does.
 	l.destroy()
 	return l.conn.Close()
 }
@@ -131,7 +135,7 @@ func (l *Link) Close() error {
 func (l *Link) RegisterCircuit(circID uint32) (*CircuitReceiver, error) {
 	doneCh := make(chan struct{})
 	cr := &CircuitReceiver{
-		Cells: make(chan cell.Cell, 32),
+		Cells: make(chan cell.Cell, circuitQueueLen),
 		Done:  doneCh,
 		done:  doneCh,
 	}
@@ -186,7 +190,8 @@ func (l *Link) StartReadLoop() {
 	})
 }
 
-// runReadLoop reads cells from the TLS connection and routes them by circuit ID.
+// runReadLoop reads cells from the TLS connection and routes them by circuit ID. It
+// never waits for a circuit, because that would hold up all others on the link.
 func (l *Link) runReadLoop() {
 	defer l.cleanupAllCircuits()
 	defer l.destroy()
@@ -218,10 +223,9 @@ func (l *Link) runReadLoop() {
 
 		select {
 		case cr.Cells <- c:
-		case <-cr.Done:
-			slog.Debug("discarding cell for closed circuit", "circID", fmt.Sprintf("0x%08x", circID), "cmd", cmd)
-		case <-l.done:
-			return
+		default:
+			slog.Warn("closing circuit: relay sent more than the circuit window allows", "circID", fmt.Sprintf("0x%08x", circID))
+			l.UnregisterCircuit(circID)
 		}
 	}
 }
