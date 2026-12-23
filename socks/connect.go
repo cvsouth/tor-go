@@ -1,6 +1,7 @@
 package socks
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -19,23 +20,26 @@ const (
 	retryWindow = 45 * time.Second
 )
 
-// Reasons in a RELAY_END message for which another exit may still be able to
-// make the connection (tor-spec, "Closing streams"). C Tor tries again for the
-// same ones, except for a timeout.
+// Reasons in a RELAY_END message (tor-spec, "Closing streams").
 const (
 	endReasonMisc          = 1
 	endReasonResolveFailed = 2
-	endReasonRefused       = 3 // the exception: an answer of the destination, so the exit works
+	endReasonRefused       = 3
 	endReasonExitPolicy    = 4
+	endReasonDone          = 6
 	endReasonTimeout       = 7
 	endReasonNoRoute       = 8
 	endReasonHibernating   = 9
 	endReasonResourceLimit = 11
+	endReasonConnReset     = 12
 )
 
+var errAppGone = errors.New("the application has closed the connection")
+
 // openStream opens a stream to target. If a circuit turns out not to be up to
-// it, openStream tries others. If it fails, it also returns the SOCKS reply.
-func (s *Server) openStream(req circpool.Request, target string) (*stream.Stream, byte, error) {
+// it, openStream tries others, until ctx is done. If it fails, it also returns the
+// SOCKS reply.
+func (s *Server) openStream(ctx context.Context, req circpool.Request, target string) (*stream.Stream, byte, error) {
 	start := time.Now()
 	var lastErr error
 	var unresolved []*circuit.Circuit // those whose exits could not resolve the name
@@ -48,13 +52,16 @@ func (s *Server) openStream(req circpool.Request, target string) (*stream.Stream
 		}
 	}()
 	for len(req.Avoid) < maxAttempts && time.Since(start) < retryWindow {
+		if ctx.Err() != nil {
+			return nil, replyFailure, errAppGone
+		}
 		circ, err := s.getCircuit(req)
 		if err != nil {
 			if errors.Is(err, circpool.ErrNoExit) {
-				return nil, 0x02, err // Connection not allowed
+				return nil, replyNotAllowed, err
 			}
 			if lastErr == nil {
-				return nil, 0x01, fmt.Errorf("get circuit: %w", err) // General failure
+				return nil, replyFailure, fmt.Errorf("get circuit: %w", err)
 			}
 			lastErr = errors.Join(lastErr, err)
 			break
@@ -67,21 +74,41 @@ func (s *Server) openStream(req circpool.Request, target string) (*stream.Stream
 		if err == nil {
 			resolvable = true
 			s.opened(req, circ)
-			return torStream, 0x00, nil
+			return torStream, replySuccess, nil
 		}
 		req.Avoid = append(req.Avoid, circ)
 		lastErr = err
 		switch reason, _ := endReason(err); reason {
 		case endReasonResolveFailed:
 			unresolved = append(unresolved, circ)
-		case endReasonRefused:
+		case endReasonRefused: // by the destination, so the exit has found it
 			resolvable = true
 		}
 		if !s.shouldRetry(req, circ, err) {
 			break
 		}
 	}
-	return nil, 0x04, fmt.Errorf("stream begin: %w", lastErr) // Host unreachable
+	return nil, failureReply(lastErr), fmt.Errorf("stream begin: %w", lastErr)
+}
+
+// failureReply returns the SOCKS reply for a stream that could not be opened. It is the
+// one of C Tor for each reason that a relay can give.
+func failureReply(err error) byte {
+	reason, ok := endReason(err)
+	if !ok {
+		return replyHostUnreachable
+	}
+	switch reason {
+	case endReasonResolveFailed, endReasonNoRoute:
+		return replyHostUnreachable
+	case endReasonRefused, endReasonDone, endReasonConnReset:
+		return replyRefused
+	case endReasonExitPolicy:
+		return replyNotAllowed
+	case endReasonTimeout:
+		return replyExpired
+	}
+	return replyFailure
 }
 
 func (s *Server) getCircuit(req circpool.Request) (*circuit.Circuit, error) {
@@ -92,7 +119,8 @@ func (s *Server) getCircuit(req circpool.Request) (*circuit.Circuit, error) {
 }
 
 // shouldRetry decides whether a stream that could not be opened on circ should be
-// tried on another circuit, and tells the assigner what is wrong with this one.
+// tried on another circuit, and tells the assigner what is wrong with this one. C Tor
+// tries again for the same reasons, except for a timeout.
 func (s *Server) shouldRetry(req circpool.Request, circ *circuit.Circuit, err error) bool {
 	reason, ended := endReason(err)
 	if !ended {
