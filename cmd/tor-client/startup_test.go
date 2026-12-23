@@ -224,8 +224,8 @@ func TestNotReady(t *testing.T) {
 		}{
 			{"slow clock", slow, false, []string{"clock is slow", clockTime(now), clockTime(slow.validAfter), "check the date", "Trying again in 1m30s"}},
 			{"fast clock", fast, false, []string{"clock seems to be fast", clockTime(now), clockTime(fast.validUntil), "check the date", "Trying again in 1m30s"}},
-			{"no network", other, true, []string{"no network connection", "will start when there is one"}},
-			{"only the network is missing", nil, true, []string{"no network connection", "will start when there is one"}},
+			{"no network", other, true, []string{"no IPv4 network connection", "will start when there is one"}},
+			{"only the network is missing", nil, true, []string{"no IPv4 network connection", "will start when there is one"}},
 			{"other", other, false, []string{other.Error(), "firewall", "clock says " + clockTime(now)[:10], "Trying again in 1m30s"}},
 		} {
 			got := notReady(tc.err, tc.offline, 90*time.Second)

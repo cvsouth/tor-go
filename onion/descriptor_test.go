@@ -31,8 +31,8 @@ func TestParseDescriptorOuter(t *testing.T) {
 		t.Fatalf("ParseDescriptorOuter: %v", err)
 	}
 
-	if d.LifetimeSeconds != 180 {
-		t.Fatalf("lifetime: got %d, want 180", d.LifetimeSeconds)
+	if d.LifetimeSeconds != 180*60 {
+		t.Fatalf("lifetime: got %d s, want 180 minutes", d.LifetimeSeconds)
 	}
 	if d.RevisionCounter != 42 {
 		t.Fatalf("revision: got %d, want 42", d.RevisionCounter)
@@ -67,8 +67,8 @@ func TestParseDescriptorOuterGenuine(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseDescriptorOuter: %v", err)
 	}
-	if d.LifetimeSeconds != 180 || d.RevisionCounter != 19655750 {
-		t.Errorf("lifetime %d, revision %d; want 180, 19655750", d.LifetimeSeconds, d.RevisionCounter)
+	if d.LifetimeSeconds != 180*60 || d.RevisionCounter != 19655750 {
+		t.Errorf("lifetime %d s, revision %d; want 180 minutes, 19655750", d.LifetimeSeconds, d.RevisionCounter)
 	}
 	if len(d.SigningKeyCert) != 140 || len(d.Signature) != ed25519.SignatureSize {
 		t.Errorf("certificate of %d bytes and signature of %d bytes; want 140 and 64", len(d.SigningKeyCert), len(d.Signature))
