@@ -79,12 +79,11 @@ func selectExit(consensus *directory.Consensus, ports ...uint16) (*directory.Rel
 
 // SelectGuard selects a guard relay with Guard+Fast+Running flags, not in the same /16 or family as
 // the exit. It has an Ed25519 identity, without which the link to it could not be authenticated.
+// Each call draws a new guard. A client should use Guards instead, which keeps to the same few.
 func SelectGuard(consensus *directory.Consensus, exit *directory.Relay) (*directory.Relay, error) {
 	var candidates []directory.Relay
 	var weights []int64
 
-	wgg := getWeight(consensus, "Wgg", 10000)
-	wgd := getWeight(consensus, "Wgd", 10000)
 	exitSubnet := subnet16(exit.Address)
 
 	for _, r := range consensus.Relays {
@@ -100,11 +99,7 @@ func SelectGuard(consensus *directory.Consensus, exit *directory.Relay) (*direct
 			continue
 		}
 		candidates = append(candidates, r)
-		w := wgg
-		if r.Flags.Exit {
-			w = wgd
-		}
-		weights = append(weights, r.Bandwidth*w/10000)
+		weights = append(weights, guardWeight(consensus, &r))
 	}
 
 	if len(candidates) == 0 {
@@ -116,6 +111,15 @@ func SelectGuard(consensus *directory.Consensus, exit *directory.Relay) (*direct
 		return nil, err
 	}
 	return &candidates[idx], nil
+}
+
+// guardWeight returns the weight for drawing the relay as a guard.
+func guardWeight(consensus *directory.Consensus, r *directory.Relay) int64 {
+	key := "Wgg"
+	if r.Flags.Exit {
+		key = "Wgd"
+	}
+	return r.Bandwidth * getWeight(consensus, key, 10000) / 10000
 }
 
 // SelectMiddle selects a middle relay with Fast+Running flags, not in same /16 or family as guard or exit.

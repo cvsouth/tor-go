@@ -39,6 +39,7 @@ func main() {
 
 	cache := &directory.Cache{Dir: directory.DefaultCacheDir()}
 	cb := &circuitBuilder{logger: logger}
+	cb.guards.Dir, cb.guards.Logger = cache.Dir, logger // before bootstrap, which may build circuits
 	if err := bootstrap(consensusFromCache(cache), cb, cache); err != nil {
 		fmt.Printf("Bootstrap failed: %v\n", err)
 		os.Exit(1)
@@ -401,6 +402,7 @@ type circuitBuilder struct {
 	consensusMu sync.RWMutex
 	consensus   *directory.Consensus // replaced by refreshConsensus, so read it with currentConsensus
 	logger      *slog.Logger
+	guards      pathselect.Guards
 }
 
 func (cb *circuitBuilder) currentConsensus() *directory.Consensus {
@@ -421,6 +423,9 @@ func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.Bui
 	}
 	for attempt := 0; attempt < 3; attempt++ {
 		built, err := cb.tryBuildCircuit(target)
+		if errors.Is(err, pathselect.ErrNoGuard) {
+			return nil, err // Trying again at once cannot help
+		}
 		if err != nil {
 			cb.logger.Warn("circuit build attempt failed", "attempt", attempt, "error", err)
 			continue
@@ -431,7 +436,7 @@ func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.Bui
 }
 
 func (cb *circuitBuilder) tryBuildCircuit(target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
-	path, err := selectPath(cb.currentConsensus(), target)
+	path, err := cb.selectPath(target)
 	if err != nil {
 		return nil, fmt.Errorf("select path: %w", err)
 	}
@@ -440,6 +445,7 @@ func (cb *circuitBuilder) tryBuildCircuit(target *descriptor.RelayInfo) (*onion.
 	// Connect to guard, and make sure that it is the guard.
 	l, err := link.HandshakeWithPinning(fmt.Sprintf("%s:%d", guard.Address, guard.ORPort), guard.Ed25519ID[:], cb.logger)
 	if err != nil {
+		cb.guards.Failed(guard.Identity)
 		return nil, fmt.Errorf("guard handshake: %w", err)
 	}
 
@@ -448,8 +454,14 @@ func (cb *circuitBuilder) tryBuildCircuit(target *descriptor.RelayInfo) (*onion.
 	guardInfo := relayInfoFromConsensus(guard)
 	c, err := circuit.Create(l, guardInfo, cb.logger)
 	if err != nil {
+		cb.guards.Failed(guard.Identity)
 		_ = l.Close()
 		return nil, fmt.Errorf("circuit create: %w", err)
+	}
+	// Only the first hop says anything about the guard. The other relays can fail too.
+	if !cb.guards.Succeeded(guard.Identity) {
+		_ = l.Close()
+		return nil, errors.New("a guard that was used before may work again")
 	}
 
 	// Extend to middle.
@@ -482,22 +494,13 @@ func (cb *circuitBuilder) tryBuildCircuit(target *descriptor.RelayInfo) (*onion.
 
 // selectPath selects a path that ends at the target, or at a random exit if the
 // target is nil.
-func selectPath(consensus *directory.Consensus, target *descriptor.RelayInfo) (*pathselect.Path, error) {
-	if target == nil {
-		return pathselect.SelectPath(consensus)
+func (cb *circuitBuilder) selectPath(target *descriptor.RelayInfo) (*pathselect.Path, error) {
+	consensus := cb.currentConsensus() // One snapshot, as it may be replaced at any time
+	lastHop, err := selectLastHop(consensus, target)
+	if err != nil {
+		return nil, fmt.Errorf("select exit: %w", err)
 	}
-
-	// Introduction points come from the onion service, so the consensus may not
-	// list the target. What the service says about it is all we have then.
-	lastHop := &directory.Relay{Identity: target.NodeID, Address: target.Address}
-	for i := range consensus.Relays {
-		if consensus.Relays[i].Identity == target.NodeID {
-			lastHop = &consensus.Relays[i]
-			break
-		}
-	}
-
-	guard, err := pathselect.SelectGuard(consensus, lastHop)
+	guard, err := cb.guards.Select(consensus, lastHop)
 	if err != nil {
 		return nil, fmt.Errorf("select guard: %w", err)
 	}
@@ -506,6 +509,20 @@ func selectPath(consensus *directory.Consensus, target *descriptor.RelayInfo) (*
 		return nil, fmt.Errorf("select middle: %w", err)
 	}
 	return &pathselect.Path{Guard: *guard, Middle: *middle, Exit: *lastHop}, nil
+}
+
+func selectLastHop(consensus *directory.Consensus, target *descriptor.RelayInfo) (*directory.Relay, error) {
+	if target == nil {
+		return pathselect.SelectExit(consensus)
+	}
+	for i := range consensus.Relays {
+		if consensus.Relays[i].Identity == target.NodeID {
+			return &consensus.Relays[i], nil
+		}
+	}
+	// Introduction points come from the onion service, so the consensus may not
+	// list the target. What the service says about it is all we have then.
+	return &directory.Relay{Identity: target.NodeID, Address: target.Address}, nil
 }
 
 // multiHandler fans out slog records to multiple handlers.
