@@ -164,9 +164,34 @@ func TestGuardsUseNextWhileFirstFails(t *testing.T) {
 
 		n.works = func([20]byte) bool { return true }
 		time.Sleep(6 * time.Hour)
-		n.mustUse(second) // It is the one that worked last
 		n.mustUse(first)
 	})
+}
+
+// TestGuardsReturnWithFewCircuits checks that a client returns to its first guard even if
+// it makes circuits so rarely that there is never a recent one to show that the network
+// is up. The pool of an idle client replaces its circuits every ten minutes.
+func TestGuardsReturnWithFewCircuits(t *testing.T) {
+	for _, pause := range []time.Duration{networkUpInterval + time.Second, 24 * time.Hour} {
+		synctest.Test(t, func(t *testing.T) {
+			n := newGuardNet(t, 300)
+			first, _ := n.connect(&exit)
+			second := n.sampled()[1]
+			time.Sleep(pause)
+			n.works = func(id [20]byte) bool { return id != first }
+			if id, _ := n.connect(&exit); id != first {
+				t.Fatalf("client connected to %x, want its first guard %x", id[:2], first[:2])
+			}
+			n.mustUse(second)
+
+			n.works = func([20]byte) bool { return true }
+			time.Sleep(pause)
+			n.mustUse(first)
+			if len(n.tried) != 2 {
+				t.Errorf("client connected to %d guards, want 2", len(n.tried))
+			}
+		})
+	}
 }
 
 // TestGuardsResistWalk is about an attacker who makes connections fail until the
