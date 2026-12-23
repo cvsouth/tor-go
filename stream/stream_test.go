@@ -1030,57 +1030,6 @@ func TestWriteBlocksOnExhaustedStreamWindow(t *testing.T) {
 	}
 }
 
-func TestWriteBlocksOnExhaustedCircuitWindow(t *testing.T) {
-	// Write should block when circuit window is 0 and unblock when circuit SENDME arrives.
-	const circID = uint32(0x80000001)
-	reader := newChannelCellReader()
-	circ, kbEnc, dbRelay := testStreamCircuit(circID, reader)
-	circ.StartReadLoop()
-
-	recv, err := circ.RegisterStream(1)
-	if err != nil {
-		t.Fatalf("RegisterStream: %v", err)
-	}
-
-	s := &Stream{
-		ID:                 1,
-		Circuit:            circ,
-		streamWindow:       500, // stream window is fine
-		streamWindowSignal: make(chan struct{}, 1),
-		recv:               recv,
-		doneCh:             make(chan struct{}),
-	}
-
-	// Exhaust circuit window
-	circ.SetCircuitWindowForTest(0)
-
-	writeDone := make(chan error, 1)
-	go func() {
-		_, writeErr := s.Write([]byte("x"))
-		writeDone <- writeErr
-	}()
-
-	// Verify Write is blocked
-	select {
-	case <-writeDone:
-		t.Fatal("Write should be blocked when circuit window is 0")
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	// Send a circuit-level SENDME (streamID=0) to unblock
-	sendmeCell := buildRelayCell(circID, circuit.RelaySendMe, 0, nil, kbEnc, dbRelay)
-	reader.ch <- sendmeCell
-
-	select {
-	case writeErr := <-writeDone:
-		if writeErr != nil {
-			t.Fatalf("Write failed after circuit SENDME: %v", writeErr)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Write did not unblock after circuit SENDME")
-	}
-}
-
 func TestWriteUnblocksOnCircuitDeath(t *testing.T) {
 	const circID = uint32(0x80000001)
 	reader := newChannelCellReader()

@@ -17,7 +17,7 @@ var _ io.ReadWriteCloser = (*Stream)(nil)
 
 const (
 	// EndReasonMisc is the RELAY_END reason that relays give when they have no
-	// better one.
+	// better one, and the only one that clients give (tor-spec §6.3).
 	EndReasonMisc = 1
 
 	relayEndReasonDone = 6
@@ -35,9 +35,6 @@ func (e *EndError) Error() string {
 }
 
 func (e *EndError) Unwrap() error { return io.ErrUnexpectedEOF }
-
-// streamWindowTimeout is how long Write blocks waiting for a SENDME before giving up.
-const streamWindowTimeout = 30 * time.Second
 
 // beginTimeout is how long Begin waits for RELAY_CONNECTED before giving up.
 // It is a variable so that tests can shorten it.
@@ -206,6 +203,8 @@ func (s *Stream) receive(timeout <-chan time.Time, silent <-chan struct{}) (circ
 // Data is split into chunks of up to 498 bytes (MaxRelayDataLen).
 // Respects send-side flow control windows. Blocks when either the stream-level
 // or circuit-level window is exhausted, waiting for SENDMEs from the relay.
+// There is no time limit on that, because the receiver may just be slow. Close
+// ends a Write that is blocked.
 //
 // Once the relay has ended the stream or the circuit is gone, Write returns an error
 // that wraps io.ErrClosedPipe. Data that arrived before that can still be read.
@@ -299,11 +298,8 @@ func (s *Stream) writeErr(err error) error {
 	return err
 }
 
-// waitStreamWindow blocks until streamWindow > 0 or the stream/circuit dies or times out.
+// waitStreamWindow blocks until streamWindow > 0 or the stream/circuit dies.
 func (s *Stream) waitStreamWindow() error {
-	timer := time.NewTimer(streamWindowTimeout)
-	defer timer.Stop()
-
 	for {
 		s.windowMu.Lock()
 		w := s.streamWindow
@@ -319,17 +315,11 @@ func (s *Stream) waitStreamWindow() error {
 		select {
 		case <-s.streamWindowSignal:
 			// Stream window may have been replenished - re-check
-			if !timer.Stop() {
-				<-timer.C
-			}
-			timer.Reset(streamWindowTimeout)
 			continue
 		case <-s.recv.Done:
 			return fmt.Errorf("stream ended while waiting for stream window")
 		case <-s.doneCh:
 			return fmt.Errorf("stream closed while waiting for stream window")
-		case <-timer.C:
-			return fmt.Errorf("timeout waiting for stream window")
 		}
 	}
 }
@@ -424,5 +414,5 @@ func (s *Stream) Close() error {
 	if s.ended() != nil {
 		return nil
 	}
-	return s.Circuit.SendRelay(circuit.RelayEnd, s.ID, []byte{relayEndReasonDone})
+	return s.Circuit.SendRelay(circuit.RelayEnd, s.ID, []byte{EndReasonMisc})
 }
