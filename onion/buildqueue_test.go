@@ -149,6 +149,36 @@ func TestClientLostRendezvousHoldUpNobody(t *testing.T) {
 	})
 }
 
+// TestClientKeepsToGuardLimit checks that a Client asks whether the limits of the guard
+// apply.
+func TestClientKeepsToGuardLimit(t *testing.T) {
+	for _, limited := range []bool{false, true} {
+		testClient(t, 3, func(c *clientTest) {
+			c.SecondLink = func() bool { return limited }
+			var wg sync.WaitGroup
+			start := time.Now()
+			for i := range 20 {
+				wg.Go(func() {
+					conn, err := c.Connect(c.svc.addr, 80, fmt.Sprint(i))
+					if err != nil {
+						t.Errorf("Connect: %v", err)
+						return
+					}
+					_ = conn.Close()
+				})
+			}
+			wg.Wait()
+			var want time.Duration // The simulated network takes no time
+			if limited {
+				want = (20*connectBuilds - buildBurst) * buildInterval
+			}
+			if took := time.Since(start); took != want {
+				t.Errorf("limited: %v: 20 connections took %v, want %v", limited, took, want)
+			}
+		})
+	}
+}
+
 // queueTest has connections build circuits, and notes when each build begins.
 type queueTest struct {
 	*testing.T

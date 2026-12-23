@@ -1,9 +1,13 @@
 package link
 
 import (
+	"crypto/tls"
+	"net"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/cvsouth/tor-go/cell"
 )
 
 // TestMayBeSecond checks when a relay may count another connection next to the current
@@ -69,13 +73,36 @@ func TestMayBeSecondOtherRelay(t *testing.T) {
 		synctest.Wait()
 		other := testRelay
 		other.Identity[0]++
-		_ = n.get(other)
+		inUse := n.get(other)
 		if n.links.MayBeSecond() {
 			t.Error("the lost link was to another relay")
+		}
+		n.links.mu.Lock()
+		n.links.retire(inUse.shared)
+		n.links.mu.Unlock()
+		third := other
+		third.Identity[0]++
+		_ = n.get(third)
+		if n.links.MayBeSecond() {
+			t.Error("the older link that is in use is to another relay")
 		}
 		_ = n.get(testRelay)
 		if !n.links.MayBeSecond() {
 			t.Error("the client is back at the relay that was not told")
 		}
 	})
+}
+
+// TestWriteTimeoutLosesLink checks that the relay counts as not told when a write to it
+// times out. Here is no read loop that could notice the loss.
+func TestWriteTimeoutLosesLink(t *testing.T) {
+	l := dialFakeRelay(t, func(*tls.Conn, *cell.Reader) { <-t.Context().Done() })
+	conn := l.conn.NetConn().(*deadlineConn)
+	conn.timeout = 50 * time.Millisecond
+	_ = conn.Conn.(*net.TCPConn).SetWriteBuffer(4096) // so that it fills up quickly
+	for l.Writer.WriteCell(cell.NewFixedCell(1<<31, cell.CmdRelay)) == nil {
+	}
+	if !l.lost.Load() {
+		t.Error("the relay counts as told that the link has ended")
+	}
 }
