@@ -24,6 +24,8 @@ type Consensus struct {
 	Relays                  []Relay
 	BandwidthWeights        map[string]int64 // Wgg, Wgm, Wmg, Wmm, etc.
 	Params                  map[string]int64 // Network parameters from the "params" line
+
+	signed string // The text that the signatures cover, which a diff to the next consensus is for
 }
 
 // Relay represents a router entry in the consensus.

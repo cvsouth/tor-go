@@ -41,10 +41,12 @@ var errFetchTimeout = errors.New("directory request timed out")
 // maxResponseBytes limits the response body size. The request fails if the
 // directory sends nothing for 20 seconds or takes more than 10 minutes in all.
 func FetchViaBeginDir(circ *circuit.Circuit, urlPath string, maxResponseBytes int) ([]byte, error) {
-	return fetchViaBeginDir(circ, urlPath, maxResponseBytes, time.Now().Add(fetchTimeout))
+	return fetchViaBeginDir(circ, urlPath, heldConsensus{}, maxResponseBytes, time.Now().Add(fetchTimeout))
 }
 
-func fetchViaBeginDir(circ *circuit.Circuit, urlPath string, maxResponseBytes int, deadline time.Time) ([]byte, error) {
+func fetchViaBeginDir(
+	circ *circuit.Circuit, urlPath string, held heldConsensus, maxResponseBytes int, deadline time.Time,
+) ([]byte, error) {
 	if strings.ContainsAny(urlPath, "\r\n") {
 		return nil, fmt.Errorf("invalid URL path: contains CRLF")
 	}
@@ -65,7 +67,7 @@ func fetchViaBeginDir(circ *circuit.Circuit, urlPath string, maxResponseBytes in
 	// urlPath is used verbatim — callers are trusted to provide valid URL paths (no encoding is applied).
 	hops, addr := circ.LastRelay()
 	var body []byte
-	if _, err = s.Write(httpRequest(urlPath, addr, hops > 1)); err == nil || errors.Is(err, io.ErrClosedPipe) {
+	if _, err = s.Write(httpRequest(urlPath, addr, hops > 1, held)); err == nil || errors.Is(err, io.ErrClosedPipe) {
 		// Even if the stream is already over, a response or the reason is waiting to be read.
 		body, err = readHTTPResponse(bufio.NewReader(r), urlPath, maxResponseBytes)
 	} else {
@@ -83,14 +85,24 @@ func fetchViaBeginDir(circ *circuit.Circuit, urlPath string, maxResponseBytes in
 // directory_send_command there), or directories could tell the two apart. That
 // includes no Accept-Encoding if the request is anonymous. The encodings are those
 // of a C Tor without the optional lzma and zstd.
-func httpRequest(urlPath, addr string, anonymous bool) []byte {
-	encodings := "Accept-Encoding: deflate, gzip, identity\r\n"
-	if anonymous {
-		encodings = ""
+func httpRequest(urlPath, addr string, anonymous bool, held heldConsensus) []byte {
+	request := fmt.Appendf(nil, "GET %s HTTP/1.0\r\nHost: %s\r\n", urlPath, strings.TrimSuffix(addr, ":80"))
+	if !held.modifiedSince.IsZero() {
+		request = held.modifiedSince.UTC().AppendFormat(request, "If-Modified-Since: "+http.TimeFormat+"\r\n")
 	}
-	host := strings.TrimSuffix(addr, ":80")
-	return fmt.Appendf(nil, "GET %s HTTP/1.0\r\nHost: %s\r\n%s\r\n", urlPath, host, encodings)
+	if !anonymous {
+		request = append(request, "Accept-Encoding: deflate, gzip, identity\r\n"...)
+	}
+	if held.hash != "" {
+		request = fmt.Appendf(request, "X-Or-Diff-From-Consensus: %s\r\n", held.hash)
+	}
+	return append(request, "\r\n"...)
 }
+
+// statusError is an HTTP status that is not a success.
+type statusError int
+
+func (s statusError) Error() string { return fmt.Sprintf("HTTP %d", int(s)) }
 
 // fetchDirect is FetchViaBeginDir without a circuit: it connects to the directory
 // port at addr. It does not use net/http, whose requests name Go as the client.
@@ -104,7 +116,7 @@ func fetchDirect(addr, urlPath string, maxResponseBytes int) ([]byte, error) {
 	if err := conn.SetDeadline(deadline); err != nil {
 		return nil, err
 	}
-	if _, err := conn.Write(httpRequest(urlPath, addr, false)); err != nil {
+	if _, err := conn.Write(httpRequest(urlPath, addr, false, heldConsensus{})); err != nil {
 		return nil, fmt.Errorf("write HTTP request: %w", err)
 	}
 	return readHTTPResponse(bufio.NewReader(conn), urlPath, maxResponseBytes)
@@ -158,7 +170,7 @@ func readHTTPResponse(r *bufio.Reader, urlPath string, maxResponseBytes int) ([]
 	limited.N = math.MaxInt64 // the body has its own limit below
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, urlPath)
+		return nil, fmt.Errorf("%w from %s", statusError(resp.StatusCode), urlPath)
 	}
 
 	content, err := decompress(resp)

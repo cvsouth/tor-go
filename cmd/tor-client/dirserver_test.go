@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"crypto/sha3"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -101,7 +102,7 @@ func TestFetchNewerConsensus(t *testing.T) {
 			"unasked": hourlyConsensus(current.ValidAfter.Add(time.Hour)),
 		}
 		var asked []string
-		fetch := func(server dirServer) (*bootstrapData, error) {
+		fetch := func(server dirServer, _ *directory.Consensus) (*bootstrapData, error) {
 			asked = append(asked, server.name)
 			if server.name == "unreachable" {
 				return nil, errors.New("unreachable")
@@ -198,6 +199,75 @@ func TestFetchMissingMicrodescriptorsFromCaches(t *testing.T) {
 	}
 }
 
+// TestFetchNewerConsensusTellsWhatItHas verifies that each server is told about the
+// newest consensus that the client has got so far, and that after a diff that does not
+// fit, the next one is asked for the whole consensus.
+func TestFetchNewerConsensusTellsWhatItHas(t *testing.T) {
+	current := hourlyConsensus(time.Now().Add(-6 * time.Hour))
+	newer, newest := hourlyConsensus(time.Now().Add(-5*time.Hour)), hourlyConsensus(time.Now().Add(-time.Hour))
+	answers := []struct {
+		consensus, told *directory.Consensus
+		err             error
+	}{
+		{told: current, err: errors.New("unreachable")},
+		{told: current, err: fmt.Errorf("fetch: %w", directory.ErrBadDiff)},
+		{told: nil, err: errors.New("unreachable")},
+		{told: nil, consensus: newer},
+		{told: newer, err: fmt.Errorf("fetch: %w", directory.ErrBadDiff)},
+		{told: nil, consensus: newest},
+	}
+	servers := make([]dirServer, len(answers))
+	for i := range servers {
+		servers[i].name = strconv.Itoa(i)
+	}
+	asked := 0
+	fetch := func(server dirServer, held *directory.Consensus) (*bootstrapData, error) {
+		answer := answers[asked]
+		if server.name != strconv.Itoa(asked) || held != answer.told {
+			t.Errorf("request %d went to server %s with %+v, want %+v", asked, server.name, held, answer.told)
+		}
+		asked++
+		return &bootstrapData{consensusText: server.name}, answer.err
+	}
+	verify := func(text string, _ []directory.KeyCert) (*directory.Consensus, error) {
+		i, err := strconv.Atoi(text)
+		return answers[i].consensus, err
+	}
+	got, err := fetchNewerConsensus(servers, fetch, verify, current, &directory.Cache{Dir: t.TempDir()}, testLogger())
+	if got != newest || err != nil || asked != len(answers) {
+		t.Errorf("got %+v, %v after %d requests, want the newest after %d", got, err, asked, len(answers))
+	}
+}
+
+// TestFetchDocumentsAppliesDiff verifies that a diff is taken from a directory, and that
+// the result is what a whole download would have been.
+func TestFetchDocumentsAppliesDiff(t *testing.T) {
+	const signed = "network-status-version 3 microdesc\nvalid-after 2025-01-15 12:00:00\ndirectory-signature "
+	const want = "network-status-version 3 microdesc\nvalid-after 2025-01-15 13:00:00\ndirectory-signature C D\nnew\n"
+	held, err := directory.ParseConsensus(signed + "A B\nold\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay := newLoopbackRelay(t)
+	relay.serveDir = func(string) string {
+		return fmt.Sprintf("network-status-diff-version 1\nhash %X %X\n3,$d\n2c\n%s.\n", sha3.Sum256([]byte(signed)),
+			sha3.Sum256([]byte(want)), strings.SplitAfterN(want, "\n", 2)[1])
+	}
+	server := dirServer{oneRequest: true, connect: (&poolBuilder{cb: relay.circuitBuilder()}).Build}
+	verify := func(text string, _ []directory.KeyCert) error {
+		if text != want {
+			t.Errorf("got %q, want %q", text, want)
+		}
+		return nil
+	}
+	if data, err := fetchDocuments(server, held, nil, verify); err != nil || data.consensusText != want {
+		t.Errorf("got %+v, %v", data, err)
+	}
+	if _, err := fetchDocuments(server, &directory.Consensus{}, nil, func(string, []directory.KeyCert) error { return nil }); err != nil {
+		t.Errorf("without a consensus to apply it to, the diff is just text: %v", err)
+	}
+}
+
 // TestFetchDocumentsReusesKeyCerts verifies that key certs are only fetched if the
 // ones at hand do not verify the consensus, and on a circuit of their own only if
 // the server requires that.
@@ -233,7 +303,7 @@ func TestFetchDocumentsReusesKeyCerts(t *testing.T) {
 				return (&poolBuilder{cb: cb}).Build()
 			}}
 			held := []directory.KeyCert{{IdentityFingerprint: "held"}}
-			data, err := fetchDocuments(server, held, func(text string, certs []directory.KeyCert) error {
+			data, err := fetchDocuments(server, nil, held, func(text string, certs []directory.KeyCert) error {
 				if text != "the consensus" || len(certs) != 1 || certs[0].IdentityFingerprint != "held" {
 					t.Errorf("verifies %q with %v", text, certs)
 				}
@@ -339,7 +409,7 @@ func TestSilentAuthorityDoesNotHoldUpFetches(t *testing.T) {
 		consensus.Relays = make([]directory.Relay, 1)
 
 		start := time.Now()
-		fetch := func(server dirServer) (*bootstrapData, error) {
+		fetch := func(server dirServer, _ *directory.Consensus) (*bootstrapData, error) {
 			return &bootstrapData{consensusText: server.name}, nil
 		}
 		verify := func(string, []directory.KeyCert) (*directory.Consensus, error) { return consensus, nil }

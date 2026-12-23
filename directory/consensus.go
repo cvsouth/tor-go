@@ -200,16 +200,15 @@ func parseSignatureBlock(block string) (signatureBlock, bool) {
 // ParseConsensus parses a microdescriptor consensus document. It does not check the
 // signatures (see ValidateSignatures) and ignores everything they do not cover.
 func ParseConsensus(text string) (*Consensus, error) {
-	// Text with no signature at all is parsed whole; ValidateSignatures never accepts it.
-	if signed, ok := signedContent(text); ok {
-		text = signed
-	}
-
 	c := &Consensus{
 		BandwidthWeights: make(map[string]int64),
 		Params:           make(map[string]int64),
 	}
 
+	// Text with no signature at all is parsed whole; ValidateSignatures never accepts it.
+	if signed, ok := signedContent(text); ok {
+		text, c.signed = signed, signed
+	}
 	lines := strings.Split(text, "\n")
 	var currentRelay *Relay
 
