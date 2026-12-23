@@ -192,10 +192,16 @@ func (b *budget) take() bool {
 	return true
 }
 
+// giveBack undoes a take that no circuit was built for.
+func (b *budget) giveBack() {
+	b.left = min(addBurst, b.left+1)
+}
+
 // fetch describes a circuit that is wanted from the pool.
 type fetch struct {
-	extra bool   // on top of the pool's Size
-	port  uint16 // as returned by poolPort
+	extra  bool    // on top of the pool's Size
+	port   uint16  // as returned by poolPort
+	budget *budget // what the circuit was taken from, nil if there is no limit
 }
 
 // NewAssigner creates an Assigner backed by the given pool. It works until the
@@ -441,17 +447,21 @@ func (a *Assigner) makeRoom(req Request, limited bool) (*fetch, error) {
 	if limit := a.pool.config.MaxExtra; a.trim(limit-1) >= limit {
 		return nil, errTooMany
 	}
-	switch {
-	case !limited:
-	case !a.portAllowed(req):
-		if !a.newPorts.take() {
-			return nil, errNewPorts
-		}
-	case !a.otherExits.take():
-		// Exits have answered for this destination, so do not wait for another one.
-		return nil, errors.New("no circuit has an exit that takes this destination, and too many were added for others lately")
+	want := &fetch{extra: true, port: a.pool.poolPort(req.Port)}
+	if !limited {
+		return want, nil
 	}
-	return &fetch{extra: true, port: a.pool.poolPort(req.Port)}, nil
+	var err error
+	if a.portAllowed(req) {
+		// Exits have answered for this destination, so do not wait for another one.
+		want.budget, err = &a.otherExits, errors.New("no circuit has an exit that takes this destination, and too many were added for others lately")
+	} else {
+		want.budget, err = &a.newPorts, errNewPorts
+	}
+	if !want.budget.take() {
+		return nil, err
+	}
+	return want, nil
 }
 
 // trim counts the circuits on top of the pool's Size that have no streams, and those
@@ -504,8 +514,12 @@ func (a *Assigner) fetch(ctx context.Context, req Request, want fetch) (*circuit
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	delete(a.waiting, req.key())
-	a.notify()
+	if err != nil && want.budget != nil {
+		go a.settle(req, want)
+	} else {
+		delete(a.waiting, req.key())
+		a.notify()
+	}
 
 	if err == nil {
 		return a.add(req, entry, want.extra).circ, nil
@@ -524,6 +538,24 @@ func (a *Assigner) fetch(ctx context.Context, req Request, want fetch) (*circuit
 		return nil, errKeepWaiting
 	}
 	return nil, fmt.Errorf("no circuits available: %w", err)
+}
+
+// settle ends a fetch that has a budget after its caller has given up. If a circuit is
+// still built for it, that counts, and is kept for a while in case the application
+// tries again. Without one, as when there is no network, the budget gets back what was
+// taken. The key is marked as waiting until then.
+func (a *Assigner) settle(req Request, want fetch) {
+	entry := a.pool.takeUnclaimed(want.port)
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.waiting, req.key())
+	a.notify()
+	if entry != nil {
+		a.add(req, entry, true)
+	} else {
+		want.budget.giveBack()
+	}
 }
 
 // add takes a circuit from the pool into use for the stream. Caller must hold a.mu.
