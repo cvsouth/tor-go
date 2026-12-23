@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"net/netip"
 )
 
 // RendezvousKeys holds the derived keys for an onion service circuit.
@@ -57,10 +58,10 @@ func BuildINTRODUCE1(authKey []byte, encKey [32]byte, subcredential [32]byte,
 	// Link specifiers (already encoded in EXTEND2 format).
 	plaintext = append(plaintext, rendLinkSpecs...)
 
-	// Pad to 246 bytes (current C-tor behavior, per spec note).
-	if len(plaintext) < 246 {
-		pad := make([]byte, 246-len(plaintext))
-		plaintext = append(plaintext, pad...)
+	// Pad as C Tor does, so that the length of the message does not tell the clients
+	// apart: to 246 bytes, counting the header built below but not X and the MAC.
+	if n := 20 + 1 + 2 + len(authKey) + 1 + len(plaintext); n < 246 {
+		plaintext = append(plaintext, make([]byte, 246-n)...)
 	}
 
 	// Encrypt plaintext with ENC_KEY using AES-256-CTR with zero IV.
@@ -141,7 +142,9 @@ func GenerateRendezvousCookie() ([20]byte, error) {
 
 // BuildRendLinkSpecs encodes link specifiers for a rendezvous point in the
 // format expected by INTRODUCE1 plaintext: NSPEC | (LSTYPE | LSLEN | LSPEC)...
-func BuildRendLinkSpecs(identity [20]byte, address string, orPort uint16, ed25519ID [32]byte) ([]byte, error) {
+// ed25519ID and ipv6 are zero if the relay has none. The order is that of C Tor, as
+// the service sees it.
+func BuildRendLinkSpecs(identity [20]byte, address string, orPort uint16, ed25519ID [32]byte, ipv6 netip.AddrPort) ([]byte, error) {
 	// Parse IPv4 address.
 	ip := net.ParseIP(address)
 	if ip == nil {
@@ -156,12 +159,8 @@ func BuildRendLinkSpecs(identity [20]byte, address string, orPort uint16, ed2551
 
 	specs := make([]byte, 0, 128)
 
-	// NSPEC count: 3 specifiers (TLS-over-TCP IPv4, Legacy identity, Ed25519 identity)
-	nspec := byte(3)
-	if ed25519ID == [32]byte{} {
-		nspec = 2
-	}
-	specs = append(specs, nspec)
+	// NSPEC count: 2 specifiers, and those added below if the relay has them
+	specs = append(specs, 2)
 
 	// LSTYPE 0x00: TLS-over-TCP, IPv4 (6 bytes: 4 IP + 2 port)
 	specs = append(specs, 0x00, 0x06)
@@ -176,8 +175,17 @@ func BuildRendLinkSpecs(identity [20]byte, address string, orPort uint16, ed2551
 
 	// LSTYPE 0x03: Ed25519 identity (32 bytes)
 	if ed25519ID != [32]byte{} {
+		specs[0]++
 		specs = append(specs, 0x03, 0x20)
 		specs = append(specs, ed25519ID[:]...)
+	}
+
+	// LSTYPE 0x01: TLS-over-TCP, IPv6 (18 bytes: 16 IP + 2 port)
+	if ipv6.Addr().Is6() {
+		specs[0]++
+		specs = append(specs, 0x01, 0x12)
+		specs = append(specs, ipv6.Addr().AsSlice()...)
+		specs = binary.BigEndian.AppendUint16(specs, ipv6.Port())
 	}
 
 	return specs, nil

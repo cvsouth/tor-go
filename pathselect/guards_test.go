@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -590,19 +591,26 @@ func TestGuardsMissingMicrodescriptors(t *testing.T) {
 	})
 }
 
+// checkPrivateFile checks that only the owner may use the file. Windows has no
+// such file modes.
+func checkPrivateFile(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 && runtime.GOOS != "windows" {
+		t.Errorf("state file has mode %v, want 0600", info.Mode())
+	}
+}
+
 func TestGuardsStateFile(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newGuardNet(t, 300)
 		n.guards.Dir = filepath.Join(n.guards.Dir, "new")
 		first, _ := n.connect(&exit)
 		path := filepath.Join(n.guards.Dir, "guards.json")
-		info, err := os.Stat(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.Mode().Perm() != 0600 {
-			t.Errorf("state file has mode %v, want 0600", info.Mode())
-		}
+		checkPrivateFile(t, path)
 		if files, _ := os.ReadDir(n.guards.Dir); len(files) != 1 {
 			t.Errorf("state directory has %d files, want only the state file", len(files))
 		}
