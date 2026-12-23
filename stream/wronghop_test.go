@@ -118,25 +118,28 @@ func TestCircuitSendMeFromWrongHopClosesCircuit(t *testing.T) {
 		t.Run(fmt.Sprintf("hop=%d", hop), func(t *testing.T) {
 			n := newFakeNet(t)
 			c, fc := n.buildCircuit(t, 3)
-			c.SetCircuitWindowForTest(500)
 			c.StartReadLoop()
-			payload, err := circuit.SendMeV1(make([]byte, 20))
-			if err != nil {
-				t.Fatal(err)
+			s := begin(t, c)
+			if _, err := s.Write(make([]byte, 100*circuit.MaxRelayDataLen)); err != nil {
+				t.Fatalf("Write: %v", err)
 			}
-			fc.send(hop, circuit.RelaySendMe, 0, payload)
+			var last relayMsg
+			for range 100 {
+				last = fc.next(t, circuit.RelayData)
+			}
+			fc.send(hop, circuit.RelaySendMe, 0, last.sendMe())
 
 			if hop < 2 {
 				waitDone(t, c)
-				if w := c.CircuitWindow(); w != 500 {
-					t.Fatalf("circuit window = %d, want 500", w)
+				if w := c.CircuitWindow(); w != 900 {
+					t.Fatalf("circuit window = %d, want 900", w)
 				}
 				return
 			}
 			deadline := time.Now().Add(5 * time.Second)
-			for c.CircuitWindow() != 600 {
+			for c.CircuitWindow() != 1000 {
 				if time.Now().After(deadline) {
-					t.Fatalf("circuit window = %d, want 600", c.CircuitWindow())
+					t.Fatalf("circuit window = %d, want 1000", c.CircuitWindow())
 				}
 				time.Sleep(time.Millisecond)
 			}
