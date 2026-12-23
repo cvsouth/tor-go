@@ -303,6 +303,7 @@ func relayInfoFromConsensus(relay *directory.Relay) *descriptor.RelayInfo {
 		NtorOnionKey: relay.NtorOnionKey,
 		Address:      relay.Address,
 		ORPort:       relay.ORPort,
+		Ed25519ID:    relay.Ed25519ID,
 	}
 }
 
