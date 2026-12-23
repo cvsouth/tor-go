@@ -3,6 +3,7 @@ package onion
 import (
 	"bufio"
 	"bytes"
+	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -272,6 +273,53 @@ func TestClientSilentCircuit(t *testing.T) {
 		}
 		_ = first.Close()
 		_ = second.Close()
+	})
+}
+
+// TestClientGivesUp checks that a connection whose time is up while it waits for the
+// service's answer does not start anything new, and leaves the circuit to others.
+func TestClientGivesUp(t *testing.T) {
+	const wait = 10 * time.Second // for the answer
+	giveUp := func(c *clientTest) {
+		c.network.build = func(addr string) error {
+			if addr == "" {
+				time.Sleep(connectTimeout - wait)
+			}
+			return nil
+		}
+		c.network.begin = func(n int) uint8 {
+			if n == 1 {
+				return 0
+			}
+			return circuit.RelayConnected
+		}
+		start := time.Now()
+		if _, err := c.Connect(c.svc.addr, 80, ""); err == nil {
+			t.Error("connected although the service did not answer")
+		}
+		if took := time.Since(start); took != connectTimeout {
+			t.Errorf("gave up after %v, want %v", took, connectTimeout)
+		}
+	}
+	t.Run("circuit still in use", func(t *testing.T) {
+		testClient(t, 3, func(c *clientTest) {
+			giveUp(c)
+			_ = c.connect("").Close()
+			c.checkNetwork(1, 1)
+		})
+	})
+	t.Run("circuit dropped by another connection", func(t *testing.T) {
+		testClient(t, 3, func(c *clientTest) {
+			time.AfterFunc(connectTimeout-wait/2, func() {
+				c.mu.Lock()
+				circ := c.services[serviceKey{pubkey: [32]byte(c.svc.identity.Public().(ed25519.PublicKey))}].circuit
+				c.mu.Unlock()
+				c.retire(circ)
+			})
+			giveUp(c)
+			time.Sleep(connectTimeout)
+			c.checkNetwork(1, 1)
+		})
 	})
 }
 

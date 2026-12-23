@@ -114,11 +114,12 @@ func (c *Client) Connect(address string, port uint16, isolation string) (io.Read
 		}
 
 		refused := strings.Contains(err.Error(), "RELAY_END")
-		if !refused {
+		timeUp := ctx.Err() != nil // The service may have had no time to answer
+		if !refused && !timeUp {
 			c.retire(circ) // The circuit is dead, or the service or link is silent
 		}
 		c.release(circ, false)
-		if refused || retried {
+		if refused || timeUp || retried {
 			return nil, fmt.Errorf("stream begin: %w", err)
 		}
 	}
