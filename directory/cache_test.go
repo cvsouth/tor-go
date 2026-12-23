@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -503,5 +504,20 @@ func TestCacheFilePermissions(t *testing.T) {
 	// Windows has no such permissions: a file is protected like its directory.
 	if perm := info.Mode().Perm(); perm != 0600 && runtime.GOOS != "windows" {
 		t.Fatalf("expected 0600 permissions, got %o", perm)
+	}
+}
+
+// TestDefaultCacheDirWithoutHome checks that a client that starts without HOME, as
+// some services do, uses the same directory as otherwise.
+func TestDefaultCacheDirWithoutHome(t *testing.T) {
+	u, err := user.Current()
+	if err != nil || u.HomeDir == "" {
+		t.Skipf("no home directory in the user database (%v)", err)
+	}
+	for _, name := range []string{"HOME", "USERPROFILE", "home"} {
+		t.Setenv(name, "")
+	}
+	if got, want := DefaultCacheDir(), filepath.Join(u.HomeDir, ".daphne", "tor-cache"); got != want {
+		t.Errorf("DefaultCacheDir() = %q, want %q", got, want)
 	}
 }

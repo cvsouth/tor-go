@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"math/rand"
+	"net"
 	"os"
 	"os/signal"
 	"sync"
@@ -28,16 +29,26 @@ import (
 var Version = "dev"
 
 func main() {
-	debugLog := flag.String("debug-log", "", "write a debug log, which includes relay addresses, to `file`")
+	socksAddr := flag.String("socks-addr", "127.0.0.1:9050", "accept SOCKS5 connections at this loopback `address`")
+	debugLog := flag.String("debug-log", "", "write a debug log to `file`. It names your guard and the other relays used, which can show which onion services you visited")
 	flag.Parse()
+
+	// First of all, so that no other program can take the port while the client
+	// starts, and with it what applications want to send through Tor.
+	ln, err := listenLoopback(*socksAddr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cannot accept SOCKS5 connections: %v\n", err)
+		os.Exit(1)
+	}
 
 	logger, logFile := setupLogging(*debugLog)
 	defer func() { _ = logFile.Close() }()
+	slog.SetDefault(logger) // Some messages go to the default logger
 
 	fmt.Printf("=== Daphne Tor Client %s ===\n", Version)
 	fmt.Println()
 
-	cache := &directory.Cache{Dir: directory.DefaultCacheDir()}
+	cache := &directory.Cache{Dir: cacheDir(logger)}
 	cb := &circuitBuilder{logger: logger}
 	cb.guards.Dir, cb.guards.Logger = cache.Dir, logger // before bootstrap, which may build circuits
 	startUp(func() error { return bootstrap(consensusFromCache(cache), cb, cache) }, hasNetwork)
@@ -52,13 +63,29 @@ func main() {
 	pool := circpool.NewPool(&poolBuilder{cb: cb}, circpool.PoolConfig{Size: 3, Logger: logger})
 	assigner := circpool.NewAssigner(pool)
 
-	runSOCKSProxy(pool, assigner, cb, logger)
+	if err := runSOCKSProxy(ln, pool, assigner, cb, logger); err != nil {
+		fmt.Fprintf(os.Stderr, "SOCKS5 server error: %v\n", err)
+		_ = logFile.Close()
+		os.Exit(1)
+	}
+}
+
+// listenLoopback listens at an address that only this computer can reach.
+func listenLoopback(addr string) (net.Listener, error) {
+	tcpAddr, err := net.ResolveTCPAddr("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	if !tcpAddr.IP.IsLoopback() {
+		return nil, fmt.Errorf("%s is not a loopback address", addr)
+	}
+	return net.ListenTCP("tcp", tcpAddr)
 }
 
 // setupLogging logs to stdout and, if debugLog is not empty, in more detail to
 // that file. The returned file is nil if there is none.
 func setupLogging(debugLog string) (*slog.Logger, *os.File) {
-	stdoutHandler := slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})
+	stdoutHandler := slog.NewTextHandler(os.Stdout, logOptions(slog.LevelInfo, hideRelays))
 	if debugLog == "" {
 		return slog.New(stdoutHandler), nil
 	}
@@ -67,7 +94,7 @@ func setupLogging(debugLog string) (*slog.Logger, *os.File) {
 		fmt.Fprintf(os.Stderr, "failed to create log file: %v\n", err)
 		os.Exit(1)
 	}
-	fileHandler := slog.NewJSONHandler(logFile, &slog.HandlerOptions{Level: slog.LevelDebug})
+	fileHandler := slog.NewJSONHandler(logFile, logOptions(slog.LevelDebug, hideOwnAddress))
 	logger := slog.New(&multiHandler{handlers: []slog.Handler{fileHandler, stdoutHandler}})
 	return logger, logFile
 }
@@ -389,12 +416,12 @@ func countNtorKeys(relays []directory.Relay) int {
 	return count
 }
 
-func runSOCKSProxy(pool *circpool.Pool, assigner *circpool.Assigner, cb *circuitBuilder, logger *slog.Logger) {
-	socksAddr := "127.0.0.1:9050"
-	fmt.Printf("\nStarting SOCKS5 proxy on %s...\n", socksAddr)
+// runSOCKSProxy serves the connections that arrive at ln until the client is told to
+// stop, and then returns nil.
+func runSOCKSProxy(ln net.Listener, pool *circpool.Pool, assigner *circpool.Assigner, cb *circuitBuilder, logger *slog.Logger) error {
+	fmt.Printf("\nStarting SOCKS5 proxy on %s...\n", ln.Addr())
 
 	srv := &socks.Server{
-		Addr:     socksAddr,
 		Logger:   logger,
 		Assigner: assigner,
 		OnionHandler: func(onionAddr string, port uint16) (io.ReadWriteCloser, error) {
@@ -404,6 +431,7 @@ func runSOCKSProxy(pool *circpool.Pool, assigner *circpool.Assigner, cb *circuit
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
 	go func() {
 		<-sigCh
@@ -412,10 +440,11 @@ func runSOCKSProxy(pool *circpool.Pool, assigner *circpool.Assigner, cb *circuit
 		pool.Close()
 	}()
 
-	fmt.Println("Ready. Use: curl --socks5-hostname 127.0.0.1:9050 http://example.com")
-	if err := srv.ListenAndServe(); err != nil {
-		fmt.Printf("SOCKS5 server error: %v\n", err)
+	fmt.Printf("Ready. Use: curl --socks5-hostname %s http://example.com\n", ln.Addr())
+	if err := srv.Serve(ln); !errors.Is(err, net.ErrClosed) {
+		return err
 	}
+	return nil
 }
 
 func relayInfoFromConsensus(relay *directory.Relay) *descriptor.RelayInfo {
@@ -519,7 +548,7 @@ func (cb *circuitBuilder) tryBuildCircuit(target *descriptor.RelayInfo) (*onion.
 		return nil, fmt.Errorf("extend to last hop: %w", err)
 	}
 
-	cb.logger.Info("onion circuit built", "circID", fmt.Sprintf("0x%08x", c.ID))
+	cb.logger.Debug("onion circuit built", "circID", fmt.Sprintf("0x%08x", c.ID))
 
 	return &onion.BuiltCircuit{
 		Circuit:    c.Circuit,
