@@ -441,7 +441,7 @@ func (r *rendezvous) establish(logger *slog.Logger) error {
 	if r.cookie, err = GenerateRendezvousCookie(); err != nil {
 		return fmt.Errorf("generate cookie: %w", err)
 	}
-	r.linkSpecs, err = BuildRendLinkSpecs(r.LastHop.NodeID, r.LastHop.Address, r.LastHop.ORPort, r.LastHop.Ed25519ID)
+	r.linkSpecs, err = BuildRendLinkSpecs(r.LastHop.NodeID, r.LastHop.Address, r.LastHop.ORPort, r.LastHop.Ed25519ID, r.LastHop.IPv6)
 	if err != nil {
 		return fmt.Errorf("build rend link specs: %w", err)
 	}
