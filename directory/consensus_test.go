@@ -100,7 +100,7 @@ func TestParseConsensus(t *testing.T) {
 }
 
 func TestParseConsensusV2DirAndParams(t *testing.T) {
-	text := strings.Replace(testConsensus, "Valid HSDir", "V2Dir Valid HSDir", 1)
+	text := strings.Replace(testConsensus, "Valid HSDir", "V2Dir Valid HSDir MiddleOnly", 1)
 	text = strings.Replace(text, "\nr ", "\nparams cc_alg=2 bad=x min_paths_for_circs_pct=80 negative=-1\nr ", 1)
 	c, err := ParseConsensus(text)
 	if err != nil {
@@ -108,6 +108,9 @@ func TestParseConsensusV2DirAndParams(t *testing.T) {
 	}
 	if c.Relays[0].Flags.V2Dir || !c.Relays[1].Flags.V2Dir {
 		t.Errorf("V2Dir = %v, %v; want only the second relay to have it", c.Relays[0].Flags.V2Dir, c.Relays[1].Flags.V2Dir)
+	}
+	if c.Relays[0].Flags.MiddleOnly || !c.Relays[1].Flags.MiddleOnly {
+		t.Errorf("MiddleOnly = %v, %v; want only the second relay to have it", c.Relays[0].Flags.MiddleOnly, c.Relays[1].Flags.MiddleOnly)
 	}
 	want := map[string]int64{"cc_alg": 2, "min_paths_for_circs_pct": 80, "negative": -1}
 	if !reflect.DeepEqual(c.Params, want) {

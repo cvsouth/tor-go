@@ -291,7 +291,7 @@ func TestFailedHandshakeIsShared(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 10 {
 		wg.Go(func() {
-			if _, err := cb.tryBuildCircuit(nil); err == nil {
+			if _, err := cb.tryBuildCircuit(); err == nil {
 				t.Error("built a circuit through a guard that hangs up")
 			}
 		})
@@ -343,7 +343,7 @@ func TestRefusedCircuitKeepsLink(t *testing.T) {
 	ignoreNext.Store(true)
 	refused := make(chan error, 1)
 	go func() {
-		_, err := cb.tryBuildCircuit(nil)
+		_, err := cb.tryBuildCircuit()
 		refused <- err
 	}()
 	waitFor(t, "CREATE2", ignored)
