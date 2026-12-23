@@ -83,7 +83,8 @@ func TestResolve(t *testing.T) {
 func TestResolveSendsNoOnionName(t *testing.T) {
 	c, fc := openCircuit(t)
 	for _, name := range []string{"name.onion", "www.Name.ONION.", "name.onion\x00.example", "a.example\x00", strings.Repeat("a", 600)} {
-		if _, err := stream.Resolve(c, name); err == nil {
+		err := within(t, "Resolve", func() error { _, err := stream.Resolve(c, name); return err })
+		if err == nil {
 			t.Errorf("Resolve(%.20q) succeeded", name)
 		}
 	}
