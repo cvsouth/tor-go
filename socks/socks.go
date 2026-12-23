@@ -7,6 +7,7 @@ package socks
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +32,21 @@ var maxConns = 1024 // Changed by tests
 // lingerTimeout is how long an application gets to close its side after the
 // destination has closed.
 const lingerTimeout = 5 * time.Second
+
+// Replies to a request (RFC 1928, section 6).
+const (
+	replySuccess         = 0x00
+	replyFailure         = 0x01 // general failure
+	replyNotAllowed      = 0x02
+	replyHostUnreachable = 0x04
+	replyRefused         = 0x05
+	replyExpired         = 0x06 // TTL expired; stands for a timeout
+	replyBadCommand      = 0x07
+)
+
+// maxEarlyData is how much an application can send before it has a reply, without the
+// server losing sight of whether it is still there.
+const maxEarlyData = 16 << 10
 
 // OnionHandler is called when a .onion address is requested. It should
 // establish the full onion service connection and return a ReadWriteCloser
@@ -240,23 +257,53 @@ func (s *Server) handleConn(conn net.Conn) {
 
 	if s.Assigner == nil && s.GetCirc == nil {
 		s.Logger.Error("no circuits: the server has neither an Assigner nor GetCirc")
-		sendReply(conn, 0x01) // General failure
+		sendReply(conn, replyFailure)
 		return
 	}
-	torStream, reply, err := s.openStream(req, target)
+	gone, stopWatching := watch(conn)
+	torStream, reply, err := s.openStream(gone, req, target)
+	early := stopWatching()
 	if err != nil {
-		s.Logger.Error("connect failed", "error", err)
+		level := slog.LevelError
+		if errors.Is(err, errAppGone) {
+			level = slog.LevelDebug
+		}
+		s.Logger.Log(context.Background(), level, "connect failed", "error", err)
 		sendReply(conn, reply)
 		return
 	}
 
 	// Send success reply
-	sendReply(conn, 0x00)
+	sendReply(conn, replySuccess)
 
 	// Clear deadline for data relay phase (streams have their own timeouts)
 	_ = conn.SetDeadline(time.Time{})
 
+	if len(early) > 0 {
+		_, _ = torStream.Write(early) // relay finds out if this fails
+	}
 	s.logEnd(relay(conn, torStream))
+}
+
+// watch reads from the connection of an application that waits for its reply, which is
+// how to notice that it has gone. The context is done then. The caller has to call stop
+// before it uses conn again. That returns what the application has sent in the meantime.
+func watch(conn net.Conn) (gone context.Context, stop func() []byte) {
+	gone, cancel := context.WithCancel(context.Background())
+	var early bytes.Buffer
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		_, err := io.CopyN(&early, conn, maxEarlyData)
+		if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+			cancel()
+		}
+	}()
+	return gone, func() []byte {
+		_ = conn.SetReadDeadline(time.Unix(1, 0)) // makes the read return
+		<-stopped
+		return early.Bytes()
+	}
 }
 
 // relay copies data in both directions until one side closes, then passes the
@@ -369,7 +416,7 @@ func (s *Server) readConnect(conn net.Conn) (string, error) {
 		return "", fmt.Errorf("bad version: %d", hdr[0])
 	}
 	if hdr[1] != 0x01 { // CONNECT
-		sendReply(conn, 0x07) // Command not supported
+		sendReply(conn, replyBadCommand)
 		return "", fmt.Errorf("unsupported command: %d", hdr[1])
 	}
 
@@ -413,7 +460,7 @@ func (s *Server) readConnect(conn net.Conn) (string, error) {
 
 	host, err := checkHost(host)
 	if err != nil {
-		sendReply(conn, 0x01) // General failure, as C Tor answers
+		sendReply(conn, replyFailure) // as C Tor answers
 		return "", err
 	}
 
@@ -429,17 +476,17 @@ func (s *Server) handleOnion(conn net.Conn, req circpool.Request) {
 	}
 	if dial == nil {
 		s.Logger.Error("no handler for .onion addresses")
-		sendReply(conn, 0x04) // Host unreachable
+		sendReply(conn, replyHostUnreachable)
 		return
 	}
 	rwc, err := dial(req)
 	if err != nil {
 		s.Logger.Error("onion connect failed", "error", err)
-		sendReply(conn, 0x04) // Host unreachable
+		sendReply(conn, failureReply(err))
 		return
 	}
 
-	sendReply(conn, 0x00)
+	sendReply(conn, replySuccess)
 
 	// Clear deadline for data relay phase
 	_ = conn.SetDeadline(time.Time{})
