@@ -469,18 +469,18 @@ func (cb *circuitBuilder) setConsensus(consensus *directory.Consensus) {
 }
 
 const (
-	// buildAttempts is how many attempts BuildCircuit makes at most. Behind some
-	// guards, more than half of them get no answer.
+	// buildAttempts is how many circuits BuildCircuit has guards create at most.
+	// Behind some guards, more than half of them get no answer when they are extended.
 	buildAttempts = 5
 	// buildFailures is how many failed attempts it gives up after. It is also the
-	// number of attempts if the last relay is given: an onion service may have
-	// chosen that relay, and each attempt shows it one more relay next to it.
+	// limit on circuits if the last relay is given: an onion service may have
+	// chosen that relay, and each circuit shows it one more relay next to it.
 	buildFailures = 3
 )
 
-// defaultSlowAttempt is how long an attempt can take before BuildCircuit starts
-// another one next to it. Most take less than a second, but if a relay does not
-// answer, it takes 30 seconds to fail. The slow one goes on, as the client's
+// defaultSlowAttempt is how long it can take to extend a circuit before BuildCircuit
+// makes another attempt next to it. Most take less than a second, but if a relay does
+// not answer, it takes 30 seconds to fail. The slow one goes on, as the client's
 // connection may be slow.
 const defaultSlowAttempt = 3 * time.Second
 
@@ -488,80 +488,154 @@ func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.Bui
 	if c := cb.currentConsensus(); !c.ReasonablyLive() {
 		return nil, fmt.Errorf("not building circuits: %w", checkClock(c))
 	}
-
-	type result struct {
-		built *onion.BuiltCircuit
-		err   error
+	attempts := circuitAttempts{next: true, left: buildAttempts}
+	if target != nil {
+		attempts.left = buildFailures
 	}
-	results := make(chan result)
+
+	created := make(chan struct{})
+	results := make(chan attemptResult)
 	done := make(chan struct{})
 	defer close(done)
-	attempt := func() {
-		built, err := cb.tryBuildCircuit(target)
-		select {
-		case results <- result{built, err}:
-		case <-done: // another attempt was faster, or it is no use
-			if err == nil {
-				_ = built.LinkCloser.Close()
-			}
-		}
-	}
 
-	slow := time.NewTicker(cmp.Or(cb.slowAttempt, defaultSlowAttempt))
+	slowAttempt := cmp.Or(cb.slowAttempt, defaultSlowAttempt)
+	slow := time.NewTicker(slowAttempt)
 	defer slow.Stop()
-	go attempt()
-	left := buildAttempts - 1
-	if target != nil {
-		left = buildFailures - 1
-	}
-	for running, failed := 1, 0; ; {
+	for {
+		if attempts.start() {
+			go cb.attempt(target, created, results, done)
+		}
 		select {
 		case <-slow.C:
+			attempts.slow()
+		case <-created:
+			attempts.created()
+			slow.Reset(slowAttempt)
 		case r := <-results:
-			running--
 			if r.err == nil {
 				return r.built, nil
 			}
-			if errors.Is(r.err, pathselect.ErrNoGuard) {
-				left = 0 // Trying again at once cannot help
-			} else {
-				failed++
-				cb.logger.Warn("circuit build attempt failed", "attempt", failed, "error", r.err)
+			if !errors.Is(r.err, pathselect.ErrNoGuard) {
+				cb.logger.Warn("circuit build attempt failed", "error", r.err)
 			}
-			if failed == buildFailures {
-				left = 0
-			}
-			if running == 0 && left == 0 {
+			if attempts.failed(r) {
 				return nil, fmt.Errorf("failed to build circuit: %w", r.err)
 			}
-		}
-		if left > 0 {
-			left--
-			running++
-			go attempt()
 		}
 	}
 }
 
-func (cb *circuitBuilder) tryBuildCircuit(target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
+// attemptResult is the outcome of one attempt to build a circuit.
+type attemptResult struct {
+	built   *onion.BuiltCircuit
+	err     error
+	began   time.Time
+	created bool // whether the guard created the circuit
+}
+
+// attempt makes one attempt to build a circuit. It sends to created when the guard has
+// created the circuit, and then its result, unless done is closed.
+func (cb *circuitBuilder) attempt(target *descriptor.RelayInfo, created chan<- struct{}, results chan<- attemptResult, done <-chan struct{}) {
+	r := attemptResult{began: time.Now()}
+	c, path, err := cb.beginCircuit(target)
+	if r.err = err; err == nil {
+		r.created = true
+		select {
+		case created <- struct{}{}:
+		case <-done:
+			_ = c.Close()
+			return
+		}
+		r.built, r.err = cb.extendCircuit(c, path, target)
+	}
+	select {
+	case results <- r:
+	case <-done: // another attempt was faster, or it is no use
+		if r.err == nil {
+			_ = r.built.LinkCloser.Close()
+		}
+	}
+}
+
+// circuitAttempts decides when BuildCircuit makes another attempt.
+//
+// Attempts share the link to the guard, so if that cannot be opened they fail together.
+// Therefore only one at a time waits for a guard to create its circuit. If it fails
+// there, the next one may get another guard.
+type circuitAttempts struct {
+	next    bool // another attempt is wanted
+	waiting bool // one is waiting for its guard
+	running int
+	left    int // circuits that guards may still create; one more may come if it is 0
+
+	guardFailures int
+	failures      int // of circuits that a guard had created
+	lastFailure   time.Time
+}
+
+// start reports whether to make another attempt now.
+func (a *circuitAttempts) start() bool {
+	if !a.next || a.waiting || a.left <= 0 {
+		return false
+	}
+	a.next, a.waiting = false, true
+	a.running++
+	return true
+}
+
+// slow notes that the last circuit to be created is taking long.
+func (a *circuitAttempts) slow() {
+	if !a.waiting {
+		a.next = true
+	}
+}
+
+func (a *circuitAttempts) created() {
+	a.waiting = false
+	a.left--
+}
+
+// failed notes that an attempt has failed, and reports whether to give up.
+func (a *circuitAttempts) failed(r attemptResult) bool {
+	a.running--
+	a.next = true
+	switch {
+	case !r.created:
+		a.waiting = false
+		a.guardFailures++
+	case !r.began.Before(a.lastFailure): // otherwise they may have failed together
+		a.failures++
+		a.lastFailure = time.Now()
+	}
+	if errors.Is(r.err, pathselect.ErrNoGuard) || max(a.guardFailures, a.failures) == buildFailures {
+		a.left = 0 // Trying again at once cannot help
+	}
+	return a.running == 0 && a.left <= 0
+}
+
+// beginCircuit chooses the path of a circuit and has the guard create it. Only this
+// says anything about the guard: the other relays can fail too.
+func (cb *circuitBuilder) beginCircuit(target *descriptor.RelayInfo) (*firstHop, *pathselect.Path, error) {
 	path, err := cb.selectPath(target)
 	if err != nil {
-		return nil, fmt.Errorf("select path: %w", err)
+		return nil, nil, fmt.Errorf("select path: %w", err)
 	}
-	guard, middle := &path.Guard, &path.Middle
-
-	c, err := cb.createFirstHop(guard)
+	c, err := cb.createFirstHop(&path.Guard)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	// Only the first hop says anything about the guard. The other relays can fail too.
-	if !cb.guards.Succeeded(guard.Identity) {
+	if !cb.guards.Succeeded(path.Guard.Identity) {
 		_ = c.Close()
-		return nil, errors.New("a guard that was used before may work again")
+		return nil, nil, errors.New("a guard that was used before may work again")
 	}
+	return c, path, nil
+}
 
+// extendCircuit extends a circuit from beginCircuit to its middle and last relays. It
+// closes the circuit if that fails.
+func (cb *circuitBuilder) extendCircuit(c *firstHop, path *pathselect.Path, target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
 	// Extend to middle.
-	middleInfo := relayInfoFromConsensus(middle)
+	middleInfo := relayInfoFromConsensus(&path.Middle)
 	if err := c.Extend(middleInfo, cb.logger); err != nil {
 		_ = c.Close()
 		return nil, fmt.Errorf("extend to middle: %w", err)

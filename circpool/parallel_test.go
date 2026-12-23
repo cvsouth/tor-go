@@ -155,3 +155,34 @@ func TestClosedPoolStartsNoBuilds(t *testing.T) {
 		}
 	})
 }
+
+// TestExtraCallGetsCircuitIfAnotherTookIts checks that a call for an extra circuit is
+// still served if a plain Get takes the circuit that was built for it, so that more
+// than Size circuits are in use.
+func TestExtraCallGetsCircuitIfAnotherTookIts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		builder := &scriptedBuilder{script: func(int) (time.Duration, error) { return time.Second, nil }}
+		p := NewPool(builder, PoolConfig{Size: 1})
+		defer p.Close()
+		if _, err := p.Get(); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		errs := make(chan error)
+		for _, get := range []func() error{
+			func() error { _, err := p.Get(); return err }, // waits first, so it is the first to wake
+			func() error { _, err := p.getBefore(start.Add(20*time.Second), true); return err },
+		} {
+			go func() { errs <- get() }()
+			synctest.Wait()
+		}
+		for range 2 {
+			if err := <-errs; err != nil {
+				t.Error(err)
+			}
+		}
+		if d := time.Since(start); d > 5*time.Second {
+			t.Errorf("both had their circuits only after %v", d)
+		}
+	})
+}

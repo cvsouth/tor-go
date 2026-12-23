@@ -387,7 +387,7 @@ func (p *Pool) startBuilds() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	need := p.config.Size - len(p.inUse) + p.extraWaiting - len(p.ready) - p.building
+	need := max(p.config.Size-len(p.inUse), 0) + p.extraWaiting - len(p.ready) - p.building
 	need = min(need, maxBuilds-p.building)
 	if need > 0 && p.buildErr != nil {
 		if time.Now().Before(p.retryAt) {

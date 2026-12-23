@@ -12,6 +12,7 @@ import (
 	"github.com/cvsouth/tor-go/circpool"
 	"github.com/cvsouth/tor-go/descriptor"
 	"github.com/cvsouth/tor-go/directory"
+	"github.com/cvsouth/tor-go/onion"
 )
 
 // silentRelay returns a relay that does not answer when the first circuit is extended.
@@ -125,8 +126,8 @@ func (l failureLog) Write(line []byte) (int, error) {
 	return len(line), nil
 }
 
-// TestFailedAttemptsAreLimited checks that failed attempts are not replaced for as
-// long as another one goes on.
+// TestFailedAttemptsAreLimited checks that attempts which fail before a guard has
+// created a circuit are not replaced for as long as another one goes on.
 func TestFailedAttemptsAreLimited(t *testing.T) {
 	relay := newLoopbackRelay(t)
 	cb := relay.circuitBuilder()
@@ -193,4 +194,13 @@ func TestSlowAttemptsAreLimited(t *testing.T) {
 			}
 		})
 	}
+}
+
+// tryBuildCircuit makes a single attempt to build a circuit.
+func (cb *circuitBuilder) tryBuildCircuit(target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
+	c, path, err := cb.beginCircuit(target)
+	if err != nil {
+		return nil, err
+	}
+	return cb.extendCircuit(c, path, target)
 }
