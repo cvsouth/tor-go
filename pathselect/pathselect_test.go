@@ -2,6 +2,7 @@ package pathselect
 
 import (
 	"fmt"
+	"net/netip"
 	"testing"
 
 	"github.com/cvsouth/tor-go/directory"
@@ -107,7 +108,7 @@ func testRelay(id byte, bandwidth int64, flags directory.RelayFlags) directory.R
 // huge is enough bandwidth to always be selected ahead of a relay that has 1.
 const huge = 1 << 40
 
-func TestSelectionExcludesFamily(t *testing.T) {
+func TestSelectionObeysPathConstraints(t *testing.T) {
 	const familyID = "ed25519:AAAA"
 	hexID := func(id byte) string { return fmt.Sprintf("$%02X%038d", id, 0) }
 
@@ -120,6 +121,12 @@ func TestSelectionExcludesFamily(t *testing.T) {
 			a.Family = []string{hexID(a.Identity[0]), hexID(b.Identity[0])}
 			b.Family = []string{hexID(a.Identity[0]), hexID(b.Identity[0])}
 		},
+		"IPv4 network": func(a, b *directory.Relay) {
+			a.Address, b.Address = "192.0.2.1", "192.0.200.1"
+		},
+		"IPv6 network": func(a, b *directory.Relay) {
+			a.IPv6, b.IPv6 = netip.MustParseAddr("2001:db8:1::1"), netip.MustParseAddr("2001:db8:2::1")
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			relative := testRelay(1, huge, directory.RelayFlags{Guard: true})
@@ -130,13 +137,13 @@ func TestSelectionExcludesFamily(t *testing.T) {
 			c := &directory.Consensus{Relays: []directory.Relay{relative, other}}
 
 			if guard, err := SelectGuard(c, &exit); err != nil || guard.Identity != other.Identity {
-				t.Errorf("SelectGuard = %v, %v; want the guard outside the exit's family", guard, err)
+				t.Errorf("SelectGuard = %v, %v; want the guard that is not related to the exit", guard, err)
 			}
 			if middle, err := SelectMiddle(c, &unrelated, &exit); err != nil || middle.Identity != other.Identity {
-				t.Errorf("SelectMiddle = %v, %v; want the relay outside the exit's family", middle, err)
+				t.Errorf("SelectMiddle = %v, %v; want the relay that is not related to the exit", middle, err)
 			}
 			if middle, err := SelectMiddle(c, &exit, &unrelated); err != nil || middle.Identity != other.Identity {
-				t.Errorf("SelectMiddle = %v, %v; want the relay outside the guard's family", middle, err)
+				t.Errorf("SelectMiddle = %v, %v; want the relay that is not related to the guard", middle, err)
 			}
 		})
 	}
@@ -256,12 +263,34 @@ func TestSelectPath(t *testing.T) {
 	}
 }
 
-func TestSubnet16(t *testing.T) {
-	if subnet16("1.2.3.4") != "1.2" {
-		t.Fatalf("subnet16(1.2.3.4) = %q", subnet16("1.2.3.4"))
+func TestSameNetwork(t *testing.T) {
+	relay := func(ipv4, ipv6 string) *directory.Relay {
+		r := &directory.Relay{Address: ipv4}
+		if ipv6 != "" {
+			r.IPv6 = netip.MustParseAddr(ipv6)
+		}
+		return r
 	}
-	if subnet16("1.2.99.100") != "1.2" {
-		t.Fatal("same /16 not detected")
+	for _, tc := range []struct {
+		name string
+		a, b *directory.Relay
+		want bool
+	}{
+		{"same /16", relay("1.2.3.4", ""), relay("1.2.99.100", ""), true},
+		{"other /16", relay("1.2.3.4", ""), relay("1.3.3.4", ""), false},
+		{"same /32", relay("1.2.3.4", "2001:db8:1::1"), relay("5.6.7.8", "2001:db8:ffff::1"), true},
+		{"other /32", relay("1.2.3.4", "2001:db8::1"), relay("5.6.7.8", "2001:db9::1"), false},
+		{"same /16, other /32", relay("1.2.3.4", "2001:db8::1"), relay("1.2.7.8", "2001:db9::1"), true},
+		{"one without IPv6", relay("1.2.3.4", "2001:db8::1"), relay("5.6.7.8", ""), false},
+		{"both without IPv6", relay("1.2.3.4", ""), relay("5.6.7.8", ""), false},
+		{"no address at all", relay("", ""), relay("", ""), false},
+	} {
+		if got := sameNetwork(tc.a, tc.b); got != tc.want {
+			t.Errorf("%s: sameNetwork = %v, want %v", tc.name, got, tc.want)
+		}
+		if got := sameNetwork(tc.b, tc.a); got != tc.want {
+			t.Errorf("%s, reversed: sameNetwork = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 
