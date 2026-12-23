@@ -1,0 +1,506 @@
+package pathselect
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/cvsouth/tor-go/directory"
+)
+
+// These tests run in a synctest bubble, in which sleeping takes no time and
+// advances the clock.
+
+// guardNet is a network of guards for a client that connects to them.
+type guardNet struct {
+	t         *testing.T
+	consensus *directory.Consensus
+	guards    *Guards
+	works     func(id [20]byte) bool // Whether a connection to the guard succeeds
+	timeout   time.Duration          // How long it takes to fail
+	tried     [][20]byte             // Every guard the client connected to, in order of the first time
+}
+
+// exit is the last hop of circuits. It is not in the consensus.
+var exit = directory.Relay{Identity: [20]byte{0xff}, Address: "192.0.2.1"}
+
+func newGuardNet(t *testing.T, relays int) *guardNet {
+	n := &guardNet{
+		t: t, guards: &Guards{Dir: t.TempDir(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
+		works: func([20]byte) bool { return true }, consensus: &directory.Consensus{},
+	}
+	for i := range relays {
+		r := testRelay(0, 1000, directory.RelayFlags{Guard: true})
+		binary.BigEndian.PutUint16(r.Identity[:], uint16(i+1))
+		r.Address = fmt.Sprintf("10.%d.%d.1", i%250, i/250)
+		n.consensus.Relays = append(n.consensus.Relays, r)
+	}
+	n.renewConsensus()
+	return n
+}
+
+func (n *guardNet) renewConsensus() {
+	n.consensus.ValidAfter, n.consensus.ValidUntil = time.Now(), time.Now().Add(3*time.Hour)
+}
+
+// restart makes the client read its guards from the state file again.
+func (n *guardNet) restart() {
+	n.guards = &Guards{Dir: n.guards.Dir, Logger: n.guards.Logger}
+}
+
+// connect makes one connection for a circuit that ends at lastHop. It returns the
+// guard and whether the client uses the circuit. The guard is zero if there is none to try.
+func (n *guardNet) connect(lastHop *directory.Relay) (id [20]byte, used bool) {
+	n.t.Helper()
+	relay, err := n.guards.Select(n.consensus, lastHop)
+	if errors.Is(err, ErrNoGuard) {
+		return id, false
+	}
+	if err != nil {
+		n.t.Fatal(err)
+	}
+	if !slices.Contains(n.tried, relay.Identity) {
+		n.tried = append(n.tried, relay.Identity)
+	}
+	if !n.works(relay.Identity) {
+		time.Sleep(n.timeout)
+		n.guards.Failed(relay.Identity)
+		return relay.Identity, false
+	}
+	return relay.Identity, n.guards.Succeeded(relay.Identity)
+}
+
+// keepConnecting tries until a circuit can be used or the time is up. It tries twice
+// a second, like the circuit pool, or less often to limit the number of attempts.
+func (n *guardNet) keepConnecting(limit time.Duration) (id [20]byte, used bool) {
+	n.t.Helper()
+	pause := max(500*time.Millisecond, limit/1000)
+	for start := time.Now(); time.Since(start) < limit; time.Sleep(pause) {
+		if id, used = n.connect(&exit); used {
+			return id, true
+		}
+	}
+	return id, false
+}
+
+func (n *guardNet) mustUse(want [20]byte) {
+	n.t.Helper()
+	if id, used := n.connect(&exit); !used || id != want {
+		n.t.Fatalf("client connected to %x (used: %v), want %x", id[:2], used, want[:2])
+	}
+}
+
+// sampled returns the guards in order of preference.
+func (n *guardNet) sampled() (ids [][20]byte) {
+	for _, g := range n.guards.sample {
+		ids = append(ids, g.Identity)
+	}
+	return ids
+}
+
+func (n *guardNet) relay(id [20]byte) *directory.Relay {
+	return &n.consensus.Relays[slices.IndexFunc(n.consensus.Relays, func(r directory.Relay) bool { return r.Identity == id })]
+}
+
+func TestGuardsKeepFirstGuard(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newGuardNet(t, 300)
+		first, _ := n.connect(&exit)
+		for range 100 {
+			n.mustUse(first)
+			time.Sleep(time.Minute)
+		}
+		slices.Reverse(n.consensus.Relays)
+		order := n.sampled()
+		n.restart()
+		n.mustUse(first)
+		if !slices.Equal(order, n.sampled()) {
+			t.Error("the order of the guards changed with a restart")
+		}
+		if len(n.tried) != 1 {
+			t.Errorf("client connected to %d guards, want 1", len(n.tried))
+		}
+	})
+}
+
+func TestGuardsUseNextWhileFirstFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newGuardNet(t, 300)
+		first, _ := n.connect(&exit)
+		second := n.sampled()[1]
+		n.works = func(id [20]byte) bool { return id != first }
+
+		attempts := 0
+		for range 24 * 60 {
+			id, used := n.connect(&exit)
+			if id == first {
+				attempts++
+				id, used = n.connect(&exit)
+			}
+			if !used || id != second {
+				t.Fatalf("client connected to %x (used: %v), want the second guard %x", id[:2], used, second[:2])
+			}
+			time.Sleep(time.Minute)
+		}
+		// The delays are random and grow from 30 seconds to at most 6 hours. In a
+		// simulation of 200,000 days there were between 10 and 158 attempts.
+		if attempts < 4 || attempts > 400 {
+			t.Errorf("client tried the first guard %d times in the day that it was down", attempts)
+		}
+
+		n.works = func([20]byte) bool { return true }
+		time.Sleep(6 * time.Hour)
+		n.mustUse(second) // It is the one that worked last
+		n.mustUse(first)
+	})
+}
+
+// TestGuardsResistWalk is about an attacker who makes connections fail until the
+// client reaches a guard of theirs.
+func TestGuardsResistWalk(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newGuardNet(t, 300)
+		n.works = func([20]byte) bool { return false }
+		start := time.Now()
+		for _, tc := range []struct {
+			after time.Duration
+			most  int
+		}{{29 * time.Second, 3}, {time.Minute, 4}, {time.Hour, 9}, {24 * time.Hour, 14}, {30 * 24 * time.Hour, minSample}} {
+			n.keepConnecting(tc.after - time.Since(start))
+			if len(n.tried) > tc.most {
+				t.Errorf("client connected to %d guards within %v, want at most %d", len(n.tried), tc.after, tc.most)
+			}
+			n.renewConsensus()
+		}
+		if len(n.guards.sample) != minSample {
+			t.Errorf("failures made the sample grow to %d guards", len(n.guards.sample))
+		}
+	})
+}
+
+// TestGuardsAfterOutage checks that the client is soon back on its first guard,
+// whenever the network returns, and that it uses no new guard.
+func TestGuardsAfterOutage(t *testing.T) {
+	for _, outage := range []time.Duration{time.Second, 20 * time.Second, 31 * time.Second, 5 * time.Minute, 2 * time.Hour, 3 * 24 * time.Hour} {
+		for i := range 5 {
+			outage := outage + time.Duration(i)*2300*time.Millisecond
+			synctest.Test(t, func(t *testing.T) {
+				n := newGuardNet(t, 50)
+				first, _ := n.connect(&exit)
+				known := n.sampled()[:primaryGuards]
+				time.Sleep(20 * time.Minute)
+
+				n.works = func([20]byte) bool { return false }
+				n.keepConnecting(outage)
+				n.works = func([20]byte) bool { return true }
+				back := time.Now()
+				n.renewConsensus()
+				id, used := n.keepConnecting(time.Minute)
+				if wait := time.Since(back); !used || wait > outageRetry+time.Second {
+					t.Errorf("after %v offline, it took %v to get a circuit", outage, wait)
+				}
+				if !slices.Contains(known, id) {
+					t.Errorf("after %v offline, the client used a new guard", outage)
+				}
+				n.keepConnecting(time.Second)
+				time.Sleep(time.Second)
+				n.mustUse(first)
+			})
+		}
+	}
+}
+
+// TestGuardsReplaceDeadGuards checks that a client whose first guards are all gone
+// gets a new one, but not before it has made sure that they really are.
+func TestGuardsReplaceDeadGuards(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		outage    time.Duration // How long the network was down just before
+		timeout   time.Duration // How long a failing connection takes
+		from, max time.Duration // When the client should use a new guard
+	}{
+		{"connections fail at once", 0, 0, newGuardDelay, 2 * newGuardDelay},
+		{"connections time out", 0, 30 * time.Second, 3*30*time.Second + newGuardDelay, 4 * time.Minute},
+		{"after an outage", 3 * day, 0, 0, 11 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := newGuardNet(t, 300)
+				first, _ := n.connect(&exit)
+				old := n.sampled()[:primaryGuards]
+				time.Sleep(20 * time.Minute)
+				n.works = func([20]byte) bool { return false }
+				n.keepConnecting(tc.outage)
+
+				n.renewConsensus()
+				n.timeout = tc.timeout
+				n.works = func(id [20]byte) bool { return !slices.Contains(old, id) }
+				start := time.Now()
+				id, used := n.keepConnecting(time.Hour)
+				if !used || slices.Contains(old, id) {
+					t.Fatal("client did not find a working guard")
+				}
+				if wait := time.Since(start); wait < tc.from || wait > tc.max {
+					t.Errorf("client used a new guard after %v, want %v to %v", wait, tc.from, tc.max)
+				}
+				if order := n.sampled(); order[0] != first || order[1] != id {
+					t.Error("the new guard should come after the one used before it, and ahead of the unused ones")
+				}
+				for _, g := range n.guards.sample {
+					if slices.Contains(old, [20]byte(g.Identity)) && !g.networkWasUp {
+						t.Errorf("client used a new guard before trying %x again", g.Identity[:2])
+					}
+				}
+
+				n.restart()
+				for range 5 {
+					if again, _ := n.keepConnecting(5 * time.Minute); again != id {
+						t.Errorf("after a restart, client uses %x, want %x", again[:2], id[:2])
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestGuardsObeyPathConstraints(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newGuardNet(t, 300)
+		first, _ := n.connect(&exit)
+		second := n.sampled()[1]
+
+		sameNetwork := exit
+		sameNetwork.Address = n.relay(first).Address
+		n.relay(first).FamilyIDs = []string{"ed25519:x"}
+		sameFamily := exit
+		sameFamily.FamilyIDs = []string{"ed25519:x"}
+		for name, lastHop := range map[string]*directory.Relay{
+			"the guard itself": n.relay(first), "its /16": &sameNetwork, "its family": &sameFamily,
+		} {
+			if id, _ := n.connect(lastHop); id != second {
+				t.Errorf("last hop is %s: client connected to %x, want the second guard %x", name, id[:2], second[:2])
+			}
+		}
+		n.mustUse(first)
+	})
+}
+
+func TestGuardsExpire(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newGuardNet(t, 300)
+		first, _ := n.connect(&exit)
+		start := time.Now()
+		firstSample := n.sampled()
+		for n.sampled()[0] == first && time.Since(start) < 100*day {
+			time.Sleep(12 * time.Hour)
+			n.renewConsensus()
+			n.connect(&exit)
+		}
+		if used := time.Since(start); used < 47*day || used > 61*day {
+			t.Errorf("client replaced a guard that it used after %.0f days, want 48 to 60", used.Hours()/24)
+		}
+		if n.sampled()[0] != firstSample[1] {
+			t.Error("the second guard should have taken over")
+		}
+
+		for time.Since(start) < 121*day {
+			time.Sleep(12 * time.Hour)
+			n.renewConsensus()
+			n.connect(&exit)
+		}
+		for _, g := range n.guards.sample {
+			if g.UsedOn.IsZero() && time.Since(g.SampledOn) > 121*day {
+				t.Error("client kept a guard that it did not use for more than 120 days")
+			}
+		}
+		if len(n.guards.sample) != minSample {
+			t.Errorf("sample has %d guards, want %d", len(n.guards.sample), minSample)
+		}
+	})
+}
+
+func TestGuardsUnlisted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newGuardNet(t, 300)
+		first, _ := n.connect(&exit)
+		second := n.sampled()[1]
+		unlist := func(unlisted bool) {
+			n.relay(first).Flags.Running = !unlisted
+			n.renewConsensus()
+		}
+
+		unlist(true)
+		n.mustUse(second)
+		time.Sleep(15 * day)
+		unlist(true)
+		n.mustUse(second)
+		unlist(false)
+		n.mustUse(first)
+
+		unlist(true)
+		n.mustUse(second)
+		time.Sleep(21 * day)
+
+		// With a wrong clock, the consensus looks expired.
+		n.connect(&exit)
+		if !slices.Contains(n.sampled(), first) {
+			t.Error("client dropped a guard on the word of an expired consensus")
+		}
+		n.renewConsensus()
+		n.mustUse(second)
+		if slices.Contains(n.sampled(), first) {
+			t.Error("client kept a guard that was not listed for 21 days")
+		}
+	})
+}
+
+func TestGuardsSampleSize(t *testing.T) {
+	// With 200 guards, 180 are left when the first sample is gone, and 20% of that is 36.
+	for _, tc := range []struct{ relays, want int }{{1, 1}, {10, 10}, {200, 36}, {2000, maxSample}} {
+		synctest.Test(t, func(t *testing.T) {
+			n := newGuardNet(t, tc.relays)
+			n.connect(&exit)
+			if got, want := len(n.guards.sample), min(tc.want, minSample); got != want {
+				t.Errorf("%d relays: sample has %d guards, want %d", tc.relays, got, want)
+			}
+			// Guards that disappear are replaced, up to the limit.
+			for range 10 {
+				for _, id := range n.sampled() {
+					n.relay(id).Flags.Guard = false
+				}
+				n.connect(&exit)
+			}
+			if got := len(n.guards.sample); got != tc.want {
+				t.Errorf("%d relays: sample grew to %d guards, want %d", tc.relays, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestGuardsMissingMicrodescriptors checks that a directory cannot choose the
+// guards by leaving out the microdescriptors of the others.
+func TestGuardsMissingMicrodescriptors(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newGuardNet(t, 300)
+		first, _ := n.connect(&exit)
+		known := n.sampled()[:primaryGuards]
+		for i := range n.consensus.Relays {
+			r := &n.consensus.Relays[i]
+			if slices.Contains(known, r.Identity) {
+				r.HasNtorKey, r.HasEd25519 = false, false
+			}
+		}
+		if id, used := n.keepConnecting(time.Hour); used {
+			t.Errorf("client used the new guard %x while it had no microdescriptors for its own", id[:2])
+		}
+		n.relay(known[1]).HasNtorKey, n.relay(known[1]).HasEd25519 = true, true
+		n.mustUse(known[1])
+		n.relay(first).HasNtorKey, n.relay(first).HasEd25519 = true, true
+		n.mustUse(first)
+
+		// This one is known to have no identity to check.
+		n.relay(first).HasEd25519 = false
+		n.mustUse(known[1])
+	})
+}
+
+func TestGuardsStateFile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newGuardNet(t, 300)
+		n.guards.Dir = filepath.Join(n.guards.Dir, "new")
+		first, _ := n.connect(&exit)
+		path := filepath.Join(n.guards.Dir, "guards.json")
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0600 {
+			t.Errorf("state file has mode %v, want 0600", info.Mode())
+		}
+		if files, _ := os.ReadDir(n.guards.Dir); len(files) != 1 {
+			t.Errorf("state directory has %d files, want only the state file", len(files))
+		}
+		good, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		entry := fmt.Sprintf(`{"identity":"%x","sampled_on":"2000-01-01T00:00:00Z"}`, first)
+		for name, damaged := range map[string]string{
+			"empty":            "",
+			"truncated":        string(good[:len(good)/2]),
+			"other version":    strings.Replace(string(good), `"version": 1`, `"version": 9`, 1),
+			"null entry":       `{"version":1,"guards":[null]}`,
+			"repeated entry":   `{"version":1,"guards":[` + entry + "," + entry + `]}`,
+			"bad identity":     `{"version":1,"guards":[{"identity":"xyz"}]}`,
+			"too many entries": `{"version":1,"guards":[` + strings.Repeat("null,", maxSample) + `null]}`,
+		} {
+			if err := os.WriteFile(path, []byte(damaged), 0600); err != nil {
+				t.Fatal(err)
+			}
+			n.restart()
+			id, used := n.connect(&exit)
+			if !used || len(n.guards.sample) != minSample {
+				t.Errorf("%s: client has %d guards and used one: %v", name, len(n.guards.sample), used)
+			}
+			ids := n.sampled()
+			slices.SortFunc(ids, func(a, b [20]byte) int { return slices.Compare(a[:], b[:]) })
+			if len(slices.Compact(ids)) != minSample {
+				t.Errorf("%s: client has the same guard twice", name)
+			}
+			n.restart()
+			n.mustUse(id) // The file is usable again
+		}
+
+		// If the file cannot be read, it may still be good and must be left alone.
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		n.restart()
+		if _, used := n.connect(&exit); !used {
+			t.Error("client has no guard when the state file cannot be read")
+		}
+		if info, err := os.Stat(path); err != nil || !info.IsDir() {
+			t.Error("client replaced a state file that it could not read")
+		}
+	})
+}
+
+// TestGuardsClockWasAhead checks that a guard cannot outlive its time because the
+// clock was wrong when it was added.
+func TestGuardsClockWasAhead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newGuardNet(t, 300)
+		first, _ := n.connect(&exit)
+		n.guards.sample[0].UsedOn = time.Now().Add(1000 * day)
+		n.mustUse(first)
+		time.Sleep(61 * day)
+		n.renewConsensus()
+		if id, _ := n.connect(&exit); id == first {
+			t.Error("client still uses the guard after 61 days")
+		}
+	})
+}
+
+func TestGuardsWithoutDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	n := newGuardNet(t, 30)
+	n.guards = &Guards{}
+	first, _ := n.connect(&exit)
+	n.mustUse(first)
+	if files, _ := os.ReadDir("."); len(files) != 0 {
+		t.Error("client wrote a file without being given a directory")
+	}
+}

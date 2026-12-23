@@ -1,0 +1,530 @@
+package pathselect
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/big"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/cvsouth/tor-go/directory"
+)
+
+// The values that guard-spec suggests, unless noted.
+const (
+	primaryGuards    = 3  // N_PRIMARY_GUARDS
+	minSample        = 20 // MIN_FILTERED_SAMPLE
+	maxSample        = 60 // MAX_SAMPLE_SIZE
+	maxSamplePercent = 20 // MAX_SAMPLE_THRESHOLD, of all guards
+	day              = 24 * time.Hour
+	sampledLifetime  = 120 * day // GUARD_LIFETIME
+	usedLifetime     = 60 * day  // GUARD_CONFIRMED_MIN_LIFETIME
+	unlistedLimit    = 20 * day  // REMOVE_UNLISTED_GUARDS_AFTER
+
+	// A guard that worked this recently shows that the network is up, so the
+	// failure of another guard is its own (INTERNET_LIKELY_DOWN_INTERVAL).
+	networkUpInterval = 10 * time.Minute
+	// How often to retry the known guards while nothing shows that the network is
+	// up. This is not in the spec. It lets the client recover soon after an outage.
+	outageRetry = 10 * time.Second
+	// How long the guards ahead must have been failing before the client contacts
+	// a guard it has not used. Doubles for each such guard. The spec has no delay.
+	newGuardDelay = 30 * time.Second
+)
+
+// ErrNoGuard means that every guard that suits the circuit has failed recently, and
+// that it is too early to try one of them again or to turn to a new one.
+var ErrNoGuard = errors.New("no entry guard to try yet")
+
+// Guards chooses the first hop of circuits. That relay sees the client's address,
+// so a client that keeps drawing new ones soon connects to a hostile one. Guards
+// keeps to the same few instead, in a fixed order and across restarts. It is a
+// reduced version of https://spec.torproject.org/guard-spec/index.html.
+//
+// The client is meant to use the first guard that works. It knows the first three
+// guards and those it has used before, and tries them freely. Only while all of them
+// fail does it turn to new guards, ever more slowly. Otherwise anyone able to make
+// connections fail could walk the client through guards until it reaches theirs.
+//
+// The zero value is ready for use and keeps its guards in memory only.
+type Guards struct {
+	Dir    string       // Directory for the state file; empty for none
+	Logger *slog.Logger // slog.Default() if nil
+
+	mu      sync.Mutex
+	loaded  bool
+	unsaved bool
+	sample  []*guard // In order of preference: used guards first, then as sampled
+}
+
+// guard is a sampled guard. The exported fields are kept in the state file. Their
+// dates are moved back at random, so that nobody can tell when a guard will expire
+// from seeing when the client started to use it.
+type guard struct {
+	Identity      relayID   `json:"identity"`
+	SampledOn     time.Time `json:"sampled_on"`
+	UsedOn        time.Time `json:"used_on,omitzero"`        // First used; zero if never
+	UnlistedSince time.Time `json:"unlisted_since,omitzero"` // Zero if listed
+
+	relay        *directory.Relay // In the current consensus; nil if not listed as a guard
+	workedAt     time.Time        // Last success; zero if it failed since
+	failingSince time.Time        // First failure since it last worked; zero if none
+	failedAt     time.Time        // Last failure
+	retryDelay   time.Duration    // Wait after failedAt
+	networkWasUp bool             // Whether another guard worked around the last failure
+}
+
+// relayID is an RSA identity, written in hex.
+type relayID [20]byte
+
+func (id relayID) MarshalText() ([]byte, error) {
+	return hex.AppendEncode(nil, id[:]), nil
+}
+
+func (id *relayID) UnmarshalText(text []byte) error {
+	if len(text) != hex.EncodedLen(len(id)) {
+		return fmt.Errorf("relay identity has %d digits", len(text))
+	}
+	_, err := hex.Decode(id[:], text)
+	return err
+}
+
+// Select returns the guard for a new circuit that ends at lastHop. Report the
+// outcome of connecting to it with Failed or Succeeded. The error is ErrNoGuard if
+// there is no guard to try at this time.
+func (s *Guards) Select(consensus *directory.Consensus, lastHop *directory.Relay) (*directory.Relay, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if err := s.update(consensus, now); err != nil {
+		return nil, err
+	}
+
+	lastWorked := s.lastWorked(now)
+	var selected *guard
+	for _, g := range s.candidates(lastHop, now) {
+		if !s.due(g, lastWorked, now) {
+			continue
+		}
+		if !lastWorked.IsZero() {
+			selected = g
+			break
+		}
+		// Take turns while nothing works. Always starting with the first guard would
+		// leave no time for the others if connecting to it takes long to fail.
+		if selected == nil || g.failedAt.Before(selected.failedAt) {
+			selected = g
+		}
+	}
+	if selected == nil {
+		return nil, ErrNoGuard
+	}
+	relay := *selected.relay
+	return &relay, nil
+}
+
+// candidates returns the guards that suit a circuit to lastHop and that the client
+// may contact now, in order of preference.
+func (s *Guards) candidates(lastHop *directory.Relay, now time.Time) []*guard {
+	var candidates []*guard
+	var lastFailing time.Time // When the last of the guards ahead began to fail
+	newGuards := true
+	delay := newGuardDelay
+	for _, g := range s.sample {
+		if g.relay == nil {
+			continue
+		}
+		known := s.known(g)
+		if !g.relay.HasNtorKey {
+			// Its microdescriptor is missing. If the client knows the guard, that is
+			// no reason to turn to a new one.
+			newGuards = newGuards && !known
+			continue
+		}
+		if conflict(g.relay, lastHop) {
+			continue
+		}
+		if !known {
+			if !newGuards || now.Sub(lastFailing) < delay {
+				break
+			}
+			delay *= 2
+		}
+		candidates = append(candidates, g)
+		if g.failingSince.After(lastFailing) {
+			lastFailing = g.failingSince
+		}
+	}
+	return candidates
+}
+
+// Failed reports that a connection to the guard could not be made, or that it did
+// not create a circuit.
+func (s *Guards) Failed(identity [20]byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g := s.find(identity)
+	if g == nil {
+		return
+	}
+	now := time.Now()
+	g.workedAt = time.Time{}
+	g.failedAt = now
+	if g.failingSince.IsZero() {
+		g.failingSince = now
+	}
+	g.networkWasUp = !s.lastWorked(now).IsZero()
+	// During an outage, failures say nothing about the guard and must not add up.
+	if g.networkWasUp || g.retryDelay == 0 {
+		g.retryDelay = nextDelay(g.retryDelay, s.known(g))
+	}
+}
+
+// Succeeded reports that the guard created a circuit. If it returns false, close
+// that circuit and select a guard again: a guard that the client would rather use
+// may only have failed because the network was down.
+func (s *Guards) Succeeded(identity [20]byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g := s.find(identity)
+	if g == nil {
+		return true
+	}
+	now := time.Now()
+	g.workedAt = now
+	g.failingSince, g.failedAt, g.retryDelay = time.Time{}, time.Time{}, 0
+
+	retry := false
+	for _, ahead := range s.sample[:slices.Index(s.sample, g)] {
+		if s.known(ahead) && ahead.retryDelay > 0 && !ahead.networkWasUp {
+			ahead.retryDelay = 0
+			retry = true
+		}
+	}
+	if retry && !s.known(g) {
+		return false
+	}
+
+	if g.UsedOn.IsZero() {
+		// Move it behind the guards that were used before it.
+		unused := slices.IndexFunc(s.sample, func(other *guard) bool { return other.UsedOn.IsZero() })
+		i := slices.Index(s.sample, g)
+		s.sample = slices.Insert(slices.Delete(s.sample, i, i+1), unused, g)
+		g.UsedOn = randomPast(now, sampledLifetime/10)
+		s.unsaved = true
+		s.save()
+	}
+	return true
+}
+
+func (s *Guards) find(identity [20]byte) *guard {
+	i := slices.IndexFunc(s.sample, func(g *guard) bool { return g.Identity == identity })
+	if i < 0 {
+		return nil
+	}
+	return s.sample[i]
+}
+
+// known reports whether the client may contact the guard at any time: it has used
+// it before, or it is one of the first listed guards.
+func (s *Guards) known(g *guard) bool {
+	if g.relay == nil {
+		return false
+	}
+	if !g.UsedOn.IsZero() {
+		return true
+	}
+	primary := 0
+	for _, other := range s.sample {
+		if other.relay == nil {
+			continue
+		}
+		if primary++; primary > primaryGuards {
+			return false
+		}
+		if other == g {
+			return true
+		}
+	}
+	return false
+}
+
+// lastWorked returns when a guard that has not failed since last worked. It returns
+// zero if that is too long ago to show that the network is up.
+func (s *Guards) lastWorked(now time.Time) time.Time {
+	var last time.Time
+	for _, g := range s.sample {
+		if g.workedAt.After(last) {
+			last = g.workedAt
+		}
+	}
+	if now.Sub(last) >= networkUpInterval {
+		return time.Time{}
+	}
+	return last
+}
+
+// due reports whether it is time to try the guard. If the guard did not fail, it is.
+func (s *Guards) due(g *guard, lastWorked, now time.Time) bool {
+	if g.failedAt.IsZero() {
+		return true
+	}
+	delay := g.retryDelay
+	if !lastWorked.IsZero() {
+		// Failing can take longer than the delay. Use a guard that works before
+		// trying this one again.
+		return now.Sub(g.failedAt) >= delay && !lastWorked.Before(g.failedAt)
+	}
+	if s.known(g) {
+		delay = min(delay, outageRetry)
+	}
+	return now.Sub(g.failedAt) >= delay
+}
+
+// nextDelay returns how long to wait for the next retry, using the "decorrelated
+// jitter" algorithm of dir-spec with the values of guard-spec.
+func nextDelay(last time.Duration, known bool) time.Duration {
+	base, limit := 10*time.Minute, 36*time.Hour // GUARDS_RETRY_SCHED
+	if known {
+		base, limit = 30*time.Second, 6*time.Hour // PRIMARY_GUARDS_RETRY_SCHED
+	}
+	return min(base+randomDuration(3*last-base), limit)
+}
+
+// update applies the consensus to the sample: it notes which guards are listed,
+// drops those that are too old, and adds new ones if few are left.
+func (s *Guards) update(consensus *directory.Consensus, now time.Time) error {
+	s.load()
+
+	listed := make(map[relayID]*directory.Relay)
+	for i := range consensus.Relays {
+		if r := &consensus.Relays[i]; canBeGuard(r) {
+			listed[r.Identity] = r
+		}
+	}
+	for _, g := range s.sample {
+		g.relay = listed[g.Identity]
+	}
+	// An outdated consensus, or a wrong clock, must not make the client drop guards.
+	if !now.Before(consensus.ValidAfter) && now.Before(consensus.ValidUntil) {
+		s.dropOld(now)
+	}
+	if err := s.fill(consensus, listed, now); err != nil {
+		return err
+	}
+	s.save()
+	return nil
+}
+
+// canBeGuard reports whether the consensus lists the relay as a guard, and it is
+// not known to lack the Ed25519 identity that authenticates the link to it.
+func canBeGuard(r *directory.Relay) bool {
+	return r.Flags.Guard && r.Flags.Fast && r.Flags.Running && r.Flags.Valid && (r.HasEd25519 || !r.HasNtorKey)
+}
+
+func (s *Guards) dropOld(now time.Time) {
+	for _, g := range s.sample {
+		// The clock may have been ahead when a date was set.
+		for _, date := range []*time.Time{&g.SampledOn, &g.UsedOn, &g.UnlistedSince} {
+			if date.After(now) {
+				*date = now.UTC()
+				s.unsaved = true
+			}
+		}
+		if g.relay != nil && !g.UnlistedSince.IsZero() {
+			g.UnlistedSince = time.Time{}
+			s.unsaved = true
+		}
+		if g.relay == nil && g.UnlistedSince.IsZero() {
+			g.UnlistedSince = randomPast(now, unlistedLimit/5)
+			s.unsaved = true
+		}
+	}
+
+	kept := slices.DeleteFunc(s.sample, func(g *guard) bool {
+		if !g.UnlistedSince.IsZero() && now.Sub(g.UnlistedSince) > unlistedLimit {
+			return true
+		}
+		if !g.UsedOn.IsZero() {
+			return now.Sub(g.UsedOn) > usedLifetime
+		}
+		return now.Sub(g.SampledOn) > sampledLifetime
+	})
+	if len(kept) < len(s.sample) {
+		s.unsaved = true
+	}
+	s.sample = kept
+}
+
+// fill adds guards to the sample until enough of its guards are listed. Unlike in
+// the spec, guards that fail count as well, so failures never add new guards.
+func (s *Guards) fill(consensus *directory.Consensus, listed map[relayID]*directory.Relay, now time.Time) error {
+	missing := minSample
+	for _, g := range s.sample {
+		if g.relay != nil {
+			missing--
+		}
+	}
+	limit := max(minSample, min(maxSample, len(listed)*maxSamplePercent/100))
+	missing = min(missing, limit-len(s.sample), len(listed))
+	if missing <= 0 {
+		return nil
+	}
+
+	var candidates []*directory.Relay
+	var weights []int64
+	for i := range consensus.Relays {
+		r := &consensus.Relays[i]
+		if canBeGuard(r) && s.find(r.Identity) == nil {
+			candidates = append(candidates, r)
+			weights = append(weights, guardWeight(consensus, r))
+		}
+	}
+	for ; missing > 0 && len(candidates) > 0; missing-- {
+		i, err := weightedRandom(weights)
+		if err != nil {
+			return err
+		}
+		s.sample = append(s.sample, &guard{
+			Identity:  candidates[i].Identity,
+			SampledOn: randomPast(now, sampledLifetime/10),
+			relay:     candidates[i],
+		})
+		s.unsaved = true
+		candidates = slices.Delete(candidates, i, i+1)
+		weights = slices.Delete(weights, i, i+1)
+	}
+	return nil
+}
+
+// conflict reports whether two relays must not be on the same path.
+func conflict(a, b *directory.Relay) bool {
+	return a.Identity == b.Identity || subnet16(a.Address) == subnet16(b.Address) || a.SameFamily(b)
+}
+
+// randomPast returns a random time up to limit before now.
+func randomPast(now time.Time, limit time.Duration) time.Time {
+	return now.Add(-randomDuration(limit)).UTC().Truncate(time.Second)
+}
+
+// randomDuration returns a random duration below limit, or 0 if limit is not positive.
+func randomDuration(limit time.Duration) time.Duration {
+	if limit <= 0 {
+		return 0
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(limit)))
+	if err != nil {
+		return 0 // crypto/rand does not fail on supported systems
+	}
+	return time.Duration(n.Int64())
+}
+
+// guardState is the format of the state file.
+type guardState struct {
+	Version int      `json:"version"`
+	Guards  []*guard `json:"guards"`
+}
+
+const guardStateVersion = 1
+
+func (s *Guards) path() string { return filepath.Join(s.Dir, "guards.json") }
+
+func (s *Guards) logger() *slog.Logger {
+	if s.Logger == nil {
+		return slog.Default()
+	}
+	return s.Logger
+}
+
+// load reads the state file, once.
+func (s *Guards) load() {
+	if s.loaded || s.Dir == "" {
+		return
+	}
+	s.loaded = true
+	data, err := os.ReadFile(s.path())
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		// The guards in it may still be good, so do not replace it.
+		s.logger().Warn("cannot read entry guards, using new ones until the next start", "error", err)
+		s.Dir = ""
+		return
+	}
+	if s.sample, err = parseGuardState(data); err != nil {
+		s.logger().Warn("entry guard file is damaged, choosing new guards", "file", s.path(), "error", err)
+	}
+}
+
+func parseGuardState(data []byte) ([]*guard, error) {
+	var state guardState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return nil, err
+	}
+	if state.Version != guardStateVersion {
+		return nil, fmt.Errorf("unknown version %d", state.Version)
+	}
+	if len(state.Guards) > maxSample {
+		return nil, fmt.Errorf("it lists %d guards", len(state.Guards))
+	}
+	seen := make(map[relayID]bool)
+	for _, g := range state.Guards {
+		if g == nil || seen[g.Identity] {
+			return nil, errors.New("empty or repeated entry")
+		}
+		seen[g.Identity] = true
+	}
+	return state.Guards, nil
+}
+
+// save writes the state file if the sample has changed. If that fails, the next
+// call tries again.
+func (s *Guards) save() {
+	if !s.unsaved || s.Dir == "" {
+		return
+	}
+	if err := s.write(); err != nil {
+		s.logger().Warn("cannot save entry guards", "error", err)
+		return
+	}
+	s.unsaved = false
+}
+
+// write replaces the state file in one step, so that a crash leaves the old or the
+// new one.
+func (s *Guards) write() error {
+	data, err := json.MarshalIndent(guardState{Version: guardStateVersion, Guards: s.sample}, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(s.Dir, 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(s.Dir, "guards-*.tmp") // mode 0600
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), s.path())
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+		return fmt.Errorf("write %s: %w", s.path(), err)
+	}
+	return nil
+}
