@@ -78,6 +78,19 @@ func TestStartUpWaitsForNetwork(t *testing.T) {
 	})
 }
 
+// TestStartUpWithCacheButNoNetwork verifies that a client that has all it needs in
+// its cache still waits for a network connection.
+func TestStartUpWithCacheButNoNetwork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const up = 42 * time.Second
+		start := time.Now()
+		made := attempts(0, func() bool { return time.Since(start) >= up })
+		if took := time.Since(start); took < up || took > up+changeCheckInterval || len(made) != 2 {
+			t.Errorf("started after %v and %d attempts, want 2 attempts and just over %v", took, len(made), up)
+		}
+	})
+}
+
 // setClockAt makes the clock differ from the time by the given amount from the
 // given moment on.
 func setClockAt(t *testing.T, at time.Time, by time.Duration) {
@@ -202,6 +215,7 @@ func TestNotReady(t *testing.T) {
 			{"slow clock", slow, false, []string{"clock is slow", clockTime(now), clockTime(slow.validAfter), "check the date", "Trying again in 1m30s"}},
 			{"fast clock", fast, false, []string{"clock seems to be fast", clockTime(now), clockTime(fast.validUntil), "check the date", "Trying again in 1m30s"}},
 			{"no network", other, true, []string{"no network connection", "will start when there is one"}},
+			{"only the network is missing", nil, true, []string{"no network connection", "will start when there is one"}},
 			{"other", other, false, []string{other.Error(), "firewall", "clock says " + clockTime(now)[:10], "Trying again in 1m30s"}},
 		} {
 			got := notReady(tc.err, tc.offline, 90*time.Second)
@@ -214,15 +228,11 @@ func TestNotReady(t *testing.T) {
 	})
 }
 
-func TestHasNetwork(t *testing.T) {
-	saved := directory.DirAuthorities
-	defer func() { directory.DirAuthorities = saved }()
-	directory.DirAuthorities = []directory.DirAuthority{{Address: "not an address"}}
-	if hasNetwork() {
+func TestHasRoute(t *testing.T) {
+	if hasRoute([]string{"not an address"}) {
 		t.Error("found a route to an address that does not exist")
 	}
-	directory.DirAuthorities = append(directory.DirAuthorities, directory.DirAuthority{Address: "127.0.0.1", ORPort: 9})
-	if !hasNetwork() {
+	if !hasRoute([]string{"not an address", "127.0.0.1:9"}) {
 		t.Error("found no route to this computer")
 	}
 }
