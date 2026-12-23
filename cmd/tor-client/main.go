@@ -598,6 +598,7 @@ func (cb *circuitBuilder) currentConsensus() *directory.Consensus {
 }
 
 func (cb *circuitBuilder) setConsensus(consensus *directory.Consensus) {
+	cb.links.SetParams(consensus.Params)
 	cb.consensusMu.Lock()
 	defer cb.consensusMu.Unlock()
 	cb.consensus = consensus
