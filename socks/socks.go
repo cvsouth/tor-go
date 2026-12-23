@@ -256,12 +256,13 @@ func (s *Server) handleConn(conn net.Conn) {
 	// Clear deadline for data relay phase (streams have their own timeouts)
 	_ = conn.SetDeadline(time.Time{})
 
-	relay(conn, torStream)
+	s.logEnd(relay(conn, torStream))
 }
 
 // relay copies data in both directions until one side closes, then passes the
-// close on to the other. It closes remote; the caller closes conn.
-func relay(conn net.Conn, remote io.ReadWriteCloser) {
+// close on to the other. It closes remote; the caller closes conn. The error is what
+// reading from remote ended with, or nil at the end of the data.
+func relay(conn net.Conn, remote io.ReadWriteCloser) error {
 	closeRemote := sync.OnceFunc(func() { _ = remote.Close() })
 
 	go func() {
@@ -293,6 +294,17 @@ func relay(conn net.Conn, remote io.ReadWriteCloser) {
 		_ = c.CloseWrite()
 		_ = conn.SetReadDeadline(time.Now().Add(lingerTimeout))
 		_, _ = io.Copy(io.Discard, conn)
+	}
+	if fromRemote.err == io.EOF {
+		return nil
+	}
+	return fromRemote.err
+}
+
+// logEnd logs why a stream ended, if data may be missing.
+func (s *Server) logEnd(err error) {
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		s.Logger.Debug("stream ended early", "error", err)
 	}
 }
 
@@ -432,7 +444,7 @@ func (s *Server) handleOnion(conn net.Conn, req circpool.Request) {
 	// Clear deadline for data relay phase
 	_ = conn.SetDeadline(time.Time{})
 
-	relay(conn, rwc)
+	s.logEnd(relay(conn, rwc))
 }
 
 func splitHostPort(target string) (string, uint16) {

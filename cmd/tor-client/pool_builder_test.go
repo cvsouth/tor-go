@@ -28,15 +28,15 @@ func (n *nopCellReader) ReadCell() (cell.Cell, error) {
 // a real Tor network. It implements the same BuildCircuit interface.
 type fakeCircuitBuilder struct {
 	nextID      atomic.Uint32
-	callCount   int
-	lastTarget  *descriptor.RelayInfo
+	callCount   atomic.Int32
+	lastTarget  atomic.Pointer[descriptor.RelayInfo]
 	shouldFail  bool
 	failMessage string
 }
 
 func (f *fakeCircuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
-	f.callCount++
-	f.lastTarget = target
+	f.callCount.Add(1)
+	f.lastTarget.Store(target)
 	if f.shouldFail {
 		msg := "build failed"
 		if f.failMessage != "" {
@@ -80,10 +80,10 @@ func TestPoolBuilderCallsBuildCircuitWithNilTarget(t *testing.T) {
 	if closer == nil {
 		t.Fatal("Build returned nil closer")
 	}
-	if fake.callCount != 1 {
-		t.Fatalf("expected 1 call to BuildCircuit, got %d", fake.callCount)
+	if fake.callCount.Load() != 1 {
+		t.Fatalf("expected 1 call to BuildCircuit, got %d", fake.callCount.Load())
 	}
-	if fake.lastTarget != nil {
+	if fake.lastTarget.Load() != nil {
 		t.Fatal("expected nil target (random exit), got non-nil")
 	}
 }
@@ -150,8 +150,8 @@ func TestPoolBuilderMultipleBuilds(t *testing.T) {
 			t.Fatalf("Build %d returned nil", i)
 		}
 	}
-	if fake.callCount != 5 {
-		t.Fatalf("expected 5 calls, got %d", fake.callCount)
+	if fake.callCount.Load() != 5 {
+		t.Fatalf("expected 5 calls, got %d", fake.callCount.Load())
 	}
 }
 
@@ -327,10 +327,10 @@ func TestMainCircuitPoolIntegration(t *testing.T) {
 	}
 
 	// 7. Verify the builder was called with nil target (random exit).
-	if fake.callCount < 3 {
-		t.Fatalf("expected at least 3 BuildCircuit calls, got %d", fake.callCount)
+	if fake.callCount.Load() < 3 {
+		t.Fatalf("expected at least 3 BuildCircuit calls, got %d", fake.callCount.Load())
 	}
-	if fake.lastTarget != nil {
+	if fake.lastTarget.Load() != nil {
 		t.Fatal("pool builder should always call BuildCircuit with nil target")
 	}
 
