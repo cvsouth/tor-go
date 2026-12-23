@@ -298,13 +298,30 @@ func TestReadLoopDiscardsUnknownStreamCells(t *testing.T) {
 	}
 }
 
+// sendDataWindow sends 100 DATA cells and returns the body of the SENDME for them.
+func sendDataWindow(t *testing.T, circ *Circuit) []byte {
+	t.Helper()
+	for range circSendMeWindow {
+		if !circ.TryDecrementCircuitWindow() {
+			t.Fatal("no window left")
+		}
+		if err := circ.SendRelay(RelayData, 10, []byte("x")); err != nil {
+			t.Fatalf("SendRelay: %v", err)
+		}
+	}
+	body, err := SendMeV1(circ.Hops[len(circ.Hops)-1].df.Sum(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
 func TestReadLoopHandlesCircuitLevelCells(t *testing.T) {
 	const circID = uint32(0x80000001)
 	circ, kbEncrypt, dbRelay := testDispatchCircuit(circID)
-	circ.circWindow = initCircWindow - circSendMeWindow // as if 100 DATA cells were sent
 
 	// Circuit-level cell (streamID=0, SENDME)
-	circuitCell := buildRelayCellFromRelay(circID, RelaySendMe, 0, nil, nil, 0, kbEncrypt, dbRelay)
+	circuitCell := buildRelayCellFromRelay(circID, RelaySendMe, 0, sendDataWindow(t, circ), nil, 0, kbEncrypt, dbRelay)
 	// Then a cell for stream 10
 	stream10Cell := buildRelayCellFromRelay(circID, RelayData, 10, []byte("after-sendme"), nil, 0, kbEncrypt, dbRelay)
 	destroyCell := cell.NewFixedCell(circID, cell.CmdDestroy)
@@ -566,10 +583,9 @@ func TestCircuitLevelSendMeFromReadLoop(t *testing.T) {
 func TestCircuitLevelSendMeWindowIncrement(t *testing.T) {
 	const circID = uint32(0x80000001)
 	circ, kbEncrypt, dbRelay := testDispatchCircuit(circID)
-	circ.circWindow = initCircWindow - circSendMeWindow // as if 100 DATA cells were sent
 
 	// Send a circuit-level SENDME (streamID=0) to the circuit
-	sendmeCell := buildRelayCellFromRelay(circID, RelaySendMe, 0, nil, nil, 0, kbEncrypt, dbRelay)
+	sendmeCell := buildRelayCellFromRelay(circID, RelaySendMe, 0, sendDataWindow(t, circ), nil, 0, kbEncrypt, dbRelay)
 	destroyCell := cell.NewFixedCell(circID, cell.CmdDestroy)
 	destroyCell.Payload()[0] = 0
 

@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -41,6 +42,7 @@ const (
 	circSendMeWindow = 100  // Send circuit SENDME every 100 DATA cells received
 	initCircWindow   = 1000 // Initial circuit-level receive window
 	sendMeVersion    = 1    // SENDME v1 version byte
+	sendMeDigestLen  = 20   // onion service hops have longer digests, which are truncated
 )
 
 // streamQueueLen is the capacity of a stream's cell queue: CONNECTED, the 500 DATA
@@ -115,6 +117,9 @@ type Circuit struct {
 	// Circuit-level flow control (protected by streamsMu)
 	circDataReceived int // DATA cells received since last circuit SENDME
 	circWindow       int // Circuit-level receive window (init 1000)
+
+	dataSent      int      // DATA cells encrypted so far; guarded by wmu
+	sendMeDigests [][]byte // digests that the next circuit SENDMEs must carry, oldest first; guarded by streamsMu
 
 	// Circuit-level send window signaling
 	circWindowSignal chan struct{} // buffered(1), signaled when circuit SENDME received
@@ -644,10 +649,19 @@ func (c *Circuit) handleStreamCell(rc RelayCell) error {
 // deliver hands a cell to the stream. It never blocks, because the read loop
 // serves every stream on the circuit. An error means that the circuit must be closed.
 func (sr *StreamReceiver) deliver(rc RelayCell) error {
-	if rc.Cmd == RelaySendMe && sr.OnSendMe != nil {
+	switch rc.Cmd {
+	case RelayData, RelayConnected, RelayEnd:
+	case RelaySendMe:
+		if sr.OnSendMe == nil {
+			break
+		}
 		if err := sr.OnSendMe(); err != nil {
 			return fmt.Errorf("stream %d: %w", rc.StreamID, err)
 		}
+		return nil
+	default:
+		// A command that we do not understand must be ignored (tor-spec §6.1).
+		slog.Debug("ignoring relay command", "streamID", rc.StreamID, "cmd", rc.Cmd)
 		return nil
 	}
 	select {
@@ -670,14 +684,10 @@ func (c *Circuit) handleCircuitCell(rc RelayCell) error {
 		if last := c.lastHop(); rc.HopIdx != last {
 			return fmt.Errorf("circuit SENDME came from hop %d, expected hop %d", rc.HopIdx, last)
 		}
-		c.streamsMu.Lock()
-		newWindow := c.circWindow + circSendMeWindow
-		if newWindow > initCircWindow {
-			c.streamsMu.Unlock()
-			return fmt.Errorf("circuit SENDME for DATA that was not sent (window would be %d)", newWindow)
+		newWindow, err := c.acceptSendMe(rc.Data)
+		if err != nil {
+			return err
 		}
-		c.circWindow = newWindow
-		c.streamsMu.Unlock()
 		// Signal any writers waiting on circuit window (non-blocking)
 		select {
 		case c.circWindowSignal <- struct{}{}:
@@ -690,6 +700,61 @@ func (c *Circuit) handleCircuitCell(rc RelayCell) error {
 	return nil
 }
 
+// noteDataSentLocked counts a DATA cell that was just encrypted. The relay
+// acknowledges every 100th with a SENDME that carries the digest of that cell, so
+// remember those. Caller must hold c.wmu since before the cell was encrypted:
+// otherwise another cell may come in between, and the digest is the wrong one.
+func (c *Circuit) noteDataSentLocked(digest []byte) {
+	c.dataSent++
+	if c.dataSent%circSendMeWindow != 0 {
+		return
+	}
+	c.streamsMu.Lock()
+	c.sendMeDigests = append(c.sendMeDigests, digest[:sendMeDigestLen])
+	c.streamsMu.Unlock()
+}
+
+// acceptSendMe checks the body of a circuit SENDME and returns the send window that
+// results from it. The digest proves that the relay has received the DATA that it
+// acknowledges (tor-spec §7.3). Without it, a relay could make us send without limit.
+//
+// Only version 1 is accepted, like in Arti. Version 0 has no digest, all relays are
+// required to support version 1 (FlowCtrl=1), and the consensus has clients refuse
+// version 0 (sendme_accept_min_version=1).
+func (c *Circuit) acceptSendMe(body []byte) (window int, err error) {
+	digest, err := parseSendMeV1(body)
+	if err != nil {
+		return 0, err
+	}
+	c.streamsMu.Lock()
+	defer c.streamsMu.Unlock()
+	if len(c.sendMeDigests) == 0 {
+		return 0, fmt.Errorf("circuit SENDME for DATA that was not sent")
+	}
+	if subtle.ConstantTimeCompare(digest, c.sendMeDigests[0]) != 1 {
+		return 0, fmt.Errorf("circuit SENDME with the wrong digest")
+	}
+	c.sendMeDigests = c.sendMeDigests[1:]
+	c.circWindow += circSendMeWindow
+	return c.circWindow, nil
+}
+
+// parseSendMeV1 returns the digest in the body of a circuit SENDME.
+func parseSendMeV1(body []byte) ([]byte, error) {
+	if len(body) < 1 || body[0] != sendMeVersion {
+		return nil, fmt.Errorf("circuit SENDME is not version %d", sendMeVersion)
+	}
+	// VERSION(1), DATA_LEN(2), DATA(DATA_LEN)
+	if len(body) < 3 {
+		return nil, fmt.Errorf("circuit SENDME is too short")
+	}
+	data := body[3:]
+	if n := int(binary.BigEndian.Uint16(body[1:3])); n < sendMeDigestLen || n > len(data) {
+		return nil, fmt.Errorf("circuit SENDME has a bad length")
+	}
+	return data[:sendMeDigestLen], nil
+}
+
 // CircuitWindow returns the current circuit-level send window.
 func (c *Circuit) CircuitWindow() int {
 	c.streamsMu.RLock()
@@ -697,15 +762,10 @@ func (c *Circuit) CircuitWindow() int {
 	return c.circWindow
 }
 
-// circuitWindowTimeout is how long WaitCircuitWindow blocks before giving up.
-const circuitWindowTimeout = 30 * time.Second
-
-// WaitCircuitWindow blocks until circWindow > 0 or the circuit/stream dies or times out.
+// WaitCircuitWindow blocks until circWindow > 0 or the circuit/stream dies.
 // closed is closed when we close the stream, and ended when the relay ends it.
+// There is no time limit, because the receiver may just be slow.
 func (c *Circuit) WaitCircuitWindow(closed, ended <-chan struct{}) error {
-	timer := time.NewTimer(circuitWindowTimeout)
-	defer timer.Stop()
-
 	for {
 		c.streamsMu.RLock()
 		w := c.circWindow
@@ -721,10 +781,6 @@ func (c *Circuit) WaitCircuitWindow(closed, ended <-chan struct{}) error {
 		select {
 		case <-c.circWindowSignal:
 			// Circuit window may have been replenished - re-check
-			if !timer.Stop() {
-				<-timer.C
-			}
-			timer.Reset(circuitWindowTimeout)
 			continue
 		case <-c.done:
 			return fmt.Errorf("circuit died while waiting for circuit window")
@@ -732,8 +788,6 @@ func (c *Circuit) WaitCircuitWindow(closed, ended <-chan struct{}) error {
 			return fmt.Errorf("stream closed while waiting for circuit window")
 		case <-ended:
 			return fmt.Errorf("stream ended while waiting for circuit window")
-		case <-timer.C:
-			return fmt.Errorf("timeout waiting for circuit window")
 		}
 	}
 }

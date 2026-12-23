@@ -278,12 +278,12 @@ func TestLargeWriteWithoutReader(t *testing.T) {
 		done <- err
 	}()
 	for i := 1; i <= cells; i++ {
-		fc.next(t, circuit.RelayData)
+		m := fc.next(t, circuit.RelayData)
 		if i%50 == 0 {
 			fc.send(exit, circuit.RelaySendMe, s.ID, nil)
 		}
 		if i%100 == 0 {
-			fc.send(exit, circuit.RelaySendMe, 0, make([]byte, 23))
+			fc.send(exit, circuit.RelaySendMe, 0, m.sendMe())
 		}
 	}
 	if err := <-done; err != nil {
@@ -313,11 +313,15 @@ func TestSendMeForUnsentDataClosesCircuit(t *testing.T) {
 			if _, err := s.Write(make([]byte, tc.written*circuit.MaxRelayDataLen)); err != nil {
 				t.Fatalf("Write: %v", err)
 			}
+			last := fc.next(t, circuit.RelayBegin)
+			for range tc.written {
+				last = fc.next(t, circuit.RelayData)
+			}
 			id := uint16(0)
 			if tc.wantStreamID {
 				id = s.ID
 			}
-			fc.send(exit, circuit.RelaySendMe, id, make([]byte, 23))
+			fc.send(exit, circuit.RelaySendMe, id, last.sendMe())
 			if !tc.ok {
 				waitDone(t, c)
 				fc.expectDestroy(t)
