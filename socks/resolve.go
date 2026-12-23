@@ -25,6 +25,7 @@ func (s *Server) handleResolve(conn net.Conn, req circpool.Request) {
 	}
 	// A .onion name has no address, and must never reach an exit relay.
 	if onion.IsOnionAddress(req.Host) {
+		s.logNoRequest("resolve failed", errOnionLookup)
 		sendReply(conn, replyHostUnreachable)
 		return
 	}

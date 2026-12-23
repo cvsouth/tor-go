@@ -111,10 +111,12 @@ func parseSignedDescriptor(text string) (*DescriptorOuter, error) {
 	for _, line := range lines {
 		switch {
 		case strings.HasPrefix(line, "descriptor-lifetime "):
-			n, err := fmt.Sscanf(line, "descriptor-lifetime %d", &d.LifetimeSeconds)
+			var minutes uint16
+			n, err := fmt.Sscanf(line, "descriptor-lifetime %d", &minutes)
 			if err != nil || n != 1 {
 				return nil, fmt.Errorf("parse descriptor-lifetime: %w", err)
 			}
+			d.LifetimeSeconds = int(minutes) * 60
 
 		case strings.HasPrefix(line, "revision-counter "):
 			n, err := fmt.Sscanf(line, "revision-counter %d", &d.RevisionCounter)

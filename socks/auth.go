@@ -29,7 +29,7 @@ func readCredentials(conn net.Conn) (string, error) {
 		return "", fmt.Errorf("read auth version: %w", err)
 	}
 	if ver[0] != 0x01 {
-		return "", fmt.Errorf("unsupported auth version: %d", ver[0])
+		return "", fmt.Errorf("auth version %d: %w", ver[0], errProtocol)
 	}
 	username, err := readString(conn)
 	if err != nil {
@@ -73,7 +73,7 @@ func isolationToken(username, password string) (string, error) {
 		return fmt.Sprintf("legacy %q %q", username, password), nil
 	}
 	if format != "0" {
-		return "", fmt.Errorf("unsupported format of extended SOCKS credentials")
+		return "", errExtended
 	}
 	return fmt.Sprintf("extended 0 %q", password), nil
 }
