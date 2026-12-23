@@ -222,48 +222,6 @@ func assertCellSequence(t *testing.T, name string, ch <-chan cell.Cell, expected
 	}
 }
 
-// drainCircuitCells reads cells from cr.Cells in order until linkDone fires or
-// the channel is closed, verifying payload[0] matches the sequential index.
-// Returns the total number of cells received.
-func drainCircuitCells(t *testing.T, cr *CircuitReceiver, linkDone <-chan struct{}, expectedCells int) int {
-	t.Helper()
-	received := 0
-	for {
-		select {
-		case c, ok := <-cr.Cells:
-			if !ok {
-				return received
-			}
-			if c.Payload()[0] != byte(received) {
-				t.Fatalf("cell %d: payload[0] = %d, want %d", received, c.Payload()[0], received)
-			}
-			received++
-			if received == expectedCells {
-				return received
-			}
-		case <-linkDone:
-			// Drain remaining buffered cells.
-			for {
-				select {
-				case c, ok := <-cr.Cells:
-					if !ok {
-						return received
-					}
-					if c.Payload()[0] != byte(received) {
-						t.Fatalf("cell %d: payload[0] = %d, want %d", received, c.Payload()[0], received)
-					}
-					received++
-				default:
-					return received
-				}
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("timeout after receiving %d cells", received)
-			return received
-		}
-	}
-}
-
 // TestLinkDeathClosesAllCircuitsAndStreams verifies that when the link
 // dies (pipe closes), ALL registered circuits have both their Done and Cells
 // channels closed, so any consumers blocking on either are unblocked.
