@@ -21,8 +21,22 @@ func TestMayBeSecond(t *testing.T) {
 		"closed by the relay":     {func(n *linkNet, _ *Share) { _ = n.relays[0].Close() }, 0},
 		"closed when unused":      {func(_ *linkNet, s *Share) { s.Release(); time.Sleep(2 * idleTimeout) }, 0},
 		"error on the connection": {func(_ *linkNet, s *Share) { _ = s.Link.conn.NetConn().Close() }, lostLinkTime},
+		"dead while nobody needs it": {func(n *linkNet, s *Share) {
+			n.serve(false)
+			n.stopPadding()
+			time.Sleep(quietAfter + silentAfter + time.Second)
+			_ = s.Link.Close()
+		}, lostLinkTime},
+		"quiet for a while": {func(n *linkNet, s *Share) {
+			n.serve(false)
+			n.stopPadding()
+			time.Sleep(quietAfter + silentAfter + time.Second)
+			s.Link.heard()
+			_ = s.Link.Close()
+		}, 0},
 		"silent": {func(n *linkNet, s *Share) {
 			n.serve(false)
+			n.stopPadding()
 			s.Link.ExpectAnswer()
 			time.Sleep(testAfter + silentAfter + deadAfter)
 		}, lostLinkTime},
