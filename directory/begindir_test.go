@@ -363,9 +363,9 @@ func TestFetchViaBeginDirSlowConsensus(t *testing.T) {
 		want := bytes.Repeat([]byte("0123456789abcdef"), 4_000_000/16)
 		circ, _ := newFakeDirectory(t, func(_ string, w io.Writer) {
 			_, _ = io.WriteString(w, "HTTP/1.0 200 OK\r\n\r\n")
-			for rest := want; len(rest) > 0; { // 8 KB/s
-				time.Sleep(5 * time.Second)
-				n := min(len(rest), 40_000)
+			for rest := want; len(rest) > 0; { // 8 KB/s, with long pauses
+				time.Sleep(15 * time.Second)
+				n := min(len(rest), 120_000)
 				_, _ = w.Write(rest[:n])
 				rest = rest[n:]
 			}
@@ -386,11 +386,12 @@ func TestFetchViaBeginDirTimeLimits(t *testing.T) {
 		serve func(w io.Writer)
 		want  time.Duration
 	}{
-		{"no response", func(io.Writer) { time.Sleep(time.Hour) }, fetchIdleTimeout},
+		{"no response", func(io.Writer) { time.Sleep(time.Hour) }, 20 * time.Second},
 		{"stops halfway", func(w io.Writer) {
+			time.Sleep(10 * time.Second)
 			_, _ = io.WriteString(w, "HTTP/1.0 200 OK\r\n\r\npartial")
 			time.Sleep(time.Hour)
-		}, fetchIdleTimeout},
+		}, 30 * time.Second},
 		{"trickles", func(w io.Writer) {
 			_, _ = io.WriteString(w, "HTTP/1.0 200 OK\r\n\r\n")
 			for range 1000 {

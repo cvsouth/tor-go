@@ -285,9 +285,9 @@ func acceptIntroduce(in simIntro, clientPK []byte) simRendezvous {
 type simNet struct {
 	t   *testing.T
 	svc *simService
-	// hsdir returns what the nth HSDir asked (from 1) serves; "" is a 404 and
-	// simStall no reply at all. If nil, every HSDir serves the service's
-	// descriptor.
+	// hsdir returns what the nth HSDir asked (from 1) serves; "" is a 404,
+	// simStall no reply at all, and simTrickle one that never ends. If nil, every
+	// HSDir serves the service's descriptor.
 	hsdir func(n int) string
 	// introduce returns what becomes of the nth introduction (from 1). If nil,
 	// all are delivered.
@@ -311,7 +311,10 @@ type simNet struct {
 	begins [][]byte // BEGIN messages the service received
 }
 
-const simStall = "stall"
+const (
+	simStall   = "stall"
+	simTrickle = "trickle"
+)
 
 // simDelivery is what becomes of an introduction.
 type simDelivery int
@@ -453,6 +456,14 @@ func (n *simNet) serveHSDir(p *simPeer) {
 		return
 	}
 	go func() { _, _ = io.Copy(io.Discard, p.pr) }()
+	for desc == simTrickle {
+		select {
+		case <-p.done:
+			return
+		case <-time.After(7 * time.Second):
+			p.send(circuit.RelayData, begin.streamID, []byte("x"))
+		}
+	}
 	for chunk := range slices.Chunk([]byte(resp), circuit.MaxRelayDataLen) {
 		p.send(circuit.RelayData, begin.streamID, chunk)
 	}

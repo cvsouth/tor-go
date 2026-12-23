@@ -230,6 +230,10 @@ func TestCacheMicrodescriptorPathData(t *testing.T) {
 	if n := cache.LoadMicrodescriptors(loaded); n != 1 || !reflect.DeepEqual(loaded[0], relay) {
 		t.Errorf("loaded %d relays: %+v\nwant %+v", n, loaded[0], relay)
 	}
+	copied := []Relay{{MicrodescDigest: "abc"}}
+	if n := CopyMicrodescriptors(copied, []Relay{{MicrodescDigest: "def"}, relay}); n != 1 || !reflect.DeepEqual(copied[0], relay) {
+		t.Errorf("copied %d relays: %+v\nwant %+v", n, copied[0], relay)
+	}
 }
 
 // TestCacheIgnoresOldMicrodescriptorFormat uses a file as written before families
@@ -486,6 +490,42 @@ func TestCacheIgnoresTextFormat(t *testing.T) {
 	}
 	if certs, err := cache.LoadKeyCerts(); err == nil {
 		t.Errorf("LoadKeyCerts returned %d certificates", len(certs))
+	}
+}
+
+// TestCacheReplacesFiles verifies that each file is replaced in one step. If it was
+// written to in place, a full disk or a crash would leave a part of it, and the
+// client would have to download everything again. A second name for the old file
+// shows whether that changed.
+func TestCacheReplacesFiles(t *testing.T) {
+	cache := &Cache{Dir: t.TempDir()}
+	for name, save := range map[string]func(content string) error{
+		"consensus.json": func(content string) error { return cache.SaveConsensus(content, time.Now(), time.Now()) },
+		"microdescriptors.json": func(content string) error {
+			return cache.SaveMicrodescriptors([]Relay{{MicrodescDigest: content, HasNtorKey: true}})
+		},
+		"keycerts.json": func(content string) error { return cache.SaveKeyCerts([]KeyCert{{Text: content}}) },
+	} {
+		if err := save("old"); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(cache.Dir, name)
+		want, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(path, path+".old"); err != nil {
+			t.Skipf("no hard links here: %v", err)
+		}
+		if err := save("new"); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(path + ".old"); err != nil || string(got) != string(want) {
+			t.Errorf("%s was written to in place: %s, %v", name, got, err)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) == string(want) {
+			t.Errorf("%s was not replaced: %v", name, err)
+		}
 	}
 }
 
