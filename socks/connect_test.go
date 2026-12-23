@@ -1,0 +1,464 @@
+package socks
+
+import (
+	"bytes"
+	"crypto/sha1"
+	"encoding/binary"
+	"errors"
+	"hash"
+	"io"
+	"log/slog"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/cvsouth/tor-go/cell"
+	"github.com/cvsouth/tor-go/circpool"
+	"github.com/cvsouth/tor-go/circuit"
+	"github.com/cvsouth/tor-go/link"
+)
+
+// plain is a cipher that does nothing, so that the fake exits need no keys.
+type plain struct{}
+
+func (plain) XORKeyStream(dst, src []byte) { copy(dst, src) }
+
+// fakeExit is the relay side of a one-hop circuit. It is the circuit's writer
+// and its cell reader.
+type fakeExit struct {
+	network *fakeNetwork
+	number  int // in the order of building
+	circ    *circuit.Circuit
+	digest  hash.Hash // of what it sends
+	toUs    chan cell.Cell
+	mu      sync.Mutex
+	closed  bool // toUs is closed
+}
+
+func (e *fakeExit) ReadCell() (cell.Cell, error) {
+	if c, ok := <-e.toUs; ok {
+		return c, nil
+	}
+	return nil, io.EOF
+}
+
+func (e *fakeExit) Write(p []byte) (int, error) {
+	c := cell.Cell(bytes.Clone(p))
+	if c.Command() == cell.CmdDestroy {
+		e.Close()
+		return len(p), nil
+	}
+	b := c.Payload()
+	streamID := binary.BigEndian.Uint16(b[3:])
+	data := b[11 : 11+int(binary.BigEndian.Uint16(b[9:]))]
+	e.network.receive(e, b[0], streamID, data)
+	return len(p), nil
+}
+
+func (e *fakeExit) Close() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.closed {
+		e.closed = true
+		close(e.toUs)
+	}
+}
+
+// send sends the client a relay message.
+func (e *fakeExit) send(cmd uint8, streamID uint16, data []byte) {
+	c := cell.NewFixedCell(e.circ.ID, cell.CmdRelay)
+	b := c.Payload()
+	b[0] = cmd
+	binary.BigEndian.PutUint16(b[3:], streamID)
+	binary.BigEndian.PutUint16(b[9:], uint16(len(data)))
+	copy(b[11:], data)
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.closed {
+		e.digest.Write(b)
+		copy(b[5:9], e.digest.Sum(nil))
+		e.toUs <- c
+	}
+}
+
+type begin struct {
+	exit   int
+	target string
+}
+
+// fakeNetwork builds circuits to fake exits and records what those are asked.
+type fakeNetwork struct {
+	// connect says what exit number n does with a connection to target: a
+	// RELAY_END reason, 0 to accept it, or one of the constants below.
+	connect func(n int, target string) int
+
+	mu       sync.Mutex
+	built    int
+	begins   []begin
+	received []byte        // stream data from clients
+	ended    chan struct{} // receives a value for each RELAY_END from clients
+}
+
+const (
+	destroyCircuit = -1
+	sendNonsense   = -2 // answer something that is neither yes nor no
+)
+
+func newFakeNetwork(connect func(n int, target string) int) *fakeNetwork {
+	return &fakeNetwork{connect: connect, ended: make(chan struct{}, 100)}
+}
+
+func (n *fakeNetwork) Build() (*circuit.Circuit, io.Closer, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.built++
+	e := &fakeExit{network: n, number: n.built, digest: sha1.New(), toUs: make(chan cell.Cell, 100)}
+	e.circ = circuit.NewTestCircuit(0x80000000|uint32(n.built), e)
+	e.circ.Link = &link.Link{Writer: cell.NewWriter(e)}
+	e.circ.AddHop(circuit.NewHop(plain{}, plain{}, sha1.New(), sha1.New()))
+	e.circ.StartReadLoop()
+	return e.circ, nil, nil
+}
+
+func (n *fakeNetwork) receive(e *fakeExit, cmd uint8, streamID uint16, data []byte) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	switch cmd {
+	case circuit.RelayBegin:
+		target := string(data[:bytes.IndexByte(data, 0)])
+		n.begins = append(n.begins, begin{e.number, target})
+		switch reason := n.connect(e.number, target); reason {
+		case 0:
+			e.send(circuit.RelayConnected, streamID, nil)
+		case destroyCircuit:
+			e.Close()
+		case sendNonsense:
+			e.send(circuit.RelaySendMe, streamID, nil)
+		default:
+			e.send(circuit.RelayEnd, streamID, []byte{byte(reason)})
+		}
+	case circuit.RelayData:
+		n.received = append(n.received, data...)
+		if bytes.HasSuffix(n.received, []byte("GET\n")) {
+			e.send(circuit.RelayData, streamID, []byte("the response"))
+			e.send(circuit.RelayEnd, streamID, []byte{6})
+		}
+	case circuit.RelayEnd:
+		n.ended <- struct{}{}
+	}
+}
+
+// exits returns the numbers of the exits that were asked for target, in order.
+func (n *fakeNetwork) exits(target string) []int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var exits []int
+	for _, b := range n.begins {
+		if b.target == target {
+			exits = append(exits, b.exit)
+		}
+	}
+	return exits
+}
+
+// startProxy runs a SOCKS server on the fake network and returns its address.
+func startProxy(t *testing.T, n *fakeNetwork, config circpool.PoolConfig) string {
+	t.Helper()
+	pool := circpool.NewPool(n, config)
+	s := &Server{Logger: slog.New(slog.DiscardHandler), Assigner: circpool.NewAssigner(pool)}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = s.Serve(ln)
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-served
+		pool.Close()
+	})
+	return ln.Addr().String()
+}
+
+// login is a username and password to send to the proxy.
+type login struct{ username, password string }
+
+// connect asks the proxy for a connection, with credentials unless auth is nil.
+// It returns the connection and the SOCKS reply.
+func connect(t *testing.T, proxy string, auth *login, host string, port uint16) (*net.TCPConn, byte) {
+	t.Helper()
+	conn, err := net.Dial("tcp", proxy)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+
+	exchange := func(request []byte, replyLen int) []byte {
+		t.Helper()
+		if _, err := conn.Write(request); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		reply := make([]byte, replyLen)
+		if _, err := io.ReadFull(conn, reply); err != nil {
+			t.Fatalf("no reply from the proxy: %v", err)
+		}
+		return reply
+	}
+	if auth == nil {
+		if r := exchange([]byte{5, 1, 0}, 2); r[1] != 0 {
+			t.Fatalf("proxy chose method %d", r[1])
+		}
+	} else {
+		if r := exchange([]byte{5, 2, 0, 2}, 2); r[1] != 2 {
+			t.Fatalf("proxy chose method %d for a client with credentials", r[1])
+		}
+		if r := exchange(authRequest(auth.username, auth.password), 2); r[1] != 0 {
+			t.Fatalf("proxy refused the credentials: %d", r[1])
+		}
+	}
+	request := append([]byte{5, 1, 0, 3, byte(len(host))}, host...)
+	reply := exchange(binary.BigEndian.AppendUint16(request, port), 10)
+	return conn.(*net.TCPConn), reply[1]
+}
+
+func authRequest(username, password string) []byte {
+	b := append([]byte{1, byte(len(username))}, username...)
+	return append(append(b, byte(len(password))), password...)
+}
+
+func acceptAll(int, string) int { return 0 }
+
+func TestCredentialsIsolateStreams(t *testing.T) {
+	n := newFakeNetwork(acceptAll)
+	// One pool circuit, so that streams would share if they were allowed to.
+	proxy := startProxy(t, n, circpool.PoolConfig{Size: 1})
+
+	exitFor := func(auth *login, host string) int {
+		t.Helper()
+		before := len(n.exits(host + ":80"))
+		if _, reply := connect(t, proxy, auth, host, 80); reply != 0 {
+			t.Fatalf("connect as %v: reply %d", auth, reply)
+		}
+		return n.exits(host + ":80")[before]
+	}
+
+	seen := make(map[int]string)
+	for _, group := range []struct {
+		name string
+		auth *login
+	}{
+		{"none", nil},
+		{"alice", &login{"alice", "1"}},
+		{"alice with another password", &login{"alice", "2"}},
+		{"bob", &login{"bob", "1"}},
+		{"empty", &login{"", ""}},
+		{"extended", &login{"<torS0X>0", "1"}},
+		{"extended with another password", &login{"<torS0X>0", "2"}},
+	} {
+		exit := exitFor(group.auth, "a.example")
+		if other, ok := seen[exit]; ok {
+			t.Errorf("%q and %q share a circuit", group.name, other)
+		}
+		seen[exit] = group.name
+		if again := exitFor(group.auth, "a.example"); again != exit {
+			t.Errorf("%q was moved to another circuit", group.name)
+		}
+		if elsewhere := exitFor(group.auth, "b.example"); elsewhere != exit {
+			t.Errorf("%q is on several circuits", group.name)
+		}
+	}
+}
+
+func TestIsolationToken(t *testing.T) {
+	seen := make(map[string]login)
+	for _, l := range []login{
+		{"", ""}, {"a", ""}, {"", "a"}, {"a", "b"}, {"ab", ""}, {`a" "b`, ""}, {"a", `b" "`},
+		{"\xff", ""}, {"\xfe", ""}, {`\xff`, ""}, {"0", "a"},
+		{"<torS0X>0", ""}, {"<torS0X>0", "a"}, {"<tors0x>0", "a"},
+	} {
+		token, err := isolationToken(l.username, l.password)
+		if err != nil || token == "" {
+			t.Errorf("%q: token %q, error %v", l, token, err)
+		}
+		if other, ok := seen[token]; ok {
+			t.Errorf("%q and %q have the same token", l, other)
+		}
+		seen[token] = l
+	}
+	for _, username := range []string{"<torS0X>", "<torS0X>0abc", "<torS0X>1", "<torS0X>1abc", "<torS0X>9"} {
+		if _, err := isolationToken(username, "123"); err == nil {
+			t.Errorf("%q was accepted", username)
+		}
+	}
+}
+
+func TestHandshakeWithCredentials(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		methods    []byte
+		request    []byte
+		wantMethod byte
+		wantStatus byte
+		wantToken  bool
+	}{
+		{"only user/pass offered", []byte{2}, authRequest("u", "p"), 2, 0, true},
+		{"unsupported extension", []byte{0, 2}, authRequest("<torS0X>9", "p"), 2, 1, false},
+		{"no credentials offered", []byte{1, 0}, nil, 0, 0, false},
+		{"nothing supported offered", []byte{1}, nil, 0xFF, 0, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer func() { _ = client.Close() }()
+			_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+			s := &Server{Assigner: &circpool.Assigner{}}
+			type result struct {
+				token string
+				err   error
+			}
+			got := make(chan result, 1)
+			go func() {
+				token, err := s.doHandshake(server)
+				got <- result{token, err}
+			}()
+
+			_, _ = client.Write(append([]byte{5, byte(len(tt.methods))}, tt.methods...))
+			reply := make([]byte, 2)
+			_, _ = io.ReadFull(client, reply)
+			if reply[1] != tt.wantMethod {
+				t.Errorf("server chose method %d, want %d", reply[1], tt.wantMethod)
+			}
+			if tt.request != nil {
+				_, _ = client.Write(tt.request)
+				_, _ = io.ReadFull(client, reply)
+				if reply[1] != tt.wantStatus {
+					t.Errorf("auth status %d, want %d", reply[1], tt.wantStatus)
+				}
+			}
+			r := <-got
+			if (r.token != "") != tt.wantToken {
+				t.Errorf("isolation token %q", r.token)
+			}
+			if wantErr := tt.wantMethod == 0xFF || tt.wantStatus != 0; (r.err != nil) != wantErr {
+				t.Errorf("error %v, want one: %v", r.err, wantErr)
+			}
+		})
+	}
+}
+
+func TestRefusedStreamIsTriedOnAnotherCircuit(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		answer int
+	}{
+		{"exit policy", 4},
+		{"timeout", 7},
+		{"hibernating", 9},
+		{"resource limit", 11},
+		{"circuit dies", destroyCircuit},
+		{"no proper answer", sendNonsense},
+	} {
+		for _, auth := range []*login{nil, {"alice", "1"}} {
+			t.Run(tt.name, func(t *testing.T) {
+				var first int // the exit that is asked first does not work
+				n := newFakeNetwork(func(exit int, target string) int {
+					if first == 0 {
+						first = exit
+					}
+					if exit == first && target == "irc.example:6697" {
+						return tt.answer
+					}
+					return 0
+				})
+				proxy := startProxy(t, n, circpool.PoolConfig{Size: 2})
+				for range 3 {
+					if _, reply := connect(t, proxy, auth, "irc.example", 6697); reply != 0 {
+						t.Fatalf("reply %d", reply)
+					}
+				}
+				exits := n.exits("irc.example:6697")
+				if len(exits) != 4 {
+					t.Fatalf("exits asked: %v; want the first once, then another each time", exits)
+				}
+				for _, e := range exits[1:] {
+					if e == exits[0] {
+						t.Fatalf("exits asked: %v; went back to the one that refused", exits)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestRetriesAreLimited(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		reason int
+		asked  int
+	}{
+		{"every exit refuses", 4, maxAttempts},
+		{"destination refuses", 3, 1},
+		{"host does not exist", 2, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			n := newFakeNetwork(func(int, string) int { return tt.reason })
+			proxy := startProxy(t, n, circpool.PoolConfig{Size: 2})
+			if _, reply := connect(t, proxy, nil, "a.example", 25); reply != 4 {
+				t.Errorf("reply %d, want 4", reply)
+			}
+			if exits := n.exits("a.example:25"); len(exits) != tt.asked {
+				t.Errorf("exits asked: %v, want %d", exits, tt.asked)
+			}
+		})
+	}
+}
+
+func TestClosesArePassedOnThroughTor(t *testing.T) {
+	n := newFakeNetwork(acceptAll)
+	proxy := startProxy(t, n, circpool.PoolConfig{Size: 1})
+
+	// The destination closes after its response.
+	conn, reply := connect(t, proxy, nil, "a.example", 80)
+	if reply != 0 {
+		t.Fatalf("reply %d", reply)
+	}
+	_, _ = conn.Write([]byte("GET\n"))
+	if got, err := io.ReadAll(conn); err != nil || string(got) != "the response" {
+		t.Errorf("application got %q, %v", got, err)
+	}
+	if len(n.ended) != 0 {
+		t.Error("exit was sent an END for a stream that it had ended itself")
+	}
+
+	// The application closes after its upload.
+	conn, reply = connect(t, proxy, nil, "a.example", 80)
+	if reply != 0 {
+		t.Fatalf("reply %d", reply)
+	}
+	_, _ = conn.Write([]byte("last bytes"))
+	_ = conn.Close()
+	select {
+	case <-n.ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("exit was not told that the application closed")
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !bytes.HasSuffix(n.received, []byte("last bytes")) {
+		t.Errorf("exit received %q before the end", n.received)
+	}
+}
+
+func TestEndReason(t *testing.T) {
+	if _, ok := endReason(errors.New("timeout waiting for RELAY_CONNECTED")); ok {
+		t.Error("found a reason in an error without one")
+	}
+	if r, ok := endReason(errors.New("stream rejected: RELAY_END reason=4")); !ok || r != 4 {
+		t.Errorf("got %d, %v; want 4", r, ok)
+	}
+}

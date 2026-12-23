@@ -49,7 +49,7 @@ func main() {
 	go refreshConsensus(context.Background(), cb, func() (*directory.Consensus, error) {
 		return fetchConsensus(cache, logger)
 	})
-	pool := circpool.NewPool(&poolBuilder{cb: cb}, circpool.PoolConfig{Size: 3})
+	pool := circpool.NewPool(&poolBuilder{cb: cb}, circpool.PoolConfig{Size: 3, Logger: logger})
 	assigner := circpool.NewAssigner(pool)
 
 	runSOCKSProxy(pool, assigner, cb, logger)
@@ -340,11 +340,9 @@ func runSOCKSProxy(pool *circpool.Pool, assigner *circpool.Assigner, cb *circuit
 	fmt.Printf("\nStarting SOCKS5 proxy on %s...\n", socksAddr)
 
 	srv := &socks.Server{
-		Addr:   socksAddr,
-		Logger: logger,
-		GetCirc: func(target string) (*circuit.Circuit, error) {
-			return assigner.AssignCircuit(target)
-		},
+		Addr:     socksAddr,
+		Logger:   logger,
+		Assigner: assigner,
 		OnionHandler: func(onionAddr string, port uint16) (io.ReadWriteCloser, error) {
 			return onion.ConnectOnionService(onionAddr, port, cb.currentConsensus(), cb, logger)
 		},

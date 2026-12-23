@@ -3,6 +3,8 @@ package circpool
 import (
 	"errors"
 	"io"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -152,6 +154,30 @@ func TestPoolGetTimesOut(t *testing.T) {
 	}
 }
 
+func TestPoolGetTimesOutWhenTimerFiresEarly(t *testing.T) {
+	// The builder is stuck, so that only the timeout can end the wait.
+	builder := &stuckBuilder{stop: make(chan struct{})}
+	builder.built = 1
+	p := NewPool(builder, PoolConfig{Size: 1, GetTimeout: time.Millisecond})
+	defer p.Close()
+	defer close(builder.stop)
+	p.beforeWait = func() { time.Sleep(20 * time.Millisecond) } // the timer fires now
+
+	got := make(chan error, 1)
+	go func() {
+		_, err := p.Get()
+		got <- err
+	}()
+	select {
+	case err := <-got:
+		if err == nil {
+			t.Fatal("expected timeout error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Get is still waiting long after its timeout")
+	}
+}
+
 func TestPoolRebuildsOnCircuitDeath(t *testing.T) {
 	builder := &mockBuilder{}
 	p := NewPool(builder, PoolConfig{Size: 2})
@@ -279,6 +305,16 @@ func waitForBuilt(t *testing.T, builder *mockBuilder, n int) {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitFor polls until cond is true.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for start := time.Now(); !cond(); time.Sleep(time.Millisecond) {
+		if time.Since(start) > 10*time.Second {
+			t.Fatalf("timeout waiting for %s", what)
+		}
 	}
 }
 
@@ -499,5 +535,80 @@ func TestPoolCloseWhenGuardsStopReading(t *testing.T) {
 	case <-circ.Done():
 	case <-time.After(5 * time.Second):
 		t.Fatal("circuit still open after Close")
+	}
+}
+
+// flakyBuilder fails until it is told that the network is back.
+type flakyBuilder struct {
+	mockBuilder
+	tries atomic.Int32
+	up    atomic.Bool
+}
+
+func (b *flakyBuilder) Build() (*circuit.Circuit, io.Closer, error) {
+	b.tries.Add(1)
+	if !b.up.Load() {
+		return nil, nil, errors.New("network is down")
+	}
+	return b.mockBuilder.Build()
+}
+
+// syncBuffer is a log destination that can be read while it is written to.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func TestPoolSaysWhyThereAreNoCircuits(t *testing.T) {
+	var log syncBuffer
+	builder := &flakyBuilder{}
+	p := NewPool(builder, PoolConfig{
+		Size:       1,
+		GetTimeout: 100 * time.Millisecond,
+		Logger:     slog.New(slog.NewTextHandler(&log, nil)),
+	})
+	defer p.Close()
+	a := NewAssigner(p)
+
+	waitFor(t, "a build to fail", func() bool { return p.lastBuildError() != nil })
+
+	// Two hosts, so that one gets the error from the pool and the other while
+	// it waits for the first.
+	var wg sync.WaitGroup
+	for _, origin := range []string{"a.example", "b.example"} {
+		wg.Go(func() {
+			if _, err := a.AssignCircuit(origin); err == nil || !strings.Contains(err.Error(), "network is down") {
+				t.Errorf("error does not say why there is no circuit: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	waitFor(t, "more builds to fail", func() bool { return builder.tries.Load() >= 3 })
+	if n := strings.Count(log.String(), "network is down"); n != 1 {
+		t.Errorf("failure logged %d times, want once:\n%s", n, log.String())
+	}
+
+	builder.up.Store(true)
+	waitFor(t, "a circuit", func() bool { return p.ReadyCount() == 1 })
+	if _, err := a.AssignCircuit("a.example"); err != nil {
+		t.Errorf("assign after the network came back: %v", err)
+	}
+	if strings.Contains(log.String(), "example") {
+		t.Errorf("destination in the log:\n%s", log.String())
+	}
+	if !strings.Contains(log.String(), "built again") {
+		t.Errorf("recovery not logged:\n%s", log.String())
 	}
 }
