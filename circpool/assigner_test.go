@@ -342,7 +342,7 @@ func TestReleasedCircuitIsNotReused(t *testing.T) {
 	builder := &mockBuilder{}
 	p := NewPool(builder, PoolConfig{Size: 1, GetTimeout: 5 * time.Second})
 	defer p.Close()
-	a := NewAssigner(p)
+	a := newAssigner(p, 0, 5*time.Millisecond)
 
 	first, err := a.AssignCircuit("a.com")
 	if err != nil {
@@ -357,9 +357,7 @@ func TestReleasedCircuitIsNotReused(t *testing.T) {
 		t.Fatal("circuit destroyed while b.com still uses it")
 	}
 	a.Release("b.com")
-	if isCircuitHealthy(first) {
-		t.Fatal("circuit still open after its last origin was released")
-	}
+	waitClosed(t, first)
 	next, err := a.AssignCircuit("c.com")
 	if err != nil {
 		t.Fatalf("assign c.com: %v", err)

@@ -1,6 +1,7 @@
 package socks
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -10,9 +11,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cvsouth/tor-go/circpool"
 	"github.com/cvsouth/tor-go/circuit"
 	"github.com/cvsouth/tor-go/onion"
-	"github.com/cvsouth/tor-go/stream"
 )
 
 const maxConns = 256
@@ -28,9 +29,18 @@ type OnionHandler func(onionAddr string, port uint16) (io.ReadWriteCloser, error
 
 // Server is a SOCKS5 proxy server that routes traffic through Tor circuits.
 type Server struct {
-	Addr         string
-	GetCirc      func(target string) (*circuit.Circuit, error) // Called to get a circuit for each connection
-	OnionHandler OnionHandler                                  // Optional handler for .onion addresses
+	Addr string
+
+	// Assigner chooses the circuit for each connection. Applications can then use
+	// SOCKS usernames and passwords to have connections kept apart, and a
+	// connection that one exit does not make is tried through another.
+	Assigner *circpool.Assigner
+
+	// GetCirc is called to get a circuit for each connection if there is no
+	// Assigner. SOCKS credentials are not supported then.
+	GetCirc func(target string) (*circuit.Circuit, error)
+
+	OnionHandler OnionHandler // Optional handler for .onion addresses
 	Logger       *slog.Logger
 	ln           net.Listener
 	sem          chan struct{}
@@ -118,7 +128,8 @@ func (s *Server) handleConn(conn net.Conn) {
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Minute))
 
 	// SOCKS5 version handshake
-	if err := s.doHandshake(conn); err != nil {
+	isolation, err := s.doHandshake(conn)
+	if err != nil {
 		s.Logger.Debug("handshake failed", "error", err)
 		return
 	}
@@ -139,19 +150,10 @@ func (s *Server) handleConn(conn net.Conn) {
 		return
 	}
 
-	// Get a Tor circuit using the target hostname as origin for isolation.
-	circ, err := s.GetCirc(host)
+	torStream, reply, err := s.openStream(circpool.Request{Host: host, Port: port, Isolation: isolation}, target)
 	if err != nil {
-		s.Logger.Error("get circuit failed", "error", err)
-		sendReply(conn, 0x01) // General failure
-		return
-	}
-
-	// Open Tor stream
-	torStream, err := stream.Begin(circ, target)
-	if err != nil {
-		s.Logger.Error("stream begin failed", "error", err)
-		sendReply(conn, 0x04) // Host unreachable
+		s.Logger.Error("connect failed", "error", err)
+		sendReply(conn, reply)
 		return
 	}
 
@@ -209,39 +211,40 @@ func (s *stickyReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (s *Server) doHandshake(conn net.Conn) error {
+// doHandshake negotiates the authentication method. If the client sends
+// credentials, it returns the isolation token for them.
+func (s *Server) doHandshake(conn net.Conn) (isolation string, err error) {
 	// Read: VER(1) NMETHODS(1) METHODS(NMETHODS)
 	var buf [258]byte
 	if _, err := io.ReadFull(conn, buf[:2]); err != nil {
-		return fmt.Errorf("read version: %w", err)
+		return "", fmt.Errorf("read version: %w", err)
 	}
 	if buf[0] != 0x05 {
-		return fmt.Errorf("unsupported SOCKS version: %d", buf[0])
+		return "", fmt.Errorf("unsupported SOCKS version: %d", buf[0])
 	}
-	nMethods := int(buf[1])
-	if nMethods == 0 {
-		return fmt.Errorf("no methods offered")
+	methods := buf[:buf[1]]
+	if len(methods) == 0 {
+		return "", fmt.Errorf("no methods offered")
 	}
-	if _, err := io.ReadFull(conn, buf[:nMethods]); err != nil {
-		return fmt.Errorf("read methods: %w", err)
+	if _, err := io.ReadFull(conn, methods); err != nil {
+		return "", fmt.Errorf("read methods: %w", err)
 	}
 
-	// Check that no-auth (0x00) is offered
-	found := false
-	for i := 0; i < nMethods; i++ {
-		if buf[i] == 0x00 {
-			found = true
-			break
+	// Send: VER(1) METHOD(1). A client that offers credentials has a reason to,
+	// so prefer them to no authentication, as C Tor does.
+	switch {
+	case s.Assigner != nil && bytes.IndexByte(methods, methodUserPass) >= 0:
+		if _, err := conn.Write([]byte{0x05, methodUserPass}); err != nil {
+			return "", err
 		}
+		return readCredentials(conn)
+	case bytes.IndexByte(methods, methodNone) >= 0:
+		_, err := conn.Write([]byte{0x05, methodNone})
+		return "", err
+	default:
+		_, _ = conn.Write([]byte{0x05, methodUnacceptable})
+		return "", fmt.Errorf("client offers no supported authentication method")
 	}
-	if !found {
-		_, _ = conn.Write([]byte{0x05, 0xFF}) // No acceptable method
-		return fmt.Errorf("client does not offer no-auth method")
-	}
-
-	// Send: VER(1) METHOD(1) - no auth (0x00)
-	_, err := conn.Write([]byte{0x05, 0x00})
-	return err
 }
 
 func (s *Server) readConnect(conn net.Conn) (string, error) {
