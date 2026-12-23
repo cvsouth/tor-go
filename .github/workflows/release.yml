@@ -180,6 +180,16 @@ jobs:
             exit 0
           fi
 
+          # GitHub does not let this token tag a commit whose workflow files differ
+          # from those on main. If main has moved on that far, leave the release to
+          # the run for the newer commit.
+          git fetch --quiet origin main
+          changed=$(git diff --name-only "$GITHUB_SHA" FETCH_HEAD -- .github/workflows)
+          if [ -n "$changed" ]; then
+            echo "::notice::Workflow files have changed on main since $GITHUB_SHA. The run for the newer commit will release."
+            exit 0
+          fi
+
           # Create release with GitHub CLI and auto-generated release notes
           gh release create ${{ steps.version.outputs.tag_name }} \
             --target "$GITHUB_SHA" \
