@@ -472,12 +472,15 @@ func (a *Assigner) retire(u *assignment) {
 	a.pool.detach(u.circ)
 }
 
-// retireExpired retires the circuits that have been in use for long enough.
-// Caller must hold a.mu.
+// retireExpired retires the circuits that have been in use for long enough, and
+// those that take no new streams because their guard does not answer. Caller must
+// hold a.mu.
 func (a *Assigner) retireExpired() {
 	maxAge := a.pool.config.MaxAge
 	for u := range a.circuits {
-		if u.isolated {
+		if !isCircuitHealthy(u.circ) {
+			a.retire(u)
+		} else if u.isolated {
 			if u.circ.StreamCount() == 0 && time.Since(u.lastUse) >= maxAge {
 				a.retire(u)
 			}
@@ -555,12 +558,7 @@ func isOnion(origin string) bool {
 	return strings.HasSuffix(strings.ToLower(strings.TrimRight(origin, ".")), ".onion")
 }
 
-// isCircuitHealthy checks if a circuit is still alive.
+// isCircuitHealthy checks if a circuit is alive and its guard answers.
 func isCircuitHealthy(circ *circuit.Circuit) bool {
-	select {
-	case <-circ.Done():
-		return false
-	default:
-		return true
-	}
+	return circ.AcceptsStreams()
 }

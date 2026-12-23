@@ -243,7 +243,7 @@ func (r *loopbackRelay) serve(tcp net.Conn) error {
 		}
 		id := c.CircID()
 		switch c.Command() {
-		case cell.CmdNetInfo:
+		case cell.CmdNetInfo, cell.CmdCreateFast: // the latter if the machine is so slow that the client tests the link
 		case cell.CmdDestroy:
 			delete(circuits, id)
 		case cell.CmdCreate2:

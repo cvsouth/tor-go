@@ -177,6 +177,7 @@ func (n *fakeNet) handle(c cell.Cell) {
 	fc := n.circs[c.CircID()]
 	n.mu.Unlock()
 	switch {
+	case c.Command() == cell.CmdCreateFast: // a test whether the link still works
 	case fc == nil:
 		n.t.Errorf("client sent command %d on unknown circuit 0x%08x", c.Command(), c.CircID())
 	case c.Command() == cell.CmdDestroy:

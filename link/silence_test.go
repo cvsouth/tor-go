@@ -1,0 +1,189 @@
+package link
+
+import (
+	"bufio"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/cvsouth/tor-go/cell"
+)
+
+// serve has the relay behind the newest link read cells and pass them on. If answer
+// is set, it also creates the circuits that it is asked for.
+func (n *linkNet) serve(answer bool) <-chan cell.Cell {
+	conn := n.relays[len(n.relays)-1]
+	cells := make(chan cell.Cell, 1000)
+	go func() {
+		r, w := cell.NewReader(bufio.NewReader(conn)), cell.NewWriter(conn)
+		for {
+			c, err := r.ReadCell()
+			if err != nil {
+				return
+			}
+			cells <- c
+			if answer && c.Command() == cell.CmdCreateFast {
+				_ = w.WriteCell(cell.NewFixedCell(c.CircID(), cell.CmdCreatedFast))
+			}
+		}
+	}()
+	return cells
+}
+
+func (n *linkNet) sendPadding() {
+	n.t.Helper()
+	if err := cell.NewWriter(n.relays[len(n.relays)-1]).WriteCell(cell.NewFixedCell(0, cell.CmdPadding)); err != nil {
+		n.t.Fatal(err)
+	}
+	synctest.Wait()
+}
+
+func isSilent(l *Link) bool {
+	synctest.Wait()
+	select {
+	case <-l.Silent():
+		return true
+	default:
+		return false
+	}
+}
+
+func TestDeadLinkIsReplacedAndClosed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newLinkNet(t)
+		share := n.get(testRelay)
+		l, cells := share.Link, n.serve(false)
+		time.Sleep(24 * time.Hour)
+		if isSilent(l) {
+			t.Fatal("link counts as silent although no answer is due")
+		}
+
+		l.ExpectAnswer()
+		time.Sleep(testAfter - time.Millisecond)
+		l.ExpectAnswer() // Must not start again
+		synctest.Wait()
+		if len(cells) != 0 {
+			t.Fatal("relay was tested too early")
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		if len(cells) != 1 {
+			t.Fatalf("relay got %d cells, want a test", len(cells))
+		}
+		if c := <-cells; c.Command() != cell.CmdCreateFast || c.CircID()&(1<<31) == 0 || [20]byte(c.Payload()) == [20]byte{} {
+			t.Errorf("relay was tested with %x", c[:30])
+		}
+
+		time.Sleep(silentAfter - time.Millisecond)
+		if isSilent(l) {
+			t.Error("link was given up too early")
+		}
+		time.Sleep(time.Millisecond)
+		if !isSilent(l) {
+			t.Fatal("link still takes streams")
+		}
+		if other := n.get(testRelay); other.Link == l {
+			t.Error("a new circuit got the silent link")
+		}
+
+		time.Sleep(deadAfter - time.Millisecond)
+		if !isOpen(l) {
+			t.Error("link was closed too early")
+		}
+		time.Sleep(time.Millisecond)
+		if isOpen(l) {
+			t.Error("dead link was not closed")
+		}
+		if !isOpen(n.get(testRelay).Link) {
+			t.Error("the new link was closed too")
+		}
+	})
+}
+
+// TestAnsweredTestKeepsLink is about an answer that does not come although the guard
+// is fine, for example because an exit cannot reach a website.
+func TestAnsweredTestKeepsLink(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newLinkNet(t)
+		l, cells := n.get(testRelay).Link, n.serve(true)
+		for range 3 {
+			l.ExpectAnswer()
+			time.Sleep(time.Hour)
+			if isSilent(l) {
+				t.Fatal("link was given up although the relay answered")
+			}
+			if len(cells) != 2 {
+				t.Fatalf("relay got %d cells, want 2", len(cells))
+			}
+			create, destroy := <-cells, <-cells
+			if create.Command() != cell.CmdCreateFast || destroy.Command() != cell.CmdDestroy || destroy.CircID() != create.CircID() {
+				t.Errorf("relay got %x and %x, want CREATE_FAST and then DESTROY for the same circuit", create[:5], destroy[:5])
+			}
+			if len(l.CircIDs) != 0 || len(l.circuits) != 0 {
+				t.Error("the test left a circuit behind")
+			}
+		}
+	})
+}
+
+// TestAnyCellKeepsLink checks that a slow link is not given up: what counts is that
+// something arrives, not whether it is the answer.
+func TestAnyCellKeepsLink(t *testing.T) {
+	const ms = time.Millisecond
+	synctest.Test(t, func(t *testing.T) {
+		n := newLinkNet(t)
+		l, cells := n.get(testRelay).Link, n.serve(false)
+		for range 100 {
+			l.ExpectAnswer()
+			time.Sleep(testAfter + silentAfter - ms)
+			n.sendPadding()
+		}
+		if isSilent(l) {
+			t.Fatal("link was given up although cells arrive")
+		}
+		if len(cells) != 1 {
+			t.Errorf("relay was tested %d times without having answered, want once", len(cells))
+		}
+
+		// A stall that ends in time costs new streams, but not those that are open.
+		for range 3 {
+			l.ExpectAnswer()
+			time.Sleep(testAfter + silentAfter + deadAfter - ms)
+			if !isSilent(l) {
+				t.Error("silent link still takes streams")
+			}
+			n.sendPadding()
+			time.Sleep(time.Hour)
+			if !isOpen(l) {
+				t.Fatal("link was closed although a cell arrived in time")
+			}
+		}
+		l.ExpectAnswer()
+		time.Sleep(testAfter + silentAfter + deadAfter)
+		if isOpen(l) {
+			t.Error("link was not closed when it stalled again and did not recover")
+		}
+	})
+}
+
+// TestBlockedWriteOnDeadLink checks that the steps are taken in time when the
+// connection does not even take the cells any more.
+func TestBlockedWriteOnDeadLink(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newLinkNet(t)
+		l := n.get(testRelay).Link
+		blocked := make(chan error)
+		// The test cell would wait for a lock of net.Pipe, which stops the clock.
+		l.watch.testing = true
+		l.ExpectAnswer()
+		go func() { blocked <- l.Writer.WriteCell(cell.NewFixedCell(1<<31, cell.CmdRelay)) }()
+		time.Sleep(testAfter + silentAfter)
+		if !isSilent(l) {
+			t.Error("link still takes streams")
+		}
+		time.Sleep(deadAfter)
+		if err := <-blocked; err == nil {
+			t.Error("write on a dead link succeeded")
+		}
+	})
+}
