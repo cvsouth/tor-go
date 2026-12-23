@@ -146,6 +146,9 @@ type loopbackRelay struct {
 	// onCell, if set, is called for each cell before it is handled, with the number
 	// of its connection. It can block, and returns whether to ignore the cell.
 	onCell func(conn int32, c cell.Cell) bool
+	// hold, if set, returns whether to keep a cell back for now. It is asked again
+	// after each other cell on the connection.
+	hold func(c cell.Cell) bool
 }
 
 func newLoopbackRelay(t *testing.T) *loopbackRelay {
@@ -268,18 +271,18 @@ func (r *loopbackRelay) serve(tcp net.Conn) error {
 		}
 	}
 
+	var held []cell.Cell
 	circuits := make(map[uint32][]relayHop)
 	for {
-		c, err := in.ReadCell()
+		c, err := r.nextCell(connNum, in, &held)
 		if err != nil {
 			return nil // the client closed the link
 		}
-		if r.onCell != nil && r.onCell(connNum, c) {
-			continue
-		}
 		id := c.CircID()
 		switch c.Command() {
-		case cell.CmdNetInfo, cell.CmdCreateFast: // the latter if the machine is so slow that the client tests the link
+		case cell.CmdNetInfo:
+		case cell.CmdCreateFast: // the machine is so slow that the client tests the link
+			_ = out.WriteCell(cell.NewFixedCell(id, cell.CmdCreatedFast))
 		case cell.CmdDestroy:
 			delete(circuits, id)
 		case cell.CmdCreate2:
@@ -302,6 +305,30 @@ func (r *loopbackRelay) serve(tcp net.Conn) error {
 			}
 		default:
 			return fmt.Errorf("unexpected cell command %d", c.Command())
+		}
+	}
+}
+
+// nextCell returns the next cell to handle: one that was held back, or one from the
+// client.
+func (r *loopbackRelay) nextCell(connNum int32, in *cell.Reader, held *[]cell.Cell) (cell.Cell, error) {
+	for {
+		var c cell.Cell
+		if i := slices.IndexFunc(*held, func(c cell.Cell) bool { return !r.hold(c) }); i >= 0 {
+			c = (*held)[i]
+			*held = slices.Delete(*held, i, i+1)
+		} else {
+			var err error
+			if c, err = in.ReadCell(); err != nil {
+				return nil, err
+			}
+			if r.hold != nil && r.hold(c) {
+				*held = append(*held, c)
+				continue
+			}
+		}
+		if r.onCell == nil || !r.onCell(connNum, c) {
+			return c, nil
 		}
 	}
 }
