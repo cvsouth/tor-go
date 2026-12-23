@@ -126,6 +126,9 @@ func parseSignedDescriptor(text string) (*DescriptorOuter, error) {
 			inSuperencrypted = true
 
 		case strings.Contains(line, "-----END MESSAGE-----"):
+			if d.Superencrypted != nil {
+				return nil, fmt.Errorf("more than one superencrypted layer")
+			}
 			if inSuperencrypted {
 				before := strings.TrimSpace(strings.TrimSuffix(line, "-----END MESSAGE-----"))
 				if before != "" {
