@@ -55,7 +55,7 @@ func inRefreshTestWithNetwork(
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			refreshConsensus(ctx, cb, fetch, nil, online)
+			refreshConsensus(ctx, cb, fetch, nil, online, newAppRequests())
 		}()
 		test(t, cb)
 		cancel()
@@ -235,6 +235,60 @@ func TestRefreshConsensusBackOffRestarts(t *testing.T) {
 	}
 }
 
+// TestRefreshConsensusOnRequest verifies that a request has a client whose consensus is
+// too old try again, but not more than once a minute, and not while the client works or
+// if the directories have nothing newer.
+func TestRefreshConsensusOnRequest(t *testing.T) {
+	const tooOldAfter, end = 27 * time.Hour, 50 * time.Hour // of consensus and test
+	for _, tc := range []struct {
+		name  string
+		err   error
+		every time.Duration // between requests
+		wait  time.Duration // the longest that a request waits for an attempt when it is too old
+	}{
+		{"asks all the time", errors.New("unreachable"), time.Second, minRefreshRetry + changeCheckInterval},
+		{"asks now and then", errors.New("unreachable"), 7 * time.Minute, changeCheckInterval},
+		{"nothing newer", &clockError{}, time.Second, 0},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			start, requests := time.Now(), newAppRequests()
+			close(requests.started)
+			ctx, cancel := context.WithTimeout(t.Context(), end)
+			defer cancel()
+			var attempts []time.Time
+			cb := &circuitBuilder{consensus: latestConsensus(), logger: testLogger()}
+			go refreshConsensus(ctx, cb, func() (*directory.Consensus, error) {
+				attempts = append(attempts, time.Now())
+				return nil, tc.err
+			}, nil, always, requests)
+			for ; ctx.Err() == nil; time.Sleep(tc.every) {
+				_ = requests.wait()
+			}
+			synctest.Wait()
+
+			early, late := 0, 0
+			for i, at := range attempts[1:] {
+				wait := at.Sub(attempts[i])
+				if wait < minRefreshRetry {
+					t.Errorf("%s: two attempts within %v", tc.name, wait)
+				}
+				if attempts[i].Sub(start) <= tooOldAfter {
+					early++
+					continue
+				}
+				late++
+				if limit := max(tc.wait, tc.every+changeCheckInterval); tc.wait > 0 && wait > limit {
+					t.Errorf("%s: no attempt for %v, want one within %v", tc.name, wait, limit)
+				}
+			}
+			// Without requests there are about 4 in an hour.
+			if early > 200 || tc.wait == 0 && late > 200 {
+				t.Errorf("%s: %d attempts in 27 hours, %d in the next 23", tc.name, early, late)
+			}
+		})
+	}
+}
+
 // askForCircuits asks for a circuit every 5 seconds for the given time, as the circuit
 // pool does while applications wait for one. It returns after how long they are no
 // longer refused, or 0 if they always are.
@@ -395,7 +449,7 @@ func TestRefreshConsensusCompletes(t *testing.T) {
 			if completed == 9 {
 				cancel()
 			}
-		}, always)
+		}, always, newAppRequests())
 		if refreshes != 8 || completed != 9 {
 			t.Errorf("asked for missing microdescriptors %d times in %d refreshes", completed, refreshes)
 		}

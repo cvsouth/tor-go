@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"runtime"
@@ -28,7 +30,7 @@ func attempts(failures int, online func() bool) []time.Duration {
 			return errors.New("no luck")
 		}
 		return nil
-	}, online)
+	}, online, newAppRequests())
 	return made
 }
 
@@ -90,6 +92,78 @@ func TestStartUpWithCacheButNoNetwork(t *testing.T) {
 			t.Errorf("started after %v and %d attempts, want 2 attempts and just over %v", took, len(made), up)
 		}
 	})
+}
+
+// TestStartUpOnRequest verifies that a client that cannot reach the directories tries
+// again soon if an application asks, but not more than once a minute, and that this
+// changes nothing if there is no network or if only the clock is wrong.
+func TestStartUpOnRequest(t *testing.T) {
+	const works = 10 * time.Hour // until the user has logged in to the network
+	unreachable := errors.New("unreachable")
+	for _, tc := range []struct {
+		name     string
+		err      error
+		offline  bool
+		every    time.Duration // between requests
+		min, max int           // attempts until then
+	}{
+		{"asks all the time", unreachable, false, time.Second, 540, 601},
+		{"asks every 20 minutes", unreachable, false, 20 * time.Minute, 30, 200},
+		{"no network", unreachable, true, time.Second, 20, 21},
+		{"wrong clock", &clockError{}, false, time.Second, 20, 100},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			start, requests := time.Now(), newAppRequests()
+			working := func() bool { return time.Since(start) >= works }
+			var last time.Time
+			made := 0
+			go func() {
+				defer close(requests.started)
+				startUp(func() error {
+					if wait := time.Since(last); wait < minRefreshRetry && !tc.offline {
+						t.Errorf("%s: two attempts within %v", tc.name, wait)
+					}
+					last = time.Now()
+					if made++; working() {
+						return nil
+					}
+					return tc.err
+				}, func() bool { return !tc.offline || working() }, requests)
+			}()
+			for ; time.Since(start) < works; time.Sleep(tc.every) {
+				go func() { _ = requests.wait() }()
+			}
+			asked := time.Now()
+			if err := requests.wait(); tc.err == unreachable && err != nil {
+				t.Errorf("%s: a request after the login: %v", tc.name, err)
+			}
+			if took := time.Since(asked); tc.err == unreachable && took > minRefreshRetry+changeCheckInterval {
+				t.Errorf("%s: started %v after the request", tc.name, took)
+			}
+			if made < tc.min || made > tc.max {
+				t.Errorf("%s: %d attempts, want %d to %d", tc.name, made, tc.min, tc.max)
+			}
+			<-requests.started
+		})
+	}
+}
+
+// TestRequestsWait verifies how long a request waits for the client to start.
+func TestRequestsWait(t *testing.T) {
+	for starts, want := range map[time.Duration]time.Duration{
+		0: 0, 30 * time.Second: 30 * time.Second, 3 * time.Minute: maxHold,
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			requests, start := newAppRequests(), time.Now()
+			time.AfterFunc(starts, func() { close(requests.started) })
+			synctest.Wait()
+			err := requests.wait()
+			if took := time.Since(start); took != want || (err == nil) != (starts <= maxHold) {
+				t.Errorf("client starts after %v: waited %v, error %v", starts, took, err)
+			}
+			time.Sleep(starts) // the timer has to end before the test
+		})
+	}
 }
 
 // setClockAt makes the clock differ from the time by the given amount from the
@@ -226,10 +300,10 @@ func TestNotReady(t *testing.T) {
 			{"fast clock", fast, false, []string{"clock seems to be fast", clockTime(now), clockTime(fast.validUntil), "check the date", "Trying again in 1m30s"}},
 			{"no network", other, true, []string{"no network connection", "will start when there is one"}},
 			{"only the network is missing", nil, true, []string{"no network connection", "will start when there is one"}},
-			{"other", other, false, []string{other.Error(), "firewall", "clock says " + clockTime(now)[:10], "Trying again in 1m30s"}},
+			{"other", other, false, []string{other.Error(), "firewall", "clock says " + clockTime(now)[:10], "Trying again in 1m30s, or sooner if an application"}},
 		} {
 			got := notReady(tc.err, tc.offline, 90*time.Second)
-			for _, want := range append(tc.want, "Not ready", "proxy is not running", "Ctrl-C") {
+			for _, want := range append(tc.want, "Not ready", "Applications have to wait", "Ctrl-C") {
 				if !strings.Contains(got, want) {
 					t.Errorf("%s: %q is missing from:\n%s", tc.name, want, got)
 				}
@@ -248,7 +322,8 @@ func TestHasRoute(t *testing.T) {
 }
 
 // TestInterruptWhileNotReady runs the client in another process, where it cannot
-// start, and verifies that it says so, keeps running, and ends on Ctrl-C.
+// start, and verifies that it says so, keeps running, lets a request wait, and ends on
+// Ctrl-C.
 func TestInterruptWhileNotReady(t *testing.T) {
 	const child = "TOR_CLIENT_TEST_NOT_READY"
 	if os.Getenv(child) != "" {
@@ -270,10 +345,14 @@ func TestInterruptWhileNotReady(t *testing.T) {
 		t.Fatal(err)
 	}
 	timeout := time.AfterFunc(20*time.Second, func() { _ = cmd.Process.Kill() })
-	lines, waiting := bufio.NewScanner(out), false
+	lines, waiting, proxy := bufio.NewScanner(out), false, ""
 	for lines.Scan() {
+		if _, addr, ok := strings.Cut(lines.Text(), "Starting SOCKS5 proxy on "); ok {
+			proxy = strings.TrimSuffix(addr, "...")
+		}
 		if strings.Contains(lines.Text(), "Press Ctrl-C to quit") {
 			waiting = true
+			checkRequestWaits(t, proxy)
 			if err := cmd.Process.Signal(os.Interrupt); err != nil {
 				t.Error(err)
 			}
@@ -285,5 +364,26 @@ func TestInterruptWhileNotReady(t *testing.T) {
 	}
 	if !timeout.Stop() {
 		t.Error("the client did not end on Ctrl-C")
+	}
+}
+
+// checkRequestWaits verifies that the proxy accepts a request and does not answer it.
+func checkRequestWaits(t *testing.T, proxy string) {
+	conn, err := net.Dial("tcp", proxy)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	defer func() { _ = conn.Close() }()
+	var reply [2]byte
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	_, _ = conn.Write([]byte{5, 1, 0})
+	if _, err := io.ReadFull(conn, reply[:]); err != nil || reply != [2]byte{5, 0} {
+		t.Errorf("handshake: got %v, %v", reply, err)
+	}
+	_, _ = conn.Write([]byte{5, 1, 0, 1, 192, 0, 2, 1, 0, 80})
+	_ = conn.SetDeadline(time.Now().Add(200 * time.Millisecond))
+	if n, err := conn.Read(reply[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("the request did not wait: got %v, %v", reply[:n], err)
 	}
 }

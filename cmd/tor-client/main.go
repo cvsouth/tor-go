@@ -56,19 +56,23 @@ func main() {
 	cache := &directory.Cache{Dir: cacheDir(logger)}
 	cb := newCircuitBuilder(logger)
 	cb.guards.Dir, cb.guards.Logger = cache.Dir, logger // before bootstrap, which may build circuits
-	startUp(func() error { return bootstrap(consensusFromCache(cache), cb, cache) }, hasNetwork)
-
-	fmt.Println("\nStarting circuit pool...")
-	go refreshConsensus(context.Background(), cb, func() (*directory.Consensus, error) {
-		return fetchConsensus(cb, cache)
-	}, func(consensus *directory.Consensus) {
-		askForMicrodescriptors(fetchMicrodescs, directoryCachesFor(cb, consensus, 1), consensus, nil, logger)
-		saveMicrodescriptors(consensus, cache, logger)
-	}, hasNetwork)
-	pool := circpool.NewPool(&poolBuilder{cb: cb}, circpool.PoolConfig{Size: 3, Logger: logger})
+	requests := newAppRequests()
+	go func() {
+		startUp(func() error { return bootstrap(consensusFromCache(cache), cb, cache) }, hasNetwork, requests)
+		close(requests.started)
+		sayReady(ln.Addr())
+		refreshConsensus(context.Background(), cb, func() (*directory.Consensus, error) {
+			return fetchConsensus(cb, cache)
+		}, func(consensus *directory.Consensus) {
+			askForMicrodescriptors(fetchMicrodescs, directoryCachesFor(cb, consensus, 1), consensus, nil, logger)
+			saveMicrodescriptors(consensus, cache, logger)
+		}, hasNetwork, requests)
+	}()
+	pool := circpool.NewPool(&poolBuilder{cb: cb, started: requests.started}, circpool.PoolConfig{Size: 3, Logger: logger})
 	assigner := circpool.NewAssigner(pool)
 
-	if err := runSOCKSProxy(ln, pool, assigner, cb, logger); err != nil {
+	// It runs from the beginning, as startUp has to know of requests. They wait.
+	if err := runSOCKSProxy(ln, pool, assigner, cb, requests, logger); err != nil {
 		fmt.Fprintf(os.Stderr, "SOCKS5 server error: %v\n", err)
 		_ = logFile.Close()
 		os.Exit(1)
@@ -438,9 +442,17 @@ func countNtorKeys(relays []directory.Relay) int {
 	return count
 }
 
+// sayReady tells the user that the client has started, and how to use it.
+func sayReady(proxy net.Addr) {
+	fmt.Printf("Ready. Use: curl --socks5-hostname %s http://example.com\n", proxy)
+}
+
 // runSOCKSProxy serves the connections that arrive at ln until the client is told to
 // stop, and then returns nil.
-func runSOCKSProxy(ln net.Listener, pool *circpool.Pool, assigner *circpool.Assigner, cb *circuitBuilder, logger *slog.Logger) error {
+func runSOCKSProxy(
+	ln net.Listener, pool *circpool.Pool, assigner *circpool.Assigner, cb *circuitBuilder,
+	requests *appRequests, logger *slog.Logger,
+) error {
 	fmt.Printf("\nStarting SOCKS5 proxy on %s...\n", ln.Addr())
 
 	onions := onion.NewClient(cb, cb.currentConsensus, logger)
@@ -450,6 +462,7 @@ func runSOCKSProxy(ln net.Listener, pool *circpool.Pool, assigner *circpool.Assi
 		OnionDialer: func(req circpool.Request) (io.ReadWriteCloser, error) {
 			return onions.Connect(req.Host, req.Port, req.Isolation)
 		},
+		WaitReady: requests.wait,
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -464,7 +477,6 @@ func runSOCKSProxy(ln net.Listener, pool *circpool.Pool, assigner *circpool.Assi
 		pool.Close()
 	}()
 
-	fmt.Printf("Ready. Use: curl --socks5-hostname %s http://example.com\n", ln.Addr())
 	if err := srv.Serve(ln); !errors.Is(err, net.ErrClosed) {
 		return err
 	}
@@ -485,7 +497,8 @@ func relayInfoFromConsensus(relay *directory.Relay) *descriptor.RelayInfo {
 // poolBuilder wraps circuitBuilder to implement circpool.ExitBuilder.
 // It builds circuits with a random exit that allows the port.
 type poolBuilder struct {
-	cb *circuitBuilder
+	cb      *circuitBuilder
+	started <-chan struct{} // if not nil, builds wait until it is closed
 }
 
 func (pb *poolBuilder) Build() (*circuit.Circuit, io.Closer, error) {
@@ -494,6 +507,9 @@ func (pb *poolBuilder) Build() (*circuit.Circuit, io.Closer, error) {
 }
 
 func (pb *poolBuilder) BuildExit(port uint16) (*circuit.Circuit, io.Closer, func(uint16) bool, error) {
+	if pb.started != nil {
+		<-pb.started
+	}
 	built, exit, err := pb.cb.buildOrdinaryCircuit(buildAttempts, func(consensus *directory.Consensus, guard *directory.Relay) (*directory.Relay, error) {
 		return selectExit(consensus, port, guard)
 	})
