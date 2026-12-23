@@ -14,6 +14,7 @@ A complete Tor client implementation written in pure Go.
 - Directory authority consensus fetching with cryptographic signature validation
 - Bandwidth-weighted relay selection (guard, middle, exit)
 - Persistent entry guards, so that few relays ever see the client's address
+- A small, lasting set of relays next to the guard for onion services (vanguards-lite), so that a hostile service cannot easily find the guard
 - Minimal dependencies: `golang.org/x/crypto` and `filippo.io/edwards25519`
 
 ## Quick Start
@@ -91,7 +92,7 @@ go get github.com/cvsouth/tor-go
 
 The [example in package `socks`](socks/example_test.go) is a complete program that fetches a page through Tor. Start from it: the packages are building blocks, and some protections exist only if a program puts them together as the example does.
 
-- **Entry guards** come from `pathselect.Guards`. `pathselect.SelectPath` draws a new guard for every circuit.
+- **Entry guards** come from `pathselect.Guards`. `pathselect.SelectPath` draws a new guard for every circuit. Circuits for onion services also need `pathselect.Vanguards`.
 - **The identity of the guard** is checked by `link.Links` and `link.HandshakeWithPinning`, but not by `link.Handshake`.
 - **The consensus** has to be checked with `directory.ValidateSignatures` and `directory.ValidateFreshness`.
 - **Isolation** comes from `circpool.Assigner`.

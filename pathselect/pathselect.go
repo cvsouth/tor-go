@@ -132,6 +132,11 @@ func guardWeight(consensus *directory.Consensus, r *directory.Relay) int64 {
 // SelectMiddle selects a middle relay with Fast+Running flags, not in the same network range (/16 for
 // IPv4, /32 for IPv6) or family as guard or exit.
 func SelectMiddle(consensus *directory.Consensus, guard, exit *directory.Relay) (*directory.Relay, error) {
+	return selectMiddle(consensus, func(r *directory.Relay) bool { return !conflict(r, guard) && !conflict(r, exit) })
+}
+
+// selectMiddle selects a relay by middle weight among those that suit the caller.
+func selectMiddle(consensus *directory.Consensus, suits func(*directory.Relay) bool) (*directory.Relay, error) {
 	var candidates []*directory.Relay
 	var weights []int64
 
@@ -144,7 +149,7 @@ func SelectMiddle(consensus *directory.Consensus, guard, exit *directory.Relay) 
 
 	for i := range consensus.Relays {
 		r := &consensus.Relays[i]
-		if !isMiddleCandidate(r, guard, exit) {
+		if !r.Flags.Fast || !r.Flags.Running || !r.Flags.Valid || !r.HasNtorKey || !suits(r) {
 			continue
 		}
 		candidates = append(candidates, r)
@@ -211,13 +216,6 @@ func (mw middleWeights) forRelay(r *directory.Relay) int64 {
 	default:
 		return mw.wmm
 	}
-}
-
-func isMiddleCandidate(r, guard, exit *directory.Relay) bool {
-	if !r.Flags.Fast || !r.Flags.Running || !r.Flags.Valid || !r.HasNtorKey {
-		return false
-	}
-	return !conflict(r, guard) && !conflict(r, exit)
 }
 
 // sameNetwork reports whether two relays have IPv4 addresses in the same /16 or IPv6
