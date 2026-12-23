@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -600,7 +601,7 @@ func TestGuardsStateFile(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode().Perm() != 0600 {
+		if info.Mode().Perm() != 0600 && runtime.GOOS != "windows" { // which has no such permissions
 			t.Errorf("state file has mode %v, want 0600", info.Mode())
 		}
 		if files, _ := os.ReadDir(n.guards.Dir); len(files) != 1 {

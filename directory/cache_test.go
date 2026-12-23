@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -499,7 +500,8 @@ func TestCacheFilePermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := info.Mode().Perm(); perm != 0600 {
+	// Windows has no such permissions: a file is protected like its directory.
+	if perm := info.Mode().Perm(); perm != 0600 && runtime.GOOS != "windows" {
 		t.Fatalf("expected 0600 permissions, got %o", perm)
 	}
 }
