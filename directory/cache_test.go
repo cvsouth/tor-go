@@ -3,11 +3,10 @@ package directory
 import (
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha1"
-	"crypto/x509"
-	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -140,6 +139,68 @@ func TestCacheSaveAndLoadMicrodescriptors(t *testing.T) {
 	}
 }
 
+func TestCacheMicrodescriptorPathData(t *testing.T) {
+	cache := &Cache{Dir: t.TempDir()}
+	relay := Relay{
+		MicrodescDigest: "abc", HasNtorKey: true, HasEd25519: true, Ed25519ID: [32]byte{1},
+		Family: []string{"$AA"}, FamilyIDs: []string{"ed25519:x"}, ExitPolicy: "accept 80,443",
+	}
+	if err := cache.SaveMicrodescriptors([]Relay{relay}); err != nil {
+		t.Fatalf("SaveMicrodescriptors: %v", err)
+	}
+
+	loaded := []Relay{{MicrodescDigest: "abc"}}
+	if n := cache.LoadMicrodescriptors(loaded); n != 1 || !reflect.DeepEqual(loaded[0], relay) {
+		t.Errorf("loaded %d relays: %+v\nwant %+v", n, loaded[0], relay)
+	}
+}
+
+// TestCacheIgnoresOldMicrodescriptorFormat uses a file as written before families
+// and exit policies were cached. Using it would leave them unknown until the
+// relays publish new microdescriptors.
+func TestCacheIgnoresOldMicrodescriptorFormat(t *testing.T) {
+	cache := &Cache{Dir: t.TempDir()}
+	key := strings.Repeat("1,", 31) + "1"
+	old := `{"relays":{"abc":{"ntor_onion_key":[` + key + `],"ed25519_id":[` + key + `],"has_ntor_key":true,"has_ed25519":true}}}`
+	if err := os.WriteFile(filepath.Join(cache.Dir, "microdescriptors.json"), []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	relays := []Relay{{MicrodescDigest: "abc"}}
+	if n := cache.LoadMicrodescriptors(relays); n != 0 || relays[0].HasNtorKey {
+		t.Fatalf("loaded %d relays from the old format, want them fetched again", n)
+	}
+	relays[0].HasNtorKey = true
+	if err := cache.SaveMicrodescriptors(relays); err != nil {
+		t.Fatalf("SaveMicrodescriptors over the old format: %v", err)
+	}
+	if n := cache.LoadMicrodescriptors([]Relay{{MicrodescDigest: "abc"}}); n != 1 {
+		t.Fatalf("loaded %d relays after replacing the old format, want 1", n)
+	}
+}
+
+// TestCacheNoEdConsensus checks that the NoEdConsensus flag is applied from the
+// consensus at hand, not from the one that was current when the cache was written.
+func TestCacheNoEdConsensus(t *testing.T) {
+	cache := &Cache{Dir: t.TempDir()}
+	noEd := RelayFlags{NoEdConsensus: true}
+	err := cache.SaveMicrodescriptors([]Relay{
+		{MicrodescDigest: "known", HasNtorKey: true, HasEd25519: true},
+		{MicrodescDigest: "dropped", HasNtorKey: true, Flags: noEd},
+	})
+	if err != nil {
+		t.Fatalf("SaveMicrodescriptors: %v", err)
+	}
+	relays := []Relay{{MicrodescDigest: "known", Flags: noEd}, {MicrodescDigest: "dropped"}}
+	cache.LoadMicrodescriptors(relays)
+	if !relays[0].HasNtorKey || relays[0].HasEd25519 {
+		t.Error("the identity of a relay that now has the NoEdConsensus flag should be ignored")
+	}
+	if relays[1].HasNtorKey {
+		t.Error("a relay cached without its identity should be fetched again")
+	}
+}
+
 func TestCacheLoadMicrodescriptorsMissing(t *testing.T) {
 	cache := &Cache{Dir: t.TempDir()}
 	relays := []Relay{{MicrodescDigest: "abc"}}
@@ -204,26 +265,16 @@ func TestCacheCorruptedJSON(t *testing.T) {
 }
 
 func TestCacheSaveAndLoadKeyCerts(t *testing.T) {
-	dir := t.TempDir()
-	cache := &Cache{Dir: dir}
+	cache := &Cache{Dir: t.TempDir()}
+	signingKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	identityKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	fp := fingerprintFromKey(&identityKey.PublicKey)
+	registerTestFingerprint(t, fp)
 
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
+	certs, err := ParseKeyCerts(buildTestKeyCert(t, fp, time.Now().Add(365*24*time.Hour), signingKey, identityKey))
+	if err != nil || len(certs) != 1 {
+		t.Fatalf("ParseKeyCerts: %d certs, err %v", len(certs), err)
 	}
-	derBytes := x509.MarshalPKCS1PublicKey(&key.PublicKey)
-	digest := sha1.Sum(derBytes)
-	skDigest := strings.ToUpper(hex.EncodeToString(digest[:]))
-
-	certs := []KeyCert{
-		{
-			IdentityFingerprint: "F533C81CEF0BC0267857C99B2F471ADF249FA232",
-			SigningKeyDigest:    skDigest,
-			SigningKey:          &key.PublicKey,
-			Expires:             time.Now().Add(365 * 24 * time.Hour),
-		},
-	}
-
 	if err := cache.SaveKeyCerts(certs); err != nil {
 		t.Fatalf("SaveKeyCerts: %v", err)
 	}
@@ -241,32 +292,51 @@ func TestCacheSaveAndLoadKeyCerts(t *testing.T) {
 	if loaded[0].SigningKeyDigest != certs[0].SigningKeyDigest {
 		t.Fatal("signing key digest mismatch")
 	}
-	if loaded[0].SigningKey.N.Cmp(key.N) != 0 {
+	if !loaded[0].SigningKey.Equal(&signingKey.PublicKey) {
 		t.Fatal("signing key mismatch")
+	}
+	if !loaded[0].Expires.Equal(certs[0].Expires) {
+		t.Fatal("expiry mismatch")
 	}
 }
 
-func TestCacheLoadKeyCertsExpiredFiltered(t *testing.T) {
-	dir := t.TempDir()
-	cache := &Cache{Dir: dir}
-
-	key, _ := rsa.GenerateKey(rand.Reader, 2048)
-	certs := []KeyCert{
-		{
-			IdentityFingerprint: "F533C81CEF0BC0267857C99B2F471ADF249FA232",
-			SigningKeyDigest:    "ABCD",
-			SigningKey:          &key.PublicKey,
-			Expires:             time.Now().Add(-24 * time.Hour), // expired
-		},
+// TestCacheLoadKeyCertsRejected checks that the cache is not trusted: what it
+// holds must pass the same checks as a certificate from the network.
+func TestCacheLoadKeyCertsRejected(t *testing.T) {
+	signingKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	identityKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	attackerKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	fp := fingerprintFromKey(&identityKey.PublicKey)
+	registerTestFingerprint(t, fp)
+	valid := buildTestKeyCert(t, fp, time.Now().Add(time.Hour), signingKey, identityKey)
+	expired := buildTestKeyCert(t, fp, time.Now().Add(-24*time.Hour), signingKey, identityKey)
+	forged := strings.Replace(valid, rsaPublicKeyPEM(&signingKey.PublicKey), rsaPublicKeyPEM(&attackerKey.PublicKey), 1)
+	// Written by versions that did not verify certificates before caching them.
+	oldFormat, _ := json.Marshal([]map[string]any{{
+		"identity_fingerprint": fp,
+		"signing_key_digest":   fingerprintFromKey(&attackerKey.PublicKey),
+		"signing_key_pem":      rsaPublicKeyPEM(&attackerKey.PublicKey),
+		"expires":              time.Now().Add(time.Hour),
+	}})
+	entry := func(text string) []byte {
+		data, _ := json.Marshal([]cachedKeyCert{{Text: text}})
+		return data
 	}
 
-	if err := cache.SaveKeyCerts(certs); err != nil {
-		t.Fatal(err)
-	}
-
-	_, err := cache.LoadKeyCerts()
-	if err == nil {
-		t.Fatal("expected error for expired certs")
+	for name, data := range map[string][]byte{
+		"expired":    entry(expired),
+		"forged":     entry(forged),
+		"old format": oldFormat,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cache := &Cache{Dir: t.TempDir()}
+			if err := os.WriteFile(filepath.Join(cache.Dir, "keycerts.json"), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if certs, err := cache.LoadKeyCerts(); err == nil {
+				t.Fatalf("expected an error, loaded %d certs", len(certs))
+			}
+		})
 	}
 }
 

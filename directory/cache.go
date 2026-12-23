@@ -1,9 +1,7 @@
 package directory
 
 import (
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -31,8 +29,14 @@ type cachedConsensus struct {
 	FreshUntil time.Time `json:"fresh_until"`
 }
 
+// microdescriptorCacheVersion must change when cachedRelay gains a field that
+// has to be read from the microdescriptor again. Version 2 added the families
+// and the exit policy; the format before it had no version.
+const microdescriptorCacheVersion = 2
+
 // cachedMicrodescriptors is the on-disk format for cached microdescriptor data.
 type cachedMicrodescriptors struct {
+	Version int `json:"version"`
 	// Relays stores the microdescriptor-derived fields keyed by MicrodescDigest.
 	Relays map[string]cachedRelay `json:"relays"`
 }
@@ -42,6 +46,9 @@ type cachedRelay struct {
 	Ed25519ID    [32]byte `json:"ed25519_id"`
 	HasNtorKey   bool     `json:"has_ntor_key"`
 	HasEd25519   bool     `json:"has_ed25519"`
+	Family       []string `json:"family,omitempty"`
+	FamilyIDs    []string `json:"family_ids,omitempty"`
+	ExitPolicy   string   `json:"exit_policy"`
 }
 
 // LoadConsensus attempts to load a cached consensus. Returns the consensus text
@@ -102,7 +109,8 @@ func (c *Cache) SaveConsensus(text string, freshUntil, validUntil time.Time) err
 }
 
 // LoadMicrodescriptors loads cached microdescriptor data and applies it to the
-// given relay slice. Returns the number of relays updated.
+// given relay slice. Returns the number of relays updated, which is 0 if another
+// version wrote the cache.
 func (c *Cache) LoadMicrodescriptors(relays []Relay) int {
 	if c.Dir == "" {
 		return 0
@@ -115,6 +123,9 @@ func (c *Cache) LoadMicrodescriptors(relays []Relay) int {
 	if err := json.Unmarshal(data, &cached); err != nil {
 		return 0
 	}
+	if cached.Version != microdescriptorCacheVersion {
+		return 0
+	}
 	count := 0
 	for i := range relays {
 		cr, ok := cached.Relays[relays[i].MicrodescDigest]
@@ -123,8 +134,13 @@ func (c *Cache) LoadMicrodescriptors(relays []Relay) int {
 		}
 		relays[i].NtorOnionKey = cr.NtorOnionKey
 		relays[i].HasNtorKey = cr.HasNtorKey
-		relays[i].Ed25519ID = cr.Ed25519ID
-		relays[i].HasEd25519 = cr.HasEd25519
+		if cr.HasEd25519 && !relays[i].Flags.NoEdConsensus {
+			relays[i].Ed25519ID = cr.Ed25519ID
+			relays[i].HasEd25519 = true
+		}
+		relays[i].Family = cr.Family
+		relays[i].FamilyIDs = cr.FamilyIDs
+		relays[i].ExitPolicy = cr.ExitPolicy
 		count++
 	}
 	return count
@@ -139,10 +155,12 @@ func (c *Cache) SaveMicrodescriptors(relays []Relay) error {
 		return fmt.Errorf("create cache dir: %w", err)
 	}
 	cached := cachedMicrodescriptors{
-		Relays: make(map[string]cachedRelay),
+		Version: microdescriptorCacheVersion,
+		Relays:  make(map[string]cachedRelay),
 	}
 	for _, r := range relays {
-		if !r.HasNtorKey || r.MicrodescDigest == "" {
+		// With NoEdConsensus the identity in the microdescriptor was not kept.
+		if !r.HasNtorKey || r.MicrodescDigest == "" || r.Flags.NoEdConsensus {
 			continue
 		}
 		cached.Relays[r.MicrodescDigest] = cachedRelay{
@@ -150,6 +168,9 @@ func (c *Cache) SaveMicrodescriptors(relays []Relay) error {
 			Ed25519ID:    r.Ed25519ID,
 			HasNtorKey:   r.HasNtorKey,
 			HasEd25519:   r.HasEd25519,
+			Family:       r.Family,
+			FamilyIDs:    r.FamilyIDs,
+			ExitPolicy:   r.ExitPolicy,
 		}
 	}
 	data, err := json.Marshal(cached)
@@ -160,14 +181,14 @@ func (c *Cache) SaveMicrodescriptors(relays []Relay) error {
 }
 
 // cachedKeyCert is the on-disk format for a cached authority key certificate.
+// Only the certificate itself is stored, so that loading it verifies its
+// signatures again instead of trusting the contents of the cache.
 type cachedKeyCert struct {
-	IdentityFingerprint string    `json:"identity_fingerprint"`
-	SigningKeyDigest    string    `json:"signing_key_digest"`
-	SigningKeyPEM       string    `json:"signing_key_pem"`
-	Expires             time.Time `json:"expires"`
+	Text string `json:"text"`
 }
 
-// LoadKeyCerts loads cached authority key certificates.
+// LoadKeyCerts loads cached authority key certificates, applying the same
+// checks as ParseKeyCerts does to certificates from the network.
 func (c *Cache) LoadKeyCerts() ([]KeyCert, error) {
 	if c.Dir == "" {
 		return nil, fmt.Errorf("cache directory not set")
@@ -181,26 +202,13 @@ func (c *Cache) LoadKeyCerts() ([]KeyCert, error) {
 		return nil, err
 	}
 
-	now := time.Now()
 	var certs []KeyCert
 	for _, cc := range cached {
-		if now.After(cc.Expires) {
-			continue
-		}
-		block, _ := pem.Decode([]byte(cc.SigningKeyPEM))
-		if block == nil {
-			continue
-		}
-		pubKey, err := x509.ParsePKCS1PublicKey(block.Bytes)
+		parsed, err := ParseKeyCerts(cc.Text)
 		if err != nil {
 			continue
 		}
-		certs = append(certs, KeyCert{
-			IdentityFingerprint: cc.IdentityFingerprint,
-			SigningKeyDigest:    cc.SigningKeyDigest,
-			SigningKey:          pubKey,
-			Expires:             cc.Expires,
-		})
+		certs = append(certs, parsed...)
 	}
 	if len(certs) == 0 {
 		return nil, fmt.Errorf("no valid cached key certs")
@@ -219,17 +227,7 @@ func (c *Cache) SaveKeyCerts(certs []KeyCert) error {
 
 	var cached []cachedKeyCert
 	for _, kc := range certs {
-		derBytes := x509.MarshalPKCS1PublicKey(kc.SigningKey)
-		pemBytes := pem.EncodeToMemory(&pem.Block{
-			Type:  "RSA PUBLIC KEY",
-			Bytes: derBytes,
-		})
-		cached = append(cached, cachedKeyCert{
-			IdentityFingerprint: kc.IdentityFingerprint,
-			SigningKeyDigest:    kc.SigningKeyDigest,
-			SigningKeyPEM:       string(pemBytes),
-			Expires:             kc.Expires,
-		})
+		cached = append(cached, cachedKeyCert{Text: kc.Text})
 	}
 
 	data, err := json.Marshal(cached)

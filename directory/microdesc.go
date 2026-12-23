@@ -37,6 +37,46 @@ func ParseMicrodescriptor(text string) (ntorKey [32]byte, ed25519Key [32]byte, h
 	return
 }
 
+// applyMicrodescriptor sets the relay's fields that come from its
+// microdescriptor. It returns false if the microdescriptor has no ntor key.
+func (r *Relay) applyMicrodescriptor(text string) bool {
+	ntorKey, ed25519Key, hasNtor, hasEd := ParseMicrodescriptor(text)
+	if !hasNtor {
+		return false
+	}
+	r.NtorOnionKey, r.HasNtorKey = ntorKey, true
+	if hasEd && !r.Flags.NoEdConsensus {
+		r.Ed25519ID, r.HasEd25519 = ed25519Key, true
+	}
+
+	r.ExitPolicy = "reject 1-65535" // what a missing "p" line means
+	for line := range strings.Lines(text) {
+		keyword, args, _ := strings.Cut(strings.TrimSpace(line), " ")
+		switch keyword {
+		case "family":
+			r.Family = parseFamily(args)
+		case "family-ids":
+			r.FamilyIDs = strings.Fields(args)
+		case "p":
+			r.ExitPolicy = args
+		}
+	}
+	return true
+}
+
+// parseFamily returns the relays in a family list that are named by identity. It
+// drops nicknames, which anyone can use.
+func parseFamily(args string) []string {
+	const length = 1 + 40 // "$" and a hex SHA-1, which "=name" or "~name" may follow
+	var family []string
+	for _, member := range strings.Fields(args) {
+		if len(member) >= length && member[0] == '$' {
+			family = append(family, strings.ToUpper(member[:length]))
+		}
+	}
+	return family
+}
+
 // UpdateRelaysWithMicrodescriptors fetches microdescriptors for the given relays
 // via a BEGIN_DIR stream on the provided circuit and updates their ntor keys
 // and Ed25519 identities.
@@ -82,18 +122,9 @@ func UpdateRelaysWithMicrodescriptors(circ *circuit.Circuit, relays []Relay) err
 				continue
 			}
 
-			ntorKey, ed25519Key, hasNtor, hasEd := ParseMicrodescriptor(entry)
-			if !hasNtor {
-				continue
+			if relays[idx].applyMicrodescriptor(entry) {
+				populated++
 			}
-
-			relays[idx].NtorOnionKey = ntorKey
-			relays[idx].HasNtorKey = true
-			if hasEd {
-				relays[idx].Ed25519ID = ed25519Key
-				relays[idx].HasEd25519 = true
-			}
-			populated++
 		}
 	}
 

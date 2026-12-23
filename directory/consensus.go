@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
-	"hash"
 	"strconv"
 	"strings"
 	"time"
@@ -40,12 +39,37 @@ func ValidateFreshness(c *Consensus) error {
 	return nil
 }
 
+// signatureItem starts each signature in a consensus, and the first one ends the signed content.
+const signatureItem = "\ndirectory-signature "
+
+// signedContent returns the part of a consensus that its signatures cover. Per dir-spec
+// that is everything through the space after the first "directory-signature", not the
+// newline. Anyone can change what follows, so consensus data must only be read from this
+// part. It returns false if the text has no signature.
+func signedContent(text string) (string, bool) {
+	end := strings.Index(text, signatureItem)
+	if end < 0 {
+		return "", false
+	}
+	return text[:end+len(signatureItem)], true
+}
+
+// isMicrodescConsensus reports whether the text starts as a version 3 microdescriptor consensus.
+func isMicrodescConsensus(text string) bool {
+	line, _, _ := strings.Cut(text, "\n")
+	parts := strings.Fields(line)
+	return len(parts) >= 3 && parts[0] == "network-status-version" && parts[1] == "3" && parts[2] == "microdesc"
+}
+
 // ValidateSignatures cryptographically verifies RSA signatures on the consensus.
 // It requires at least 5 valid signatures from known directory authorities.
-// Returns an error if certs is nil or empty.
+// Returns an error if certs is nil or empty, or if the text is not a microdescriptor consensus.
 func ValidateSignatures(text string, certs []KeyCert) error {
 	if len(certs) == 0 {
 		return fmt.Errorf("no key certificates available for signature verification")
+	}
+	if !isMicrodescConsensus(text) {
+		return fmt.Errorf("not a version 3 microdescriptor consensus")
 	}
 
 	// Build lookup: signing-key-digest -> KeyCert
@@ -54,14 +78,14 @@ func ValidateSignatures(text string, certs []KeyCert) error {
 		certByDigest[certs[i].SigningKeyDigest] = &certs[i]
 	}
 
-	// Find the signed content boundary: from start through space after "directory-signature "
-	// Per dir-spec: hash through the space after "directory-signature", not the newline.
-	signedContentEnd := strings.Index(text, "\ndirectory-signature ")
-	if signedContentEnd < 0 {
+	signed, ok := signedContent(text)
+	if !ok {
 		return fmt.Errorf("no directory-signature found in consensus")
 	}
-	signedContentEnd += len("\ndirectory-signature ")
-	signedContent := text[:signedContentEnd]
+
+	// Hash once, not once per signature: the text is untrusted and may list thousands.
+	sha1Digest := sha1.Sum([]byte(signed))
+	sha256Digest := sha256.Sum256([]byte(signed))
 
 	verified := make(map[string]bool)
 	sigs := parseSignatureBlocks(text)
@@ -77,18 +101,15 @@ func ValidateSignatures(text string, certs []KeyCert) error {
 			continue
 		}
 
-		var h hash.Hash
+		var digest []byte
 		switch sig.algorithm {
 		case "sha1", "":
-			h = sha1.New()
+			digest = sha1Digest[:]
 		case "sha256":
-			h = sha256.New()
+			digest = sha256Digest[:]
 		default:
 			continue // ignore unrecognized algorithms per spec
 		}
-
-		h.Write([]byte(signedContent))
-		digest := h.Sum(nil)
 
 		// Tor directory signatures use PKCS#1 v1.5 padding without the ASN.1
 		// DigestInfo prefix. Pass crypto.Hash(0) so Go verifies raw padding.
@@ -113,66 +134,63 @@ type signatureBlock struct {
 }
 
 // parseSignatureBlocks extracts all directory-signature blocks from consensus text.
+// Malformed blocks are skipped. The text is not verified yet, so it may be hostile.
 func parseSignatureBlocks(text string) []signatureBlock {
 	var blocks []signatureBlock
-	remaining := text
-
-	for {
-		idx := strings.Index(remaining, "\ndirectory-signature ")
-		if idx < 0 {
-			break
+	// Splitting first keeps every search inside one block, so the work stays linear.
+	for _, block := range strings.Split(text, signatureItem)[1:] {
+		if sig, ok := parseSignatureBlock(block); ok {
+			blocks = append(blocks, sig)
 		}
-		remaining = remaining[idx+1:]
-
-		lineEnd := strings.Index(remaining, "\n")
-		if lineEnd < 0 {
-			break
-		}
-		line := strings.TrimRight(remaining[:lineEnd], "\r")
-		parts := strings.Fields(line)
-
-		var sig signatureBlock
-		switch len(parts) {
-		case 3:
-			sig.algorithm = "sha1"
-			sig.identity = strings.ToUpper(parts[1])
-			sig.signingKeyDigest = strings.ToUpper(parts[2])
-		case 4:
-			sig.algorithm = parts[1]
-			sig.identity = strings.ToUpper(parts[2])
-			sig.signingKeyDigest = strings.ToUpper(parts[3])
-		default:
-			continue
-		}
-
-		remaining = remaining[lineEnd+1:]
-		sigStart := strings.Index(remaining, "-----BEGIN SIGNATURE-----")
-		if sigStart < 0 {
-			continue
-		}
-		sigEnd := strings.Index(remaining, "-----END SIGNATURE-----")
-		if sigEnd < 0 {
-			continue
-		}
-
-		b64 := remaining[sigStart+len("-----BEGIN SIGNATURE-----") : sigEnd]
-		b64 = strings.NewReplacer("\n", "", "\r", "", " ", "").Replace(b64)
-
-		sigBytes, err := base64.StdEncoding.DecodeString(b64)
-		if err != nil {
-			continue
-		}
-		sig.signature = sigBytes
-		blocks = append(blocks, sig)
-
-		remaining = remaining[sigEnd:]
 	}
-
 	return blocks
 }
 
-// ParseConsensus parses a microdescriptor consensus document.
+// parseSignatureBlock parses the text between one signatureItem and the next.
+func parseSignatureBlock(block string) (signatureBlock, bool) {
+	line, object, _ := strings.Cut(block, "\n")
+	parts := strings.Fields(line)
+
+	var sig signatureBlock
+	switch len(parts) {
+	case 2:
+		sig.algorithm = "sha1"
+		sig.identity = strings.ToUpper(parts[0])
+		sig.signingKeyDigest = strings.ToUpper(parts[1])
+	case 3:
+		sig.algorithm = parts[0]
+		sig.identity = strings.ToUpper(parts[1])
+		sig.signingKeyDigest = strings.ToUpper(parts[2])
+	default:
+		return signatureBlock{}, false
+	}
+
+	_, object, ok := strings.Cut(object, "-----BEGIN SIGNATURE-----")
+	if !ok {
+		return signatureBlock{}, false
+	}
+	b64, _, ok := strings.Cut(object, "-----END SIGNATURE-----")
+	if !ok {
+		return signatureBlock{}, false
+	}
+	b64 = strings.NewReplacer("\n", "", "\r", "", " ", "").Replace(b64)
+
+	sigBytes, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return signatureBlock{}, false
+	}
+	sig.signature = sigBytes
+	return sig, true
+}
+
+// ParseConsensus parses a microdescriptor consensus document. It does not check the
+// signatures (see ValidateSignatures) and ignores everything they do not cover.
 func ParseConsensus(text string) (*Consensus, error) {
+	// Text with no signature at all is parsed whole; ValidateSignatures never accepts it.
+	if signed, ok := signedContent(text); ok {
+		text = signed
+	}
+
 	c := &Consensus{
 		BandwidthWeights: make(map[string]int64),
 	}
@@ -335,6 +353,8 @@ func parseFlags(relay *Relay, line string) {
 			relay.Flags.Guard = true
 		case "HSDir":
 			relay.Flags.HSDir = true
+		case "NoEdConsensus":
+			relay.Flags.NoEdConsensus = true
 		case "Running":
 			relay.Flags.Running = true
 		case "Stable":
