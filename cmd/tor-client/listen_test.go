@@ -47,7 +47,8 @@ func TestProxyAddressIsShown(t *testing.T) {
 		os.Stdout = out
 		logger, _ := setupLogging("")
 		_ = ln.Close() // So the proxy ends at once
-		err = runSOCKSProxy(ln, nil, nil, &circuitBuilder{logger: logger}, logger)
+		err = runSOCKSProxy(ln, nil, nil, &circuitBuilder{logger: logger}, newAppRequests(), logger)
+		sayReady(ln.Addr())
 		os.Stdout = saved
 		_ = out.Close()
 		if err != nil {
