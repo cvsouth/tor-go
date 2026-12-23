@@ -226,6 +226,96 @@ func TestDestroyConcurrent(t *testing.T) {
 	}
 }
 
+// stalledWriter blocks every write until unblock is closed, like a link whose relay
+// has stopped reading.
+type stalledWriter struct {
+	writing chan struct{} // receives a value when a write starts
+	unblock chan struct{}
+}
+
+func (w *stalledWriter) Write(p []byte) (int, error) {
+	w.writing <- struct{}{}
+	<-w.unblock
+	return len(p), nil
+}
+
+func TestDestroyWithStalledLink(t *testing.T) {
+	const circID = uint32(0x80000001)
+	w := &stalledWriter{writing: make(chan struct{}, 4), unblock: make(chan struct{})}
+	l := link.NewTestLink(nil, cell.NewWriter(w))
+	recv, err := l.RegisterCircuit(circID)
+	if err != nil {
+		t.Fatalf("RegisterCircuit: %v", err)
+	}
+	circ := NewTestCircuit(circID, recv)
+	circ.Link = l
+	sr, err := circ.RegisterStream(1)
+	if err != nil {
+		t.Fatalf("RegisterStream: %v", err)
+	}
+
+	first := make(chan error, 1)
+	go func() { first <- circ.Destroy() }()
+	select {
+	case <-w.writing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Destroy did not send DESTROY")
+	}
+
+	// The write is stuck, but everyone already knows that the circuit is dead.
+	for name, done := range map[string]<-chan struct{}{"circuit": circ.Done(), "stream": sr.Done, "link receiver": recv.Done} {
+		select {
+		case <-done:
+		default:
+			t.Errorf("%s not signaled while the DESTROY write is stuck", name)
+		}
+	}
+	second := make(chan error, 1)
+	go func() { second <- circ.Destroy() }()
+	select {
+	case err := <-second:
+		if err != nil {
+			t.Errorf("second Destroy: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("second Destroy waits for the stuck write")
+	}
+
+	close(w.unblock)
+	if err := <-first; err != nil {
+		t.Errorf("Destroy: %v", err)
+	}
+}
+
+func TestReadCellBeforeReturnsQueuedCellsAfterClose(t *testing.T) {
+	// select picks at random between a queued cell and a closed Done, so one try
+	// proves little.
+	for i := 0; i < 100; i++ {
+		l := link.NewTestLink(nil, cell.NewWriter(io.Discard))
+		recv, err := l.RegisterCircuit(0x80000001)
+		if err != nil {
+			t.Fatalf("RegisterCircuit: %v", err)
+		}
+		recv.Cells <- cell.NewFixedCell(0x80000001, cell.CmdRelay)
+		recv.Cells <- cell.NewFixedCell(0x80000001, cell.CmdDestroy)
+		l.UnregisterCircuit(0x80000001)
+
+		deadline := time.Now().Add(5 * time.Second)
+		for _, want := range []uint8{cell.CmdRelay, cell.CmdDestroy} {
+			c, err := readCellBefore(recv, deadline)
+			if err != nil {
+				t.Fatalf("try %d: queued cell %d was lost: %v", i, want, err)
+			}
+			if c.Command() != want {
+				t.Fatalf("try %d: got cell %d, want %d", i, c.Command(), want)
+			}
+		}
+		if _, err := readCellBefore(recv, deadline); err == nil {
+			t.Fatal("expected an error once the queue is empty")
+		}
+	}
+}
+
 // blockingCellReader blocks on ReadCell until unblock is closed, then returns an error.
 type blockingCellReader struct {
 	unblock chan struct{}
