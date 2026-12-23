@@ -314,3 +314,52 @@ func TestRunningDigestPersistsAcrossCells(t *testing.T) {
 		}
 	}
 }
+
+// A cell for a later hop looks "recognized" at an earlier one about once in 65536
+// cells. That must change nothing: the cell still decrypts at its own hop, and so
+// do the cells after it. Getting this wrong killed circuits after about 16 MB.
+func TestDecryptRelayFalselyRecognizedAtEarlierHop(t *testing.T) {
+	iv := make([]byte, aes.BlockSize)
+
+	// Find a backward key for the last hop whose first cell has zeros where the
+	// first hop, having removed its own layer, looks for the recognized field.
+	key := make([]byte, 16)
+	for i := uint32(0); ; i++ {
+		binary.BigEndian.PutUint32(key, i)
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var keystream [relayRecognizedOff + 2]byte
+		cipher.NewCTR(block, iv).XORKeyStream(keystream[:], keystream[:])
+		if keystream[relayRecognizedOff] == 0 && keystream[relayRecognizedOff+1] == 0 {
+			break
+		}
+	}
+	hops := func() []*Hop {
+		first, last := testHop(1, 2, 3, 4), testHop(5, 6, 7, 8)
+		block, _ := aes.NewCipher(key)
+		last.kb = cipher.NewCTR(block, iv)
+		return []*Hop{first, last}
+	}
+	relays := hops()
+	circ := &Circuit{ID: 0x80000001, Hops: hops()}
+
+	for i, from := range []int{1, 1, 0, 1} { // the first cell is the false match
+		want := []byte{'c', 'e', 'l', 'l', byte('0' + i)}
+		c := buildRelayCellFromRelay(circ.ID, RelayData, 9, want, nil, 0, relays[from].kb, relays[from].db)
+		if from == 1 {
+			if recognized := binary.BigEndian.Uint16(c.Payload()[relayRecognizedOff:]); (recognized == 0) != (i == 0) {
+				t.Fatalf("cell %d: recognized field at the first hop = %#x", i, recognized)
+			}
+			relays[0].kb.XORKeyStream(c.Payload(), c.Payload())
+		}
+		hop, cmd, streamID, data, err := circ.DecryptRelay(c)
+		if err != nil {
+			t.Fatalf("cell %d: %v", i, err)
+		}
+		if hop != from || cmd != RelayData || streamID != 9 || !bytes.Equal(data, want) {
+			t.Fatalf("cell %d: got hop %d, command %d, stream %d, %q; want hop %d, %q", i, hop, cmd, streamID, data, from, want)
+		}
+	}
+}

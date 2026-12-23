@@ -2,19 +2,47 @@ package onion
 
 import (
 	"encoding/base64"
+	"strings"
 	"testing"
 )
 
+// testLinkSpecs is a link specifier block with an IPv4 address and an RSA identity.
+func testLinkSpecs(lastOctet byte) []byte {
+	block := []byte{2, 0x00, 6, 192, 0, 2, lastOctet, 0x23, 0x29, 0x02, 20}
+	return append(block, make([]byte, 20)...)
+}
+
+// testCert is an Ed25519 certificate for a key filled with b. It is not signed.
+func testCert(certType, b byte) string {
+	cert := make([]byte, 104)
+	cert[0], cert[1], cert[6] = 1, certType, 1
+	for i := 7; i < 39; i++ {
+		cert[i] = b
+	}
+	return "-----BEGIN ED25519 CERT-----\n" + base64.StdEncoding.EncodeToString(cert) + "\n-----END ED25519 CERT-----\n"
+}
+
+// testIntroPoint is a well-formed introduction point at 192.0.2.<lastOctet>.
+func testIntroPoint(lastOctet byte) string {
+	key := make([]byte, 32)
+	key[0] = lastOctet
+	b64 := base64.StdEncoding.EncodeToString(key)
+	return "introduction-point " + base64.StdEncoding.EncodeToString(testLinkSpecs(lastOctet)) + "\n" +
+		"onion-key ntor " + b64 + "\n" +
+		"auth-key\n" + testCert(0x09, lastOctet) +
+		"enc-key ntor " + b64 + "\n" +
+		"enc-key-cert\n" + testCert(0x0b, lastOctet)
+}
+
 func TestParseIntroPoints(t *testing.T) {
 	// Create test keys.
-	linkSpec := make([]byte, 8)
-	linkSpec[0] = 0x01
+	linkSpec := testLinkSpecs(1)
 	onionKey := make([]byte, 32)
 	onionKey[0] = 0xAA
 	encKey := make([]byte, 32)
 	encKey[0] = 0xBB
-	authCert := make([]byte, 16)
-	authCert[0] = 0xCC
+	authCert := make([]byte, 104)
+	authCert[7] = 0xCC
 
 	text := "introduction-point " + base64.StdEncoding.EncodeToString(linkSpec) + "\n" +
 		"onion-key ntor " + base64.RawStdEncoding.EncodeToString(onionKey) + "\n" +
@@ -46,24 +74,16 @@ func TestParseIntroPoints(t *testing.T) {
 	if len(p.AuthKeyCert) == 0 {
 		t.Fatal("expected auth-key cert")
 	}
+	if p.AuthKey[0] != 0xCC {
+		t.Fatalf("auth key: got 0x%02x, want 0xCC", p.AuthKey[0])
+	}
 	if len(p.LinkSpecifiers) == 0 {
 		t.Fatal("expected link specifiers")
 	}
 }
 
 func TestParseIntroPointsMultiple(t *testing.T) {
-	key := base64.RawStdEncoding.EncodeToString(make([]byte, 32))
-	ls := base64.StdEncoding.EncodeToString(make([]byte, 8))
-
-	text := "introduction-point " + ls + "\n" +
-		"onion-key ntor " + key + "\n" +
-		"enc-key ntor " + key + "\n" +
-		"introduction-point " + ls + "\n" +
-		"onion-key ntor " + key + "\n" +
-		"enc-key ntor " + key + "\n" +
-		"introduction-point " + ls + "\n" +
-		"onion-key ntor " + key + "\n" +
-		"enc-key ntor " + key + "\n"
+	text := testIntroPoint(1) + testIntroPoint(2) + testIntroPoint(3)
 
 	points, err := parseIntroPoints(text)
 	if err != nil {
@@ -81,6 +101,80 @@ func TestParseIntroPointsEmpty(t *testing.T) {
 	}
 	if len(points) != 0 {
 		t.Fatalf("expected 0 intro points, got %d", len(points))
+	}
+}
+
+func TestParseIntroPointsSkipsMalformed(t *testing.T) {
+	good := testIntroPoint(9)
+	replaceLine := func(prefix, with string) string {
+		lines := strings.SplitAfter(good, "\n")
+		for i, line := range lines {
+			if strings.HasPrefix(line, prefix) {
+				lines[i] = with
+				return strings.Join(lines, "")
+			}
+		}
+		t.Fatalf("no line starts with %q", prefix)
+		return ""
+	}
+	noAddress := base64.StdEncoding.EncodeToString(append([]byte{1, 0x02, 20}, make([]byte, 20)...))
+
+	tests := map[string]string{
+		"link specifiers not base64":  replaceLine("introduction-point ", "introduction-point !!!\n"),
+		"link specifiers truncated":   replaceLine("introduction-point ", "introduction-point AgAGCgAAASMp\n"),
+		"link specifiers, no address": replaceLine("introduction-point ", "introduction-point "+noAddress+"\n"),
+		"onion-key not base64":        replaceLine("onion-key ", "onion-key ntor !!!\n"),
+		"onion-key too short":         replaceLine("onion-key ", "onion-key ntor AAAA\n"),
+		"onion-key missing":           replaceLine("onion-key ", ""),
+		"auth-key missing":            replaceLine("auth-key", ""),
+		"auth-key truncated":          strings.Replace(good, testCert(0x09, 9), "-----BEGIN ED25519 CERT-----\nAQkA\n-----END ED25519 CERT-----\n", 1),
+		"auth-key unterminated":       strings.Replace(good, "-----END ED25519 CERT-----\n", "", 2),
+		"enc-key not base64":          replaceLine("enc-key ", "enc-key ntor !!!\n"),
+		"enc-key missing":             replaceLine("enc-key ", ""),
+		"nothing but the first line":  strings.SplitAfter(good, "\n")[0],
+	}
+	for name, bad := range tests {
+		t.Run(name, func(t *testing.T) {
+			points, err := parseIntroPoints("create2-formats 2\n" + testIntroPoint(1) + bad + testIntroPoint(2))
+			if err != nil {
+				t.Fatalf("parseIntroPoints: %v", err)
+			}
+			if len(points) != 2 {
+				t.Fatalf("got %d intro points, want the 2 good ones", len(points))
+			}
+			for i, p := range points {
+				want := byte(i + 1)
+				if p.OnionKey[0] != want || p.AuthKey[0] != want || p.EncKey[0] != want {
+					t.Errorf("intro point %d has keys %x, %x, %x, want %x", i, p.OnionKey[0], p.AuthKey[0], p.EncKey[0], want)
+				}
+			}
+
+			if _, err := parseIntroPoints("create2-formats 2\n" + bad); err == nil {
+				t.Error("expected an error when no introduction point is usable")
+			}
+		})
+	}
+}
+
+func TestParseIntroPointsLimit(t *testing.T) {
+	var text strings.Builder
+	for i := range 20 {
+		text.WriteString(testIntroPoint(byte(i + 1)))
+	}
+	// Malformed introduction points do not count.
+	text.WriteString("introduction-point !!!\n")
+
+	points, err := parseIntroPoints(text.String())
+	if err != nil {
+		t.Fatalf("20 intro points: %v", err)
+	}
+	if len(points) != 20 {
+		t.Fatalf("got %d intro points, want 20", len(points))
+	}
+
+	text.WriteString(testIntroPoint(21))
+	if points, err := parseIntroPoints(text.String()); err == nil {
+		t.Fatalf("accepted a descriptor with %d intro points", len(points))
 	}
 }
 
@@ -108,6 +202,37 @@ func TestParseLinkSpecifiers(t *testing.T) {
 	}
 	if specs.Identity[0] != 1 || specs.Identity[19] != 20 {
 		t.Errorf("identity mismatch")
+	}
+}
+
+func TestParseLinkSpecifiersPrefersIPv4(t *testing.T) {
+	ipv4 := []byte{0x00, 6, 192, 0, 2, 1, 0x23, 0x29} // 192.0.2.1:9001
+	ipv6 := []byte{0x01, 18, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x01, 0xBB}
+
+	tests := []struct {
+		name     string
+		specs    [][]byte
+		wantAddr string
+		wantPort uint16
+	}{
+		{"IPv4 first", [][]byte{ipv4, ipv6}, "192.0.2.1", 9001},
+		{"IPv6 first", [][]byte{ipv6, ipv4}, "192.0.2.1", 9001},
+		{"IPv6 only", [][]byte{ipv6}, "2001:db8::1", 443},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := []byte{byte(len(tt.specs))}
+			for _, spec := range tt.specs {
+				data = append(data, spec...)
+			}
+			specs, err := ParseLinkSpecifiers(data)
+			if err != nil {
+				t.Fatalf("ParseLinkSpecifiers: %v", err)
+			}
+			if specs.Address != tt.wantAddr || specs.ORPort != tt.wantPort {
+				t.Errorf("got %s port %d, want %s port %d", specs.Address, specs.ORPort, tt.wantAddr, tt.wantPort)
+			}
+		})
 	}
 }
 
