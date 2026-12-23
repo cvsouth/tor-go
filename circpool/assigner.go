@@ -30,16 +30,14 @@ const (
 	// before it shares one, if there is one that takes it.
 	shareAfter = 30 * time.Second
 
-	// Circuits that are added because no exit at hand takes a destination are
-	// limited to addBurst at once and one per addInterval after that. Without a
-	// limit, an application that tries one port after the other would have the
-	// client build circuits all the time. The same goes for replacing circuits whose
-	// exits resolve no names, unless another exit has shown that they should.
+	// A budget allows addBurst circuits at once and one per addInterval after that.
 	addBurst    = 8
 	addInterval = 30 * time.Second
-	// freeCircuits is how many circuits an isolated session can have before that
-	// limit concerns it: as many as a stream is tried on.
+	// freeCircuits is how many circuits an isolated session can have before it needs
+	// a budget for more: as many as a stream is tried on.
 	freeCircuits = 3
+	// limitRetry is how often a call that waits for one of the limits looks again.
+	limitRetry = time.Second
 
 	// maxUnresolved is for how many hosts an exit may fail to resolve the name
 	// before it is taken to be unable to resolve any.
@@ -48,6 +46,12 @@ const (
 
 // ErrNoExit is returned for a stream to a port that no exit allows.
 var ErrNoExit = errors.New("no exit relay allows the destination port")
+
+// These are the limits that a call waits for.
+var (
+	errTooMany  = errors.New("too many new circuits at once")
+	errNewPorts = errors.New("no circuit has an exit that allows this port, and too many were added for others lately")
+)
 
 // Request describes a stream that needs a circuit.
 type Request struct {
@@ -158,8 +162,34 @@ type Assigner struct {
 	waiting  map[key]fetch            // keys with a pool.getBefore in progress
 	changed  chan struct{}            // closed and replaced when any of these changes
 
-	additions   int       // circuits that may be added because no other takes a stream
-	replenished time.Time // when additions was last topped up
+	// Circuits that are added because no exit at hand takes a stream have a budget.
+	// Without one, an application that tries one port after the other would have the
+	// client build circuits all the time.
+	newPorts budget
+	// otherExits is for streams to a port that exits at hand do allow, but whose
+	// destination they refused or could not find, and for replacing circuits whose
+	// exits resolve no names. An application can ask for such destinations without
+	// end, which must not keep others from getting a circuit for their port.
+	otherExits budget
+}
+
+// budget limits how often something is done.
+type budget struct {
+	left        int
+	replenished time.Time // when left was last topped up
+}
+
+// take reports whether it may be done now, and counts it.
+func (b *budget) take() bool {
+	if n := int(time.Since(b.replenished) / addInterval); n > 0 {
+		b.left = min(addBurst, b.left+n)
+		b.replenished = time.Now()
+	}
+	if b.left == 0 {
+		return false
+	}
+	b.left--
+	return true
 }
 
 // fetch describes a circuit that is wanted from the pool.
@@ -176,15 +206,13 @@ func NewAssigner(pool *Pool) *Assigner {
 
 func newAssigner(pool *Pool, grace, sweepEvery time.Duration) *Assigner {
 	a := &Assigner{
-		pool:        pool,
-		grace:       grace,
-		circuits:    make(map[*assignment]struct{}),
-		retired:     make(map[*assignment]struct{}),
-		mapping:     make(map[key][]*assignment),
-		waiting:     make(map[key]fetch),
-		changed:     make(chan struct{}),
-		additions:   addBurst,
-		replenished: time.Now(),
+		pool:     pool,
+		grace:    grace,
+		circuits: make(map[*assignment]struct{}),
+		retired:  make(map[*assignment]struct{}),
+		mapping:  make(map[key][]*assignment),
+		waiting:  make(map[key]fetch),
+		changed:  make(chan struct{}),
 	}
 	go a.sweepEvery(sweepEvery)
 	return a
@@ -223,13 +251,16 @@ func (a *Assigner) AssignContext(ctx context.Context, req Request) (*circuit.Cir
 		changed := a.changed
 		a.mu.Unlock()
 
-		if err != nil {
+		var retry <-chan time.Time
+		switch {
+		case errors.Is(err, errTooMany), errors.Is(err, errNewPorts):
+			// Many calls can wait for a limit, and most changes make no difference to it.
+			changed, retry = nil, time.After(limitRetry)
+		case err != nil:
 			return nil, err
-		}
-		if u != nil {
+		case u != nil:
 			return u.circ, nil
-		}
-		if want != nil {
+		case want != nil:
 			circ, err := a.fetch(ctx, req, *want)
 			if errors.Is(err, errKeepWaiting) {
 				continue
@@ -237,13 +268,15 @@ func (a *Assigner) AssignContext(ctx context.Context, req Request) (*circuit.Cir
 			return circ, err
 		}
 
-		// Another call is getting a circuit this stream may be able to use.
 		select {
-		case <-changed:
+		case <-changed: // by another call, which may have got a circuit for this stream
+		case <-retry:
 		case <-ctx.Done():
-			a.pool.mu.Lock()
-			err := a.pool.waitError(ctx.Err(), a.pool.poolPort(req.Port))
-			a.pool.mu.Unlock()
+			if err == nil || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				a.pool.mu.Lock()
+				err = a.pool.waitError(ctx.Err(), a.pool.poolPort(req.Port))
+				a.pool.mu.Unlock()
+			}
 			return nil, fmt.Errorf("no circuits available: %w", err)
 		}
 	}
@@ -286,7 +319,7 @@ func (a *Assigner) Unresolved(req Request, circ *circuit.Circuit, resolvable boo
 	}
 	// Without proof there is a limit, or an application that looks up names that do
 	// not exist would have the client build circuits all the time.
-	if proven >= maxUnresolved || a.mayAdd() {
+	if proven >= maxUnresolved || a.otherExits.take() {
 		a.retire(u)
 	}
 }
@@ -395,40 +428,58 @@ func (a *Assigner) pickShared(req Request) (u *assignment, want *fetch, err erro
 }
 
 // makeRoom decides whether a circuit may be fetched on top of the pool's Size, for
-// a stream that can use none of those there are. If limited is set, it is one of
-// the circuits that addBurst and addInterval are for. If the limit is reached and
-// no circuit can be closed, the answer is an error: an isolated stream must never
+// a stream that can use none of those there are. If limited is set, that needs a
+// budget. The answer is an error if a limit is reached: an isolated stream must never
 // be put on a circuit with others. Caller must hold a.mu.
 func (a *Assigner) makeRoom(req Request, limited bool) (*fetch, error) {
+	if limit := a.pool.config.MaxExtra; a.trim(limit-1) >= limit {
+		return nil, errTooMany
+	}
+	switch {
+	case !limited:
+	case !a.portAllowed(req):
+		if !a.newPorts.take() {
+			return nil, errNewPorts
+		}
+	case !a.otherExits.take():
+		// Exits have answered for this destination, so do not wait for another one.
+		return nil, errors.New("no circuit has an exit that takes this destination, and too many were added for others lately")
+	}
+	return &fetch{extra: true, port: a.pool.poolPort(req.Port)}, nil
+}
+
+// trim counts the circuits on top of the pool's Size that have no streams, and those
+// being fetched. If there are more than limit, it has some destroyed, those that were
+// unused for longest first. It returns how many are left, which can be more than limit
+// if they were used just now. Caller must hold a.mu.
+func (a *Assigner) trim(limit int) int {
+	n := 0
+	for _, f := range a.waiting {
+		if f.extra {
+			n++
+		}
+	}
 	added := slices.Collect(maps.Keys(a.retired))
 	for u := range a.circuits {
 		if u.extra {
 			added = append(added, u)
 		}
 	}
-	var oldest *assignment
+	var unused []*assignment
 	for _, u := range added {
-		if u.idle(min(a.grace, minIdleGrace)) && (oldest == nil || u.lastUse.Before(oldest.lastUse)) {
-			oldest = u
+		if u.idle(min(a.grace, minIdleGrace)) {
+			unused = append(unused, u)
+		}
+		if u.circ.StreamCount() == 0 {
+			n++
 		}
 	}
-	extra := len(added)
-	for _, f := range a.waiting {
-		if f.extra {
-			extra++
-		}
+	slices.SortFunc(unused, func(u, v *assignment) int { return u.lastUse.Compare(v.lastUse) })
+	for _, u := range unused[:max(0, min(n-limit, len(unused)))] {
+		a.close(u)
+		n--
 	}
-	full := extra >= a.pool.config.MaxExtra
-	if full && oldest == nil {
-		return nil, errors.New("too many circuits in use")
-	}
-	if limited && !a.mayAdd() {
-		return nil, errors.New("no circuit has an exit that takes this destination, and too many were added for others lately")
-	}
-	if full {
-		a.close(oldest)
-	}
-	return &fetch{extra: true, port: a.pool.poolPort(req.Port)}, nil
+	return n
 }
 
 // errKeepWaiting is returned by fetch if there is still time to get a circuit.
@@ -560,18 +611,19 @@ func (a *Assigner) leastUsed(req Request) *assignment {
 	return best
 }
 
-// mayAdd reports whether another circuit may be added because no other takes a
-// stream, and counts it. Caller must hold a.mu.
-func (a *Assigner) mayAdd() bool {
-	if n := int(time.Since(a.replenished) / addInterval); n > 0 {
-		a.additions = min(addBurst, a.additions+n)
-		a.replenished = time.Now()
+// portAllowed reports whether a circuit that the stream could go on has an exit that
+// allows its port. Caller must hold a.mu.
+func (a *Assigner) portAllowed(req Request) bool {
+	for u := range a.circuits {
+		usable := !u.isolated && u.onion == isOnion(req.Host)
+		if req.Isolation != "" {
+			usable = slices.Contains(a.mapping[req.key()], u)
+		}
+		if usable && isCircuitHealthy(u.circ) && u.serves(req.Port) {
+			return true
+		}
 	}
-	if a.additions == 0 {
-		return false
-	}
-	a.additions--
-	return true
+	return false
 }
 
 // retire takes a circuit out of use for new streams, and has it destroyed if it
@@ -663,6 +715,7 @@ func (a *Assigner) sweep() {
 			a.close(u)
 		}
 	}
+	a.trim(a.pool.config.MaxExtra)
 }
 
 // isOnion reports whether origin is a .onion address, with or without the

@@ -1,6 +1,7 @@
 package circpool
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -158,28 +159,95 @@ func TestPortWithoutExitFailsAtOnce(t *testing.T) {
 	assign(t, a, Request{Host: "abc.onion", Port: 25}) // has no exit, so nothing to allow
 }
 
+// TestManyPortsDoNotBuildCircuitsWithoutLimit checks that an application which tries one
+// port after the other gets only so many circuits for that, and that a request for
+// another port then waits for its turn.
 func TestManyPortsDoNotBuildCircuitsWithoutLimit(t *testing.T) {
 	for _, isolation := range []string{"", "alice"} {
-		builder := &exitBuilder{}
-		a := testAssigner(t, builder, PoolConfig{Size: 2})
-		failed := 0
-		for port := uint16(1000); port < 1000+5*addBurst; port++ {
-			if _, err := a.Assign(Request{Host: "a.com", Port: port, Isolation: isolation}); err != nil {
-				failed++
+		synctest.Test(t, func(t *testing.T) {
+			builder := &exitBuilder{}
+			p := NewPool(builder, PoolConfig{Size: 2})
+			defer p.Close()
+			a := NewAssigner(p)
+			limit := addBurst
+			if isolation != "" {
+				limit += freeCircuits
 			}
-		}
-		limit := addBurst
-		if isolation != "" {
-			limit += freeCircuits
-		}
-		if n := builder.builtForOthers(); n > limit {
-			t.Errorf("isolation %q: built %d circuits for other ports", isolation, n)
-		}
-		if failed == 0 {
-			t.Errorf("isolation %q: every port got a circuit", isolation)
-		}
-		for _, host := range []string{"a.com", "b.com", "c.com", "d.com"} {
-			assign(t, a, Request{Host: host, Port: 443}) // the web still works
+			var errs []error
+			for port := range uint16(5 * addBurst) {
+				ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+				defer cancel()
+				_, err := a.AssignContext(ctx, Request{Host: "a.com", Port: 1000 + port, Isolation: isolation})
+				if err != nil {
+					errs = append(errs, err)
+				}
+			}
+			if n := builder.builtForOthers(); n != limit || len(errs) != 5*addBurst-limit {
+				t.Errorf("isolation %q: built %d circuits for other ports with %d errors, want %d", isolation, n, len(errs), limit)
+			}
+			for _, err := range errs {
+				if !errors.Is(err, errNewPorts) {
+					t.Errorf("isolation %q: error %v does not say why there is no circuit", isolation, err)
+				}
+			}
+			start := time.Now()
+			for _, host := range []string{"a.com", "b.com", "c.com", "d.com"} {
+				assign(t, a, Request{Host: host, Port: 443})
+			}
+			if d := time.Since(start); d > time.Second {
+				t.Errorf("isolation %q: the web had to wait %v", isolation, d)
+			}
+			assign(t, a, Request{Host: "a.com", Port: 22, Isolation: isolation})
+			if d := time.Since(start); d > addInterval+limitRetry {
+				t.Errorf("isolation %q: another port had to wait %v", isolation, d)
+			}
+		})
+	}
+}
+
+// TestDestinationsWithoutEndLeavePortsAlone is about an application that keeps asking for
+// names which no exit finds, or for a host which each of them refuses. That uses up the
+// circuits that are added to try other exits, but not those that others need for their
+// port.
+func TestDestinationsWithoutEndLeavePortsAlone(t *testing.T) {
+	for _, isolation := range []string{"", "browser"} {
+		for _, refused := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				p := NewPool(&exitBuilder{}, PoolConfig{Size: 1})
+				defer p.Close()
+				a := NewAssigner(p)
+				start := time.Now()
+				for i := range 10 * addBurst {
+					req := Request{Host: "refused.com", Port: 25, Isolation: isolation}
+					if !refused {
+						req.Host = fmt.Sprintf("missing%d.com", i)
+					}
+					for range 3 {
+						circ, err := a.Assign(req)
+						if err != nil {
+							break
+						}
+						if refused {
+							a.Refused(req, circ)
+						} else {
+							a.Unresolved(req, circ, false)
+						}
+						req.Avoid = append(req.Avoid, circ)
+					}
+				}
+				// Exits have answered for them already, so they must not take longer to fail.
+				if d := time.Since(start); d > time.Second || a.otherExits.take() {
+					t.Errorf("isolation %q, refused %v: took %v, or there are other exits left to try", isolation, refused, d)
+				}
+				start = time.Now()
+				for _, port := range []uint16{22, 25, 443} {
+					assign(t, a, Request{Host: "other.com", Port: port})
+				}
+				assign(t, a, Request{Host: "other.onion"}) // cannot go on the one for the web
+				if d := time.Since(start); d > time.Second {
+					t.Errorf("isolation %q, refused %v: another application had to wait %v for a circuit", isolation, refused, d)
+				}
+			})
 		}
 	}
 }
