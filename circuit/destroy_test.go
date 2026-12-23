@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -319,6 +320,33 @@ func TestReadCellBeforeReturnsQueuedCellsAfterClose(t *testing.T) {
 		if _, err := readCellBefore(recv, deadline); err == nil {
 			t.Fatal("expected an error once the queue is empty")
 		}
+	}
+}
+
+// TestReadCellBeforeReturnsCellQueuedAtClose is about a cell that arrives, just before
+// the link closes, while readCellBefore is already waiting. Both are then ready at
+// once, but only if they come at the right moment, hence the many tries.
+func TestReadCellBeforeReturnsCellQueuedAtClose(t *testing.T) {
+	l := link.NewTestLink(nil, cell.NewWriter(io.Discard))
+	want := cell.NewFixedCell(0x80000001, cell.CmdCreated2)
+	for i := range 20000 {
+		recv, err := l.RegisterCircuit(0x80000001)
+		if err != nil {
+			t.Fatalf("RegisterCircuit: %v", err)
+		}
+		var waiting atomic.Bool
+		go func() {
+			for !waiting.Load() {
+			}
+			recv.Cells <- want
+			l.UnregisterCircuit(0x80000001)
+		}()
+		deadline := time.Now().Add(5 * time.Second)
+		waiting.Store(true)
+		if _, err := readCellBefore(recv, deadline); err != nil {
+			t.Fatalf("try %d: queued cell was lost: %v", i, err)
+		}
+		<-recv.Done
 	}
 }
 
