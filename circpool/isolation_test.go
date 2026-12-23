@@ -35,8 +35,8 @@ func assign(t *testing.T, a *Assigner, req Request) *circuit.Circuit {
 // openStream puts a stream on circ and returns a function that ends it.
 func openStream(t *testing.T, circ *circuit.Circuit) (end func()) {
 	t.Helper()
-	id := circuit.NextStreamID()
-	if _, err := circ.RegisterStream(id); err != nil {
+	id, _, err := circ.OpenStream(nil)
+	if err != nil {
 		t.Fatalf("open stream: %v", err)
 	}
 	return func() { circ.UnregisterStream(id) }

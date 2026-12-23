@@ -414,6 +414,18 @@ func TestFetchViaBeginDirTimeLimits(t *testing.T) {
 	}
 }
 
+// The limits also hold while the request waits for room in the circuit's window.
+func TestFetchViaBeginDirTimeLimitWhileWriting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		circ, _ := newFakeDirectory(t, func(string, io.Writer) {})
+		circ.SetCircuitWindowForTest(0)
+		body, err := fetchViaBeginDir(circ, "/test", 1024, time.Now().Add(10*time.Second))
+		if !errors.Is(err, errFetchTimeout) {
+			t.Fatalf("got %q, error %v, want a timeout", body, err)
+		}
+	})
+}
+
 func TestReadHTTPResponseUnboundedHeaders(t *testing.T) {
 	for name, header := range map[string]string{
 		"one long line": strings.Repeat("a", 10_000_000),
