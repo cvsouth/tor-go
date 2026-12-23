@@ -40,10 +40,7 @@ func main() {
 	cache := &directory.Cache{Dir: directory.DefaultCacheDir()}
 	cb := &circuitBuilder{logger: logger}
 	cb.guards.Dir, cb.guards.Logger = cache.Dir, logger // before bootstrap, which may build circuits
-	if err := bootstrap(consensusFromCache(cache), cb, cache); err != nil {
-		fmt.Printf("Bootstrap failed: %v\n", err)
-		os.Exit(1)
-	}
+	startUp(func() error { return bootstrap(consensusFromCache(cache), cb, cache) }, timeOfDay, hasNetwork)
 
 	fmt.Println("\nStarting circuit pool...")
 	go refreshConsensus(context.Background(), cb, func() (*directory.Consensus, error) {
@@ -165,7 +162,9 @@ func loadFromCache(cache *directory.Cache) *bootstrapData {
 
 // fetchNewerConsensus asks each of the servers in turn, using fetch, until one
 // supplies a consensus and key certs that pass verify. It must be newer than the
-// current one, if any, so that a server that sends an old one has no effect.
+// current one, if any, so that a server that sends an old one has no effect. It
+// gives up early, with a clockError, if this computer's clock seems to be wrong:
+// asking the others would only repeat the download.
 func fetchNewerConsensus(
 	servers []dirServer,
 	fetch func(dirServer) (*bootstrapData, error),
@@ -173,6 +172,7 @@ func fetchNewerConsensus(
 	current *directory.Consensus, cache *directory.Cache, logger *slog.Logger,
 ) (*directory.Consensus, error) {
 	fmt.Println("Fetching consensus...")
+	expired := 0
 	for _, server := range servers {
 		data, err := fetch(server)
 		if err != nil {
@@ -181,13 +181,15 @@ func fetchNewerConsensus(
 		}
 		consensus, err := verify(data.consensusText, data.keyCerts)
 		if err == nil {
-			err = directory.ValidateFreshness(consensus)
-		}
-		if err == nil && current != nil && !consensus.ValidAfter.After(current.ValidAfter) {
-			err = errors.New("it is not newer than the one in use")
+			err = checkUsable(consensus, current)
 		}
 		if err != nil {
 			logger.Warn("directory sent an unusable consensus", "directory", server.name, "error", err)
+			if clock := (*clockError)(nil); errors.As(err, &clock) {
+				if expired++; clock.slow() || expired == maxExpiredAnswers {
+					return nil, err
+				}
+			}
 			continue
 		}
 		cacheBootstrapData(data, cache, logger)
