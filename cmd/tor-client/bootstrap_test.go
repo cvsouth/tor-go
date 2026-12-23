@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"io"
+	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -281,6 +283,24 @@ func TestFetchMissingMicrodescriptorsAsksUntilEnough(t *testing.T) {
 	}
 	if calls != 3 {
 		t.Fatalf("asked %d authorities, want 3", calls)
+	}
+}
+
+// TestMissingMicrodescriptorsWarn verifies that a server without the microdescriptors
+// is only worth a warning if the client cannot do without them.
+func TestMissingMicrodescriptorsWarn(t *testing.T) {
+	for _, known := range []int{0, 297} {
+		consensus := microdescTestConsensus(300)
+		for i := range known {
+			consensus.Relays[i].HasNtorKey, consensus.Relays[i].HasEd25519 = true, true
+		}
+		var log bytes.Buffer
+		askForMicrodescriptors(func(dirServer, []directory.Relay) error {
+			return errors.New("not found")
+		}, testServers("cache"), consensus, nil, slog.New(slog.NewTextHandler(&log, nil)))
+		if warned := strings.Contains(log.String(), "level=WARN"); warned != (known == 0) || !strings.Contains(log.String(), "not found") {
+			t.Errorf("with %d of 300 relays: %s", known, &log)
+		}
 	}
 }
 

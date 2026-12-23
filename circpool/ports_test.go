@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -24,6 +25,7 @@ type exitBuilder struct {
 	broken []uint16                 // ports for which every build fails
 	silent []uint16                 // ports for which every build takes a minute to fail
 	delays map[uint16]time.Duration // how long builds for a port take, if not no time
+	down   atomic.Bool              // whether every build that starts now fails
 
 	// Guarded by mockBuilder.mu:
 	ports []uint16       // what circuits were built for
@@ -43,12 +45,13 @@ func (b *exitBuilder) BuildExit(port uint16) (*circuit.Circuit, io.Closer, func(
 	}
 	b.tries[port]++
 	b.mu.Unlock()
+	down := b.down.Load()
 	if slices.Contains(b.silent, port) {
 		time.Sleep(time.Minute)
 		return nil, nil, nil, errors.New("no answer")
 	}
 	time.Sleep(b.delays[port])
-	if slices.Contains(b.broken, port) || !b.HasExit(port) {
+	if down || slices.Contains(b.broken, port) || !b.HasExit(port) {
 		return nil, nil, nil, errors.New("exit is down")
 	}
 	circ, link, err := b.mockBuilder.Build()
@@ -203,6 +206,158 @@ func TestManyPortsDoNotBuildCircuitsWithoutLimit(t *testing.T) {
 			}
 		})
 	}
+}
+
+// assignWithin is Assign for an application that gives up after some time.
+func assignWithin(a *Assigner, patience time.Duration, req Request) error {
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
+	defer cancel()
+	_, err := a.AssignContext(ctx, req)
+	return err
+}
+
+// TestOutageLeavesBudgets checks that an application which tries again and again during
+// an outage gets a circuit soon after it.
+func TestOutageLeavesBudgets(t *testing.T) {
+	ssh := Request{Host: "a.com", Port: 22}
+	session := Request{Host: "a.com", Port: 22, Isolation: "alice"}
+	for _, tc := range []struct {
+		name   string
+		req    Request
+		budget func(a *Assigner) *budget
+		before func(a *Assigner)
+	}{
+		{"new port", ssh, func(a *Assigner) *budget { return &a.newPorts }, func(*Assigner) {}},
+		{"new port of a session", session, func(a *Assigner) *budget { return &a.newPorts }, func(a *Assigner) {
+			for port := range uint16(freeCircuits) {
+				assign(t, a, Request{Host: "a.com", Port: 1000 + port, Isolation: "alice"})
+			}
+		}},
+		{"other exit", ssh, func(a *Assigner) *budget { return &a.otherExits }, func(a *Assigner) {
+			a.Refused(ssh, assign(t, a, ssh))
+		}},
+	} {
+		// Builds fail at once, as without a route, or late, as when nothing answers.
+		for _, delay := range []time.Duration{0, 12 * time.Second} {
+			synctest.Test(t, func(t *testing.T) {
+				builder := &exitBuilder{delays: map[uint16]time.Duration{22: delay}}
+				p := NewPool(builder, PoolConfig{Size: 1, MaxAge: time.Hour})
+				defer p.Close()
+				a := NewAssigner(p)
+				tc.before(a)
+				a.mu.Lock()
+				for u := range a.circuits {
+					defer openStream(t, u.circ)() // so that they stay
+				}
+				a.mu.Unlock()
+
+				builder.down.Store(true)
+				for range 60 {
+					if assignWithin(a, 5*time.Second, tc.req) == nil {
+						t.Fatalf("%s: got a circuit without a network", tc.name)
+					}
+				}
+				builder.down.Store(false)
+				start := time.Now()
+				for assignWithin(a, 5*time.Second, tc.req) != nil {
+					time.Sleep(time.Second)
+					if d := time.Since(start); d > 2*delay+2*maxRetryWait {
+						t.Fatalf("%s, builds take %v: no circuit %v after the outage", tc.name, delay, d)
+					}
+				}
+				a.mu.Lock()
+				defer a.mu.Unlock()
+				if left := tc.budget(a).left; left != addBurst-1 {
+					t.Errorf("%s, builds take %v: %d of %d are left after one circuit", tc.name, delay, left, addBurst)
+				}
+			})
+		}
+	}
+}
+
+// TestGivingUpDoesNotEvadeBudget checks that circuits count if they are built for streams
+// that did not wait for them.
+func TestGivingUpDoesNotEvadeBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		builder := &exitBuilder{delays: make(map[uint16]time.Duration)}
+		for port := range uint16(10000) {
+			builder.delays[1000+port] = time.Second
+		}
+		p := NewPool(builder, PoolConfig{Size: 1})
+		defer p.Close()
+		a := NewAssigner(p)
+		start := time.Now()
+		for port := range uint16(6000) {
+			_ = assignWithin(a, 100*time.Millisecond, Request{Host: "a.com", Port: 1000 + port})
+		}
+		time.Sleep(time.Second)
+		limit := addBurst + int(time.Since(start)/addInterval)
+		if n := builder.builtForOthers(); n > limit || n < limit-1 {
+			t.Errorf("%d circuits were built in %v, want %d", n, time.Since(start), limit)
+		}
+	})
+}
+
+// TestStreamGivesUpAsItsCircuitArrives checks that a circuit counts exactly once, and only
+// if it was built.
+func TestStreamGivesUpAsItsCircuitArrives(t *testing.T) {
+	const build = time.Second
+	for _, patience := range []time.Duration{build / 2, build - 1, build, build + 1} {
+		for _, broken := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				builder := &exitBuilder{delays: map[uint16]time.Duration{22: build}}
+				if broken {
+					builder.broken = []uint16{22}
+				}
+				p := NewPool(builder, PoolConfig{Size: 1})
+				defer p.Close()
+				a := NewAssigner(p)
+				req := Request{Host: "a.com", Port: 22}
+				_ = assignWithin(a, patience, req)
+				time.Sleep(build)
+				if !broken {
+					start := time.Now()
+					assign(t, a, req)
+					if d := time.Since(start); d > 0 {
+						t.Errorf("patience %v: the next try had to wait %v although a circuit had been built", patience, d)
+					}
+				}
+				a.mu.Lock()
+				defer a.mu.Unlock()
+				if left, built := a.newPorts.left, builder.builtForOthers(); left != addBurst-built || !broken && built != 1 {
+					t.Errorf("patience %v, exit down %v: %d of %d are left after %d circuits", patience, broken, left, addBurst, built)
+				}
+				if len(a.waiting) > 0 {
+					t.Errorf("patience %v, exit down %v: still waiting for a circuit", patience, broken)
+				}
+			})
+		}
+	}
+}
+
+// TestWaitingStreamGoesBeforeOnesThatGaveUp checks that a circuit is not kept for a
+// stream that gave up while another one waits.
+func TestWaitingStreamGoesBeforeOnesThatGaveUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPool(&exitBuilder{delays: map[uint16]time.Duration{22: time.Second}}, PoolConfig{Size: 1})
+		defer p.Close()
+		if _, err := getWithin(p, time.Second/2, true, 22); err == nil {
+			t.Fatal("got a circuit before it was built")
+		}
+		var wg sync.WaitGroup
+		for range 10 {
+			wg.Go(func() {
+				if p.takeUnclaimed(22) != nil {
+					t.Error("one that gave up has got the circuit")
+				}
+			})
+		}
+		synctest.Wait()
+		if _, err := getWithin(p, time.Second, true, 22); err != nil {
+			t.Error(err)
+		}
+		wg.Wait()
+	})
 }
 
 // TestDestinationsWithoutEndLeavePortsAlone is about an application that keeps asking for
