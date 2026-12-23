@@ -107,6 +107,12 @@ func directoryCaches(cb *circuitBuilder, n int) []dirServer {
 	return servers
 }
 
+// directoryCachesFor returns the directory caches to ask for the microdescriptors
+// that the consensus lacks: n of them, and more if one request each is not enough.
+func directoryCachesFor(cb *circuitBuilder, consensus *directory.Consensus, n int) []dirServer {
+	return directoryCaches(cb, n+countMissingNtorKeys(consensus.Relays)/directory.MicrodescsPerRequest)
+}
+
 // consensusServers returns the servers to ask for a new consensus, in order. The
 // authorities are few, so they are only asked if the client has no consensus or
 // if the caches did not replace it before it expired.

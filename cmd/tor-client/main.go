@@ -10,7 +10,6 @@ import (
 	"math/rand"
 	"os"
 	"os/signal"
-	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -48,6 +47,9 @@ func main() {
 	fmt.Println("\nStarting circuit pool...")
 	go refreshConsensus(context.Background(), cb, func() (*directory.Consensus, error) {
 		return fetchConsensus(cb, cache)
+	}, func(consensus *directory.Consensus) {
+		askForMicrodescriptors(fetchMicrodescs, directoryCachesFor(cb, consensus, 1), consensus, nil, logger)
+		saveMicrodescriptors(consensus, cache, logger)
 	})
 	pool := circpool.NewPool(&poolBuilder{cb: cb}, circpool.PoolConfig{Size: 3})
 	assigner := circpool.NewAssigner(pool)
@@ -242,19 +244,23 @@ func loadMicrodescriptors(consensus *directory.Consensus, cache *directory.Cache
 // lacks and caches them. It returns an error if too few are available to build
 // circuits safely.
 func populateMicrodescriptors(consensus *directory.Consensus, cb *circuitBuilder, cache *directory.Cache) error {
-	setFirstConsensus(cb, consensus)
-
-	// Each cache is asked once, so more of them are needed if much is missing.
-	caches := directoryCaches(cb, maxDirCaches+countMissingNtorKeys(consensus.Relays)/directory.MicrodescsPerRequest)
+	caches := func() []dirServer {
+		setFirstConsensus(cb, consensus)
+		return directoryCachesFor(cb, consensus, maxDirCaches)
+	}
 	err := fetchMissingMicrodescriptors(fetchMicrodescs, caches, directoryAuthorities(cb.logger), consensus, cb.logger)
 
 	ntorCount := countNtorKeys(consensus.Relays)
 	fmt.Printf("  %d relays with ntor keys\n", ntorCount)
 
-	if err := cache.SaveMicrodescriptors(consensus.Relays); err != nil {
-		cb.logger.Warn("failed to cache microdescriptors", "error", err)
-	}
+	saveMicrodescriptors(consensus, cache, cb.logger)
 	return err
+}
+
+func saveMicrodescriptors(consensus *directory.Consensus, cache *directory.Cache, logger *slog.Logger) {
+	if err := cache.SaveMicrodescriptors(consensus.Relays); err != nil {
+		logger.Warn("failed to cache microdescriptors", "error", err)
+	}
 }
 
 // filterUsefulRelays returns relays with Running+Valid and at least one useful flag.
@@ -269,21 +275,40 @@ func filterUsefulRelays(relays []directory.Relay) []directory.Relay {
 }
 
 // fetchMissingMicrodescriptors asks the directory caches, using fetch, for the
-// microdescriptors the consensus still lacks, until it has them all. It goes on
-// to the authorities only while the client is not able to build most paths, so
-// that no single server can choose which relays the client uses.
+// microdescriptors the consensus still lacks. It asks the authorities only while
+// the client is not able to build most paths. As that leaves room for one of them
+// to hold back relays of its choice, it then asks the caches for the rest.
 func fetchMissingMicrodescriptors(
 	fetch func(dirServer, []directory.Relay) error,
-	caches, authorities []dirServer,
+	caches func() []dirServer, authorities []dirServer,
 	consensus *directory.Consensus, logger *slog.Logger,
 ) error {
 	if needFetch := countMissingNtorKeys(consensus.Relays); needFetch > 0 {
 		fmt.Printf("  Fetching microdescriptors for %d relays...\n", needFetch)
 	}
-	for i, server := range slices.Concat(caches, authorities) {
-		enough := directory.PathFraction(consensus) >= consensus.MinPathFraction()
-		if countMissingNtorKeys(consensus.Relays) == 0 || i >= len(caches) && enough {
-			break
+	enough := func() bool { return directory.PathFraction(consensus) >= consensus.MinPathFraction() }
+	askForMicrodescriptors(fetch, caches(), consensus, nil, logger)
+	if !enough() {
+		askForMicrodescriptors(fetch, authorities, consensus, enough, logger)
+		askForMicrodescriptors(fetch, caches(), consensus, nil, logger)
+	}
+	if !enough() {
+		return fmt.Errorf("have the microdescriptors for %.0f%% of paths, need %.0f%%",
+			directory.PathFraction(consensus)*100, consensus.MinPathFraction()*100)
+	}
+	return nil
+}
+
+// askForMicrodescriptors asks each of the servers in turn, using fetch, for the
+// microdescriptors the consensus lacks, until it has them all or, if enough is not
+// nil, until that returns true.
+func askForMicrodescriptors(
+	fetch func(dirServer, []directory.Relay) error, servers []dirServer,
+	consensus *directory.Consensus, enough func() bool, logger *slog.Logger,
+) {
+	for _, server := range servers {
+		if countMissingNtorKeys(consensus.Relays) == 0 || enough != nil && enough() {
+			return
 		}
 		if err := fetch(server, consensus.Relays); err != nil {
 			logger.Warn("microdescriptor fetch failed", "directory", server.name, "error", err)
@@ -291,10 +316,6 @@ func fetchMissingMicrodescriptors(
 		}
 		logger.Info("fetched microdescriptors", "directory", server.name, "still_missing", countMissingNtorKeys(consensus.Relays))
 	}
-	if fraction, need := directory.PathFraction(consensus), consensus.MinPathFraction(); fraction < need {
-		return fmt.Errorf("have the microdescriptors for %.0f%% of paths, need %.0f%%", fraction*100, need*100)
-	}
-	return nil
 }
 
 // countMissingNtorKeys returns the number of relays without an ntor key.

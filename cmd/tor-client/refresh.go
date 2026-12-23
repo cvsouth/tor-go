@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"slices"
 	"time"
 
 	"github.com/cvsouth/tor-go/directory"
@@ -17,14 +18,23 @@ const (
 	// Limits on the time to wait after a failed refresh before the next attempt.
 	minRefreshRetry = time.Minute
 	maxRefreshRetry = 30 * time.Minute
+
+	// maxMicrodescRetries is how often the client asks again for microdescriptors
+	// that are missing from a consensus. There may be some that nobody has.
+	maxMicrodescRetries = 4
 )
 
 // refreshConsensus replaces the circuit builder's consensus with a newer one from
 // fetch each time it is due, until ctx is done. fetch must return a consensus
 // that is ready for use, with its microdescriptors. While fetch fails, the
-// builder keeps the consensus it has.
-func refreshConsensus(ctx context.Context, cb *circuitBuilder, fetch func() (*directory.Consensus, error)) {
+// builder keeps the consensus it has. If a few microdescriptors are missing from
+// the one in use, it asks for them again with fetchMissing.
+func refreshConsensus(
+	ctx context.Context, cb *circuitBuilder,
+	fetch func() (*directory.Consensus, error), fetchMissing func(*directory.Consensus),
+) {
 	next := refreshTime(cb.currentConsensus())
+	completeConsensus(ctx, cb, next, fetchMissing)
 	var retry time.Duration
 	for waitUntil(ctx, next) {
 		current := cb.currentConsensus()
@@ -43,6 +53,35 @@ func refreshConsensus(ctx context.Context, cb *circuitBuilder, fetch func() (*di
 		retry = 0
 		next = refreshTime(consensus)
 		cb.logger.Info("consensus refreshed", "valid_until", consensus.ValidUntil)
+		completeConsensus(ctx, cb, next, fetchMissing)
+	}
+}
+
+// completeConsensus asks for the microdescriptors that are missing from the
+// circuit builder's consensus, using fetchMissing, with a growing wait before each
+// attempt. The client can do without them, but whoever supplied the others may
+// have left them out on purpose. It gives up after maxMicrodescRetries attempts,
+// or when the consensus is due to be replaced.
+func completeConsensus(ctx context.Context, cb *circuitBuilder, due time.Time, fetchMissing func(*directory.Consensus)) {
+	var wait time.Duration
+	for range maxMicrodescRetries {
+		current := cb.currentConsensus()
+		missing := countMissingNtorKeys(current.Relays)
+		if missing == 0 {
+			return
+		}
+		wait = refreshRetry(wait)
+		next := time.Now().Add(wait)
+		if next.After(due) || !waitUntil(ctx, next) {
+			return
+		}
+		// Others are reading the current consensus, so change a copy of it.
+		updated := *current
+		updated.Relays = slices.Clone(current.Relays)
+		fetchMissing(&updated)
+		if countMissingNtorKeys(updated.Relays) < missing {
+			cb.setConsensus(&updated)
+		}
 	}
 }
 
@@ -63,7 +102,7 @@ func refreshTime(c *directory.Consensus) time.Time {
 	return earliest.Add(rand.N(max(window, 1)))
 }
 
-// refreshRetry returns how long to wait after a failed refresh, given the wait
+// refreshRetry returns how long to wait after a failed attempt, given the wait
 // before it, or 0 for the first failure. It is the randomized exponential
 // back-off from dir-spec, "Retrying failed downloads".
 func refreshRetry(previous time.Duration) time.Duration {

@@ -141,20 +141,24 @@ func TestFetchNewerConsensus(t *testing.T) {
 }
 
 // TestFetchMissingMicrodescriptorsFromCaches verifies that the client asks caches
-// before authorities, that no single cache can keep relays from it, and that it
-// only turns to the authorities if it could not build circuits otherwise.
+// before authorities, that it only turns to the authorities if it could not build
+// circuits otherwise, and that no single server can keep relays from it.
 func TestFetchMissingMicrodescriptorsFromCaches(t *testing.T) {
+	c, a := []string{"c1", "c2", "c3"}, []string{"a1", "a2", "a3"}
 	for _, tc := range []struct {
 		name   string
 		cached int            // relays known beforehand, of 300
 		sends  map[string]int // the number of relays each server knows of; 0 if it is down
+		first  bool           // there is no older consensus to reach the caches with
 		want   []string
 	}{
-		{"nothing missing", 300, nil, nil},
-		{"one cache has them all", 200, map[string]int{"c1": 300}, []string{"c1"}},
-		{"one cache holds some back", 200, map[string]int{"c1": 290, "c2": 300}, []string{"c1", "c2"}},
-		{"caches down, enough known", 290, nil, []string{"c1", "c2", "c3"}},
-		{"caches down, too few known", 100, map[string]int{"a2": 290}, []string{"c1", "c2", "c3", "a1", "a2"}},
+		{"nothing missing", 300, nil, false, nil},
+		{"one cache has them all", 200, map[string]int{"c1": 300}, false, c[:1]},
+		{"one cache holds some back", 200, map[string]int{"c1": 290, "c2": 300}, false, c[:2]},
+		{"caches down, enough known", 290, nil, false, c},
+		{"caches down, too few known", 100, map[string]int{"a2": 300}, false, slices.Concat(c, a[:2])},
+		{"first start", 0, map[string]int{"a1": 300, "c1": 300}, true, a[:1]},
+		{"first start, authority holds some back", 0, map[string]int{"a1": 290, "c1": 290, "c2": 300}, true, []string{"a1", "c1", "c2"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			consensus := microdescTestConsensus(300)
@@ -173,8 +177,13 @@ func TestFetchMissingMicrodescriptorsFromCaches(t *testing.T) {
 				supply(tc.sends[server.name])
 				return nil
 			}
-			err := fetchMissingMicrodescriptors(fetch, testServers("c1", "c2", "c3"), testServers("a1", "a2", "a3"), consensus, testLogger())
-			if err != nil {
+			caches := func() []dirServer {
+				if tc.first && directory.PathFraction(consensus) < consensus.MinPathFraction() {
+					return nil
+				}
+				return testServers(c...)
+			}
+			if err := fetchMissingMicrodescriptors(fetch, caches, testServers(a...), consensus, testLogger()); err != nil {
 				t.Fatal(err)
 			}
 			if !slices.Equal(asked, tc.want) {
@@ -203,7 +212,7 @@ func TestMinPathsParam(t *testing.T) {
 		for i := range consensus.Relays[:270] { // 73% of paths
 			consensus.Relays[i].HasNtorKey, consensus.Relays[i].HasEd25519 = true, true
 		}
-		err := fetchMissingMicrodescriptors(nil, nil, nil, consensus, testLogger())
+		err := fetchMissingMicrodescriptors(nil, noServers, nil, consensus, testLogger())
 		if (err == nil) != ok {
 			t.Errorf("%d%% needed: got error %v", percent, err)
 		}

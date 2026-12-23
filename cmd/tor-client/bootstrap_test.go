@@ -241,6 +241,8 @@ func microdescTestConsensus(relays int) *directory.Consensus {
 	return consensus
 }
 
+func noServers() []dirServer { return nil }
+
 // TestFetchMissingMicrodescriptorsAsksUntilEnough verifies that an authority
 // that supplies only the relays of its choice does not decide the client's paths.
 func TestFetchMissingMicrodescriptorsAsksUntilEnough(t *testing.T) {
@@ -260,7 +262,7 @@ func TestFetchMissingMicrodescriptorsAsksUntilEnough(t *testing.T) {
 		}
 		return nil
 	}
-	if err := fetchMissingMicrodescriptors(fetch, nil, directoryAuthorities(testLogger()), consensus, testLogger()); err != nil {
+	if err := fetchMissingMicrodescriptors(fetch, noServers, directoryAuthorities(testLogger()), consensus, testLogger()); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 3 {
@@ -284,7 +286,7 @@ func TestFetchMissingMicrodescriptorsTooFew(t *testing.T) {
 			}
 			return nil
 		}
-		if err := fetchMissingMicrodescriptors(fetch, nil, directoryAuthorities(testLogger()), consensus, testLogger()); err == nil {
+		if err := fetchMissingMicrodescriptors(fetch, noServers, directoryAuthorities(testLogger()), consensus, testLogger()); err == nil {
 			t.Errorf("%d of 300 relays: expected an error", supply)
 		}
 		if calls != len(directory.DirAuthorities) {
@@ -303,7 +305,7 @@ func TestFetchMissingMicrodescriptorsAuthoritiesDown(t *testing.T) {
 	fetch := func(dirServer, []directory.Relay) error {
 		return errors.New("unreachable")
 	}
-	if err := fetchMissingMicrodescriptors(fetch, nil, directoryAuthorities(testLogger()), consensus, testLogger()); err != nil {
+	if err := fetchMissingMicrodescriptors(fetch, noServers, directoryAuthorities(testLogger()), consensus, testLogger()); err != nil {
 		t.Fatal(err)
 	}
 }
