@@ -16,8 +16,6 @@ import (
 // so hideRelays takes them out of everything, also of errors. The debug log names
 // them, but not the address of this computer, which hideOwnAddress takes out.
 
-const socksAddr = "127.0.0.1:9050"
-
 var (
 	// relayMark matches what may be an IPv4 address, a relay's identity or key in
 	// hex, or an IPv6 address.
@@ -36,11 +34,24 @@ func hideRelays(text string) string {
 				}
 			}
 		}
-		if mark == socksAddr {
+		if isLoopback(mark) {
 			return mark
 		}
 		return "[relay]"
 	})
+}
+
+// isLoopback reports whether mark is an address of this computer that no relay has,
+// such as the one of the SOCKS proxy. It can have a port, or a colon from the text.
+func isLoopback(mark string) bool {
+	if addr, err := netip.ParseAddrPort(mark); err == nil {
+		return addr.Addr().IsLoopback()
+	}
+	addr, err := netip.ParseAddr(mark)
+	if err != nil {
+		addr, _ = netip.ParseAddr(strings.TrimSuffix(mark, ":"))
+	}
+	return addr.IsLoopback()
 }
 
 func hideOwnAddress(text string) string {
