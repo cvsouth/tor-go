@@ -556,7 +556,7 @@ type simMessage struct {
 // closed the circuit.
 func (p *simPeer) recv() (simMessage, bool) {
 	c, err := p.r.ReadCell()
-	if err != nil {
+	if err != nil || c.Command() == cell.CmdDestroy {
 		return simMessage{}, false
 	}
 	b := slices.Clone(c.Payload())

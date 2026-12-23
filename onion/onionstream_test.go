@@ -50,34 +50,41 @@ func TestOnionStreamEnd(t *testing.T) {
 				t.Fatalf("Write: %v", err)
 			}
 
-			type result struct {
-				data []byte
-				err  error
+			data, err := readAll(t, conn)
+			if len(data) != cells*100 {
+				t.Errorf("read %d bytes, want %d", len(data), cells*100)
 			}
-			done := make(chan result, 1)
-			go func() {
-				data, err := io.ReadAll(conn)
-				done <- result{data, err}
-			}()
-			var r result
-			select {
-			case r = <-done:
-			case <-time.After(5 * time.Second):
-				t.Fatal("Read is still blocked")
+			if tc.complete && err != nil {
+				t.Errorf("ReadAll: %v", err)
 			}
-			if len(r.data) != cells*100 {
-				t.Errorf("read %d bytes, want %d", len(r.data), cells*100)
-			}
-			if tc.complete && r.err != nil {
-				t.Errorf("ReadAll: %v", r.err)
-			}
-			if !tc.complete && !errors.Is(r.err, io.ErrUnexpectedEOF) {
-				t.Errorf("ReadAll = %v, want io.ErrUnexpectedEOF", r.err)
+			if !tc.complete && !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("ReadAll = %v, want io.ErrUnexpectedEOF", err)
 			}
 			_, again := conn.Read(make([]byte, 1))
 			if tc.complete != (again == io.EOF) || again == nil {
 				t.Errorf("Read after the end = %v", again)
 			}
 		})
+	}
+}
+
+// readAll is io.ReadAll, but fails the test if it blocks.
+func readAll(t *testing.T, r io.Reader) ([]byte, error) {
+	t.Helper()
+	type result struct {
+		data []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		data, err := io.ReadAll(r)
+		done <- result{data, err}
+	}()
+	select {
+	case r := <-done:
+		return r.data, r.err
+	case <-time.After(5 * time.Second):
+		t.Fatal("Read is still blocked")
+		return nil, nil
 	}
 }
