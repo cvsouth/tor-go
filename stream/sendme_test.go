@@ -1,8 +1,10 @@
 package stream_test
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -197,8 +199,8 @@ func TestCloseEndsBlockedWrite(t *testing.T) {
 	go func() { done <- write(s, 501) }()
 	time.Sleep(20 * time.Millisecond)
 	_ = s.Close()
-	if err := within(t, "Write", func() error { return <-done }); err == nil {
-		t.Fatal("Write succeeded on a closed stream")
+	if err := within(t, "Write", func() error { return <-done }); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Write = %v, want net.ErrClosed", err)
 	}
 }
 
