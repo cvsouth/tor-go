@@ -11,7 +11,10 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cvsouth/tor-go/circuit"
@@ -39,6 +42,17 @@ const (
 	// connectTimeout bounds the whole call. It is shorter than the 2 minutes
 	// socks.Server allows, so that the server can still report the failure.
 	connectTimeout = 110 * time.Second
+)
+
+// Relays drop what is still queued on a circuit when it is closed. So the circuit
+// of a stream that we ended stays open for a while, or the service could miss the
+// end of what the application sent.
+const (
+	// circuitLinger is how long. Up to 500 cells, or 250 kB, can be on their way.
+	circuitLinger = 2 * time.Minute
+	// maxLingering is how many such circuits there can be before the oldest is
+	// closed early.
+	maxLingering = 64
 )
 
 // ConnectResult holds the information needed to establish a stream to an
@@ -306,7 +320,7 @@ func connectOnionService(
 		return nil, fmt.Errorf("stream begin: %w", err)
 	}
 
-	return &onionStream{Stream: s, linkCloser: rendBuilt.LinkCloser}, nil
+	return &onionStream{Stream: s, built: rendBuilt}, nil
 }
 
 // meetOnionService introduces us to the service through its introduction points,
@@ -555,10 +569,12 @@ func initOnionHop(keys *RendezvousKeys) (*circuit.Hop, error) {
 	), nil
 }
 
-// onionStream wraps a stream.Stream and ends its circuit on Close.
+// onionStream wraps a stream.Stream that has a circuit of its own.
 type onionStream struct {
 	*stream.Stream
-	linkCloser io.Closer
+	built     *BuiltCircuit
+	ended     atomic.Bool // Read got to the end, so the service takes no more data
+	closeOnce sync.Once
 }
 
 // Read is like stream.Stream.Read, but takes an END with reason MISC for the end of
@@ -567,6 +583,9 @@ type onionStream struct {
 // behind an Arti service cannot be told apart from complete data.
 func (s *onionStream) Read(p []byte) (int, error) {
 	n, err := s.Stream.Read(p)
+	if err != nil {
+		s.ended.Store(true)
+	}
 	var end *stream.EndError
 	if errors.As(err, &end) && end.Reason == stream.EndReasonMisc {
 		err = io.EOF
@@ -574,8 +593,53 @@ func (s *onionStream) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// Close ends the stream. It does not wait for the circuit, which is closed later
+// if data can still be on its way to the service.
 func (s *onionStream) Close() error {
+	ended := s.ended.Load() // Before closing the stream, as that ends a Read in progress
 	err := s.Stream.Close()
-	_ = s.linkCloser.Close()
+	s.closeOnce.Do(func() {
+		if ended {
+			_ = s.built.LinkCloser.Close()
+		} else {
+			lingering.add(s.built)
+		}
+	})
 	return err
+}
+
+// lingering holds the circuits that stay open although their stream has ended.
+var lingering lingeringCircuits
+
+type lingeringCircuits struct {
+	mu    sync.Mutex
+	evict []chan struct{} // One per circuit, oldest first. Closing it closes the circuit.
+}
+
+// add closes the circuit after circuitLinger, or as soon as it dies or there are
+// too many others.
+func (l *lingeringCircuits) add(built *BuiltCircuit) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	evicted := make(chan struct{})
+	l.evict = append(l.evict, evicted)
+	if len(l.evict) > maxLingering {
+		close(l.evict[0])
+		l.evict = l.evict[1:]
+	}
+
+	go func() {
+		timer := time.NewTimer(circuitLinger)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-built.Circuit.Done():
+		case <-evicted:
+		}
+		_ = built.LinkCloser.Close()
+
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.evict = slices.DeleteFunc(l.evict, func(c chan struct{}) bool { return c == evicted })
+	}()
 }
