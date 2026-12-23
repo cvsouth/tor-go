@@ -24,17 +24,19 @@ import (
 	"github.com/cvsouth/tor-go/socks"
 )
 
-// Version is set at build time via ldflags.
-var Version = "dev"
-
 func main() {
 	debugLog := flag.String("debug-log", "", "write a debug log, which includes relay addresses, to `file`")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Printf("Daphne Tor Client %s\n", currentVersion())
+		return
+	}
 
 	logger, logFile := setupLogging(*debugLog)
 	defer func() { _ = logFile.Close() }()
 
-	fmt.Printf("=== Daphne Tor Client %s ===\n", Version)
+	fmt.Printf("=== Daphne Tor Client %s ===\n", currentVersion())
 	fmt.Println()
 
 	cache := &directory.Cache{Dir: directory.DefaultCacheDir()}
