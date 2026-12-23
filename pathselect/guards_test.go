@@ -44,7 +44,7 @@ func newGuardNet(t *testing.T, relays int) *guardNet {
 	for i := range relays {
 		r := testRelay(0, 1000, directory.RelayFlags{Guard: true})
 		binary.BigEndian.PutUint16(r.Identity[:], uint16(i+1))
-		r.Address = fmt.Sprintf("10.%d.%d.1", i%250, i/250)
+		r.Address = fmt.Sprintf("%d.%d.0.1", 10+i/250, i%250) // Each in its own /16
 		n.consensus.Relays = append(n.consensus.Relays, r)
 	}
 	n.renewConsensus()
