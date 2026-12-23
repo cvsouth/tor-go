@@ -26,13 +26,15 @@ import (
 	"github.com/cvsouth/tor-go/socks"
 )
 
-// Version is set at build time via ldflags.
-var Version = "dev"
-
 func main() {
 	socksAddr := flag.String("socks-addr", "127.0.0.1:9050", "accept SOCKS5 connections at this loopback `address`")
 	debugLog := flag.String("debug-log", "", "write a debug log to `file`. It names your guard and the other relays used, which can show which onion services you visited")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Printf("Daphne Tor Client %s\n", currentVersion())
+		return
+	}
 
 	// First of all, so that no other program can take the port while the client
 	// starts, and with it what applications want to send through Tor.
@@ -46,7 +48,7 @@ func main() {
 	defer func() { _ = logFile.Close() }()
 	slog.SetDefault(logger) // Some messages go to the default logger
 
-	fmt.Printf("=== Daphne Tor Client %s ===\n", Version)
+	fmt.Printf("=== Daphne Tor Client %s ===\n", currentVersion())
 	fmt.Println()
 
 	cache := &directory.Cache{Dir: cacheDir(logger)}

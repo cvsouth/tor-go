@@ -1,3 +1,4 @@
+// Package cell reads and writes the cells that Tor relays and clients exchange.
 package cell
 
 import "encoding/binary"

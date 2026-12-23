@@ -1,3 +1,5 @@
+// Package onion connects to v3 onion services. It does not support services that ask
+// for client authorization, and it does not host services.
 package onion
 
 import (
@@ -78,7 +80,8 @@ type ConnectResult struct {
 // Parameters:
 //   - address: the v3 .onion address (with or without .onion suffix)
 //   - consensus: the current consensus
-//   - builder: optional circuit builder for BEGIN_DIR descriptor fetch
+//   - builder: builds the circuits to fetch the descriptor through; without one,
+//     ResolveOnionService always fails
 func ResolveOnionService(address string, consensus *directory.Consensus, builder ...CircuitBuilder) (*ConnectResult, error) {
 	pubkey, err := DecodeOnion(address)
 	if err != nil {

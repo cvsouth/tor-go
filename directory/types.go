@@ -1,3 +1,8 @@
+// Package directory gets the lists of relays that circuits are built from.
+//
+// A consensus comes from a server that is not trusted. Pass it to ValidateSignatures,
+// ParseConsensus and ValidateFreshness before use: the functions that fetch or load one
+// do not check it.
 package directory
 
 import (
