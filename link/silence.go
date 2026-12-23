@@ -20,8 +20,10 @@ const (
 	// answer, the link is given up as soon as somebody needs it, without another wait.
 	// Until then it is left alone, as it may recover. Relays send a client PADDING after
 	// at most 9.5 seconds without other cells, unless the consensus says otherwise
-	// (nf_ito_high), so a link that works is not tested.
-	quietAfter = 30 * time.Second
+	// (nf_ito_high). The padding of this end starts their wait again, so which end sends
+	// the next cell is a matter of chance. On a link that works, a relay sends nothing
+	// for 90 seconds about once in 3 days, for 30 seconds 13 times an hour.
+	quietAfter = 90 * time.Second
 	// testAfter is when the relay is asked for a sign of life. The answer that is
 	// due may have to come from further away, such as a website that is down.
 	testAfter = 5 * time.Second
