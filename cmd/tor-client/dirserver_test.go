@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -253,6 +255,130 @@ func TestFetchDocumentsReusesKeyCerts(t *testing.T) {
 				t.Errorf("got %+v", data)
 			}
 		})
+	}
+}
+
+// closeCounter counts how often it is closed.
+type closeCounter struct{ closed atomic.Int32 }
+
+func (c *closeCounter) Close() error { c.closed.Add(1); return nil }
+
+// TestAuthoritiesOverlap verifies that an authority that does not answer only holds
+// the client up for a few seconds, that no more authorities are contacted than
+// needed, and that connections that are not used are closed.
+func TestAuthoritiesOverlap(t *testing.T) {
+	type answer struct {
+		after time.Duration
+		ok    bool
+	}
+	good, silent, slow, refuses := answer{time.Second, true}, answer{30 * time.Second, false}, answer{20 * time.Second, true}, answer{0, false}
+	for _, tc := range []struct {
+		name      string
+		answers   []answer
+		contacted int
+		took      time.Duration
+		yielded   string // indexes of the authorities, in order
+	}{
+		{"normal", []answer{good, good, good}, 1, time.Second, "0"},
+		{"first refuses", []answer{refuses, good, good}, 2, time.Second, "01"},
+		{"first is silent", []answer{silent, good, good}, 2, authorityPatience + time.Second, "1"},
+		{"first is slow", []answer{slow, good, good}, 2, authorityPatience + time.Second, "1"},
+		{"silent, then refuses", []answer{silent, refuses, good, good}, 3, authorityPatience + time.Second, "12"},
+		{"only the last is good", []answer{silent, silent, silent, silent, silent, silent, good}, 7, 6*authorityPatience + time.Second, "6"},
+		{"slow is the best", []answer{silent, slow, silent}, 3, authorityPatience + 20*time.Second, "1"},
+		{"all silent", []answer{silent, silent, silent}, 3, 2*authorityPatience + 30*time.Second, "012"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var contacted, opened atomic.Int32
+				var links closeCounter
+				var servers []dirServer
+				for i, a := range tc.answers {
+					servers = append(servers, dirServer{name: strconv.Itoa(i), authority: true, connect: func() (*circuit.Circuit, io.Closer, error) {
+						contacted.Add(1)
+						time.Sleep(a.after)
+						if !a.ok {
+							return nil, nil, errors.New("no answer")
+						}
+						opened.Add(1)
+						return circuit.NewTestCircuit(uint32(i), nil), &links, nil
+					}})
+				}
+				start, yielded := time.Now(), ""
+				for server := range inTurn(servers) {
+					yielded += server.name
+					if server.request(func(*circuit.Circuit) error { return nil }) == nil {
+						break
+					}
+				}
+				if took := time.Since(start); took != tc.took || yielded != tc.yielded || int(contacted.Load()) != tc.contacted {
+					t.Errorf("got %q after %v from %d contacted, want %q after %v from %d",
+						yielded, took, contacted.Load(), tc.yielded, tc.took, tc.contacted)
+				}
+				time.Sleep(time.Minute) // until the others have answered
+				if opened.Load() != links.closed.Load() {
+					t.Errorf("%d connections opened, %d closed", opened.Load(), links.closed.Load())
+				}
+			})
+		})
+	}
+}
+
+// TestSilentAuthorityDoesNotHoldUpFetches verifies that both the consensus and the
+// microdescriptors are soon fetched from the next authority if one is silent.
+func TestSilentAuthorityDoesNotHoldUpFetches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		authority := func(name string, after time.Duration) dirServer {
+			return dirServer{name: name, authority: true, connect: func() (*circuit.Circuit, io.Closer, error) {
+				time.Sleep(after)
+				return nil, nil, errors.New("not used, as the test only pretends to fetch")
+			}}
+		}
+		servers := []dirServer{authority("silent", time.Minute), authority("good", 0)}
+		consensus := hourlyConsensus(time.Now())
+		consensus.Relays = make([]directory.Relay, 1)
+
+		start := time.Now()
+		fetch := func(server dirServer) (*bootstrapData, error) {
+			return &bootstrapData{consensusText: server.name}, nil
+		}
+		verify := func(string, []directory.KeyCert) (*directory.Consensus, error) { return consensus, nil }
+		got, err := fetchNewerConsensus(servers, fetch, verify, nil, &directory.Cache{Dir: t.TempDir()}, testLogger())
+		if took := time.Since(start); got != consensus || err != nil || took != authorityPatience {
+			t.Errorf("consensus: got %v, %v after %v, want it after %v", got, err, took, authorityPatience)
+		}
+
+		start = time.Now()
+		askForMicrodescriptors(func(_ dirServer, relays []directory.Relay) error {
+			relays[0].HasNtorKey = true
+			return nil
+		}, servers, consensus, nil, testLogger())
+		if took := time.Since(start); !consensus.Relays[0].HasNtorKey || took != authorityPatience {
+			t.Errorf("microdescriptors: fetched %t after %v, want them after %v", consensus.Relays[0].HasNtorKey, took, authorityPatience)
+		}
+		time.Sleep(time.Minute) // until the silent one has given up
+	})
+}
+
+// TestCachesDoNotOverlap verifies that directory caches are asked strictly one after
+// another, and before the authorities.
+func TestCachesDoNotOverlap(t *testing.T) {
+	servers := testServers("cache 1", "cache 2") // to connect to them would panic
+	servers = append(servers, dirServer{name: "authority", authority: true, connect: func() (*circuit.Circuit, io.Closer, error) {
+		return nil, nil, errors.New("refused")
+	}})
+	var got []string
+	for server := range inTurn(servers) {
+		got = append(got, server.name)
+	}
+	if want := []string{"cache 1", "cache 2", "authority"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	for server := range inTurn(servers) {
+		if server.name != "cache 1" {
+			t.Errorf("got %s after the loop had ended", server.name)
+		}
+		break
 	}
 }
 
