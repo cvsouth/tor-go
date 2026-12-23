@@ -62,20 +62,14 @@ func SelectHSDirs(consensus *directory.Consensus, blindedKey [32]byte, periodNum
 		})
 
 		count := 0
-		offset := 0
-		for count < hsdirSpreadFetch {
-			pos := (start + offset) % len(ring)
-			offset++
-			r := ring[pos].Relay
+		for offset := 0; offset < len(ring) && count < hsdirSpreadFetch; offset++ {
+			r := ring[(start+offset)%len(ring)].Relay
 			if selected[r] {
 				continue
 			}
 			selected[r] = true
 			result = append(result, r)
 			count++
-			if len(selected) >= len(ring) {
-				break // exhausted all HSDirs
-			}
 		}
 	}
 
@@ -136,26 +130,34 @@ func relayIndex(nodeIdentity, srv []byte, periodNum, periodLength int64) [32]byt
 
 // GetSRVForClient returns the appropriate SRV for a client to use, per
 // rend-spec-v3 §2.2.4.1. Between a new TP and a new SRV, use current SRV.
-// Between a new SRV and a new TP, use previous SRV.
+// Between a new SRV and a new TP, use previous SRV. If the consensus lacks that
+// value, use the disaster value for the time period.
 func GetSRVForClient(consensus *directory.Consensus) ([]byte, error) {
 	// SRV changes at 00:00 UTC, TP changes at 12:00 UTC.
 	// If valid-after hour < 12: we're between SRV and TP → use previous SRV
 	// If valid-after hour >= 12: we're between TP and SRV → use current SRV
-	hour := consensus.ValidAfter.Hour()
-	if hour >= 12 {
-		if len(consensus.SharedRandCurrentValue) > 0 {
-			return consensus.SharedRandCurrentValue, nil
-		}
-		return nil, fmt.Errorf("no current SRV in consensus")
+	srv := consensus.SharedRandPreviousValue
+	if consensus.ValidAfter.Hour() >= 12 {
+		srv = consensus.SharedRandCurrentValue
 	}
-	if len(consensus.SharedRandPreviousValue) > 0 {
-		return consensus.SharedRandPreviousValue, nil
+	if len(srv) == 0 {
+		srv = disasterSRV(TimePeriodFromConsensus(consensus), defaultTimePeriodLength)
 	}
-	// Fallback to current if previous not available
-	if len(consensus.SharedRandCurrentValue) > 0 {
-		return consensus.SharedRandCurrentValue, nil
-	}
-	return nil, fmt.Errorf("no SRV available in consensus")
+	return srv, nil
+}
+
+// disasterSRV computes the value that clients and services use when the
+// authorities have published no shared random value, per rend-spec-v3 §2.3.1.
+// SHA3-256("shared-random-disaster" | INT_8(period_length) | INT_8(period_num))
+func disasterSRV(periodNum, periodLength int64) []byte {
+	h := sha3.New256()
+	_, _ = h.Write([]byte("shared-random-disaster"))
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], uint64(periodLength))
+	_, _ = h.Write(buf[:])
+	binary.BigEndian.PutUint64(buf[:], uint64(periodNum))
+	_, _ = h.Write(buf[:])
+	return h.Sum(nil)
 }
 
 // modulo bias is negligible for 1-byte random over small lists but let's

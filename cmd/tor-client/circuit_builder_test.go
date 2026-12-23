@@ -49,6 +49,9 @@ func TestCircuitBuilderLeavesReadLoopToOnion(t *testing.T) {
 				t.Fatalf("BuildCircuit: %v", err)
 			}
 			defer func() { _ = built.LinkCloser.Close() }()
+			if want := cb.consensus.Relays[2].Ed25519ID; target == nil && built.LastHop.Ed25519ID != want {
+				t.Errorf("rendezvous point has Ed25519 identity %x, want %x", built.LastHop.Ed25519ID, want)
+			}
 
 			if err := built.Circuit.SendRelay(circuit.RelayEstablishRendezvous, 0, make([]byte, 20)); err != nil {
 				t.Fatalf("SendRelay: %v", err)
