@@ -612,9 +612,7 @@ func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.Bui
 		})
 	}
 	// The part that the target has no influence on is built first, with attempts of its
-	// own. But if a guard fails, this returns at once, and onion.Client tries again. If
-	// this took long instead, onion.Client would think that the target does not answer.
-	toMiddle := circuitAttempts{left: buildAttempts, beginFailures: buildFailures - 1}
+	// own.
 	return cb.build(toTarget, func() (*unfinishedCircuit, error) {
 		built, err := cb.build(toMiddle, func() (*unfinishedCircuit, error) {
 			return cb.beginOnionCircuit(&target.NodeID)
@@ -634,6 +632,14 @@ func (cb *circuitBuilder) beginOnionCircuit(target *[20]byte) (*unfinishedCircui
 	}
 	return c, nil
 }
+
+// slowGuard is how long a guard can take to fail before toMiddle leaves it to
+// onion.Client to try the next one. If a build takes long, onion.Client thinks that the
+// target does not answer. Without a network, a connection can take 10 seconds to fail.
+const slowGuard = 5 * time.Second
+
+// toMiddle is for the attempts to build the part of a circuit before its target.
+var toMiddle = circuitAttempts{left: buildAttempts, slowGuard: slowGuard}
 
 // toTarget is for the attempts to extend a circuit to a target. If the part before the
 // target cannot be built, there is no point in starting over.
@@ -758,6 +764,7 @@ type circuitAttempts struct {
 	running int
 	left    int // circuits that may still be begun; one more may come if it is 0
 
+	slowGuard     time.Duration // give up if a guard takes longer to fail; never if 0
 	beginFailures int
 	failures      int // of circuits that were begun
 	lastFailure   time.Time
@@ -792,7 +799,9 @@ func (a *circuitAttempts) failed(r attemptResult) bool {
 	switch {
 	case !r.created:
 		a.waiting = false
-		a.beginFailures++
+		if a.beginFailures++; a.slowGuard > 0 && time.Since(r.began) > a.slowGuard {
+			a.beginFailures = buildFailures
+		}
 	case !r.began.Before(a.lastFailure): // otherwise they may have failed together
 		a.failures++
 		a.lastFailure = time.Now()

@@ -2,8 +2,6 @@ package main
 
 import (
 	"errors"
-	"log/slog"
-	"net"
 	"testing"
 	"time"
 
@@ -58,29 +56,19 @@ func TestNoEntry(t *testing.T) {
 	}
 }
 
-// TestTargetNotBlamedForGuards checks that BuildCircuit returns after the first guard
-// that it cannot connect to. Three can take longer than onion.Client waits for a target.
+// TestTargetNotBlamedForGuards checks that the build of a circuit to a target ends if a
+// guard took long to fail. Several of these take longer than onion.Client waits for a
+// target. TestDeadGuardIsLeftForTheNext is about guards that fail sooner.
 func TestTargetNotBlamedForGuards(t *testing.T) {
-	relay := newLoopbackRelay(t)
-	cb := relay.circuitBuilder()
-	target := serviceRelay(cb, 200)
-	consensus := *cb.currentConsensus()
-	for i := range byte(5) {
-		guard := consensus.Relays[0]
-		guard.Identity, guard.Ed25519ID = [20]byte{i + 100}, [32]byte{i + 100}
-		consensus.Relays = append(consensus.Relays, guard)
-	}
-	cb.setConsensus(&consensus)
-	addr := relay.ln.Addr().(*net.TCPAddr)
-	_ = relay.ln.Close()
-
-	failures := make(failureLog, 100)
-	cb.logger = slog.New(slog.NewTextHandler(failures, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	if _, err := cb.BuildCircuit(target); !errors.Is(err, onion.ErrNoEntry) {
-		t.Fatalf("got error %v although nothing listens at %v", err, addr)
-	}
-	// One line is about the guard, and one about the circuit that could not be begun.
-	if n := len(failures); n != 2 {
-		t.Errorf("%d failed attempts were logged, want 2", n)
+	for took, want := range map[time.Duration]bool{time.Second: false, 10 * time.Second: true} {
+		attempts := toMiddle
+		attempts.next = true
+		if !attempts.start() {
+			t.Fatal("no first attempt")
+		}
+		r := attemptResult{err: errors.New("no answer"), began: time.Now().Add(-took)}
+		if gaveUp := attempts.failed(r); gaveUp != want || attempts.start() == want {
+			t.Errorf("a guard failed after %v: gave up: %v, want %v", took, gaveUp, want)
+		}
 	}
 }

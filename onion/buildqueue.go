@@ -110,7 +110,7 @@ func (q *buildQueue) done(b *timedBuilder, err error) {
 
 // next lets builds begin as far as the limits allow. Caller must hold q.mu.
 func (q *buildQueue) next() {
-	for len(q.waiting) > 0 && !(q.outage != nil && q.probing) {
+	for len(q.waiting) > 0 && (q.outage == nil || !q.probing) {
 		if len(q.waiting) > 1 && q.waiting[0][0].isolation == q.last {
 			q.waiting = append(q.waiting[1:], q.waiting[0])
 		}
