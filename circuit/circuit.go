@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -82,25 +83,20 @@ type RelayCell struct {
 }
 
 // StreamReceiver receives relay cells for a single stream.
+// Cells is never closed, because the read loop may be sending on it at any time.
+// Consumers must select on Done to notice that the stream or circuit is gone.
 type StreamReceiver struct {
-	Cells     chan RelayCell
-	Done      <-chan struct{}
-	done      chan struct{} // writable; Done is read-only alias
-	doneOnce  sync.Once
-	cellsOnce sync.Once
+	Cells    chan RelayCell
+	Done     <-chan struct{}
+	done     chan struct{} // writable; Done is read-only alias
+	doneOnce sync.Once
+	hop      int // index of the hop the stream ends at; only its cells are accepted
 }
 
 // closeDone closes the done channel (idempotent).
 func (sr *StreamReceiver) closeDone() {
 	sr.doneOnce.Do(func() {
 		close(sr.done)
-	})
-}
-
-// closeCells closes the Cells channel (idempotent).
-func (sr *StreamReceiver) closeCells() {
-	sr.cellsOnce.Do(func() {
-		close(sr.Cells)
 	})
 }
 
@@ -120,7 +116,8 @@ type Circuit struct {
 	readLoopOnce    sync.Once      // ensures read loop starts only once
 	readLoopStarted bool           // true after StartReadLoop; guarded by streamsMu
 	destroyOnce     sync.Once      // ensures done channel closes only once
-	destroyCallOnce sync.Once      // ensures Destroy() runs only once
+	tornDown        atomic.Bool    // set by the first teardown, the only one that detaches from the link
+	destroyCallOnce sync.Once      // ensures Destroy() releases the circuit ID only once
 	cellReader      CellReader     // injectable for testing; defaults to Link.Reader
 	setupMu         sync.Mutex     // serializes ReceiveRelaySetup with StartReadLoop
 	setupWg         sync.WaitGroup // tracks in-flight ReceiveRelaySetup calls
@@ -192,7 +189,7 @@ func Create(l *link.Link, relayInfo *descriptor.RelayInfo, logger *slog.Logger) 
 	}
 
 	// Read response from link's circuit channel with a timeout.
-	// We use select directly instead of SetDeadline, because SetDeadline on
+	// The timeout is a select instead of SetDeadline, because SetDeadline on
 	// the TLS connection would interrupt the link read loop's in-progress reads.
 	serverData, err := receiveCreated2(linkRecv)
 	if err != nil {
@@ -253,7 +250,8 @@ func (c *Circuit) SendRelay(relayCmd uint8, streamID uint16, data []byte) error 
 // responsible for unblocking). It is intended ONLY for use during circuit
 // setup, before StartReadLoop is called. Once the read loop is running, use
 // RegisterStream + channel reads instead. Returns an error if the read loop
-// has already been started.
+// has already been started. Any receive error other than a timeout, including a
+// cell from a hop other than the last, closes the circuit.
 //
 // setupMu serializes this with StartReadLoop: if ReceiveRelaySetup is in-flight,
 // StartReadLoop blocks until it completes, preventing a TOCTOU race on cell reads.
@@ -273,16 +271,43 @@ func (c *Circuit) ReceiveRelaySetup(timeout time.Duration) (hopIdx int, relayCmd
 	if timeout > 0 {
 		deadline = time.Now().Add(timeout)
 	}
+	return c.receiveSetupRelay(deadline)
+}
+
+// errReadTimeout and errDestroyedByRelay tell apart the two receive errors that
+// need special handling: a timeout leaves the circuit usable, and a DESTROY from
+// the relay is not answered with another DESTROY.
+var (
+	errReadTimeout      = errors.New("timeout reading cell")
+	errDestroyedByRelay = errors.New("circuit destroyed by relay")
+)
+
+// receiveSetupRelay reads one relay cell while the circuit is being set up. Every
+// message that setup waits for (EXTENDED2, RENDEZVOUS_ESTABLISHED, INTRODUCE_ACK,
+// RENDEZVOUS2) is sent by the hop that is the last one at that moment, so a cell
+// from another hop is a protocol violation. As in the read loop, any error other
+// than a timeout tears the circuit down.
+func (c *Circuit) receiveSetupRelay(deadline time.Time) (hopIdx int, relayCmd uint8, streamID uint16, data []byte, err error) {
 	hopIdx, relayCmd, streamID, data, _, err = c.receiveRelayBefore(deadline)
-	return
+	if last := c.lastHop(); err == nil && hopIdx != last {
+		err = fmt.Errorf("relay command %d came from hop %d, expected hop %d", relayCmd, hopIdx, last)
+	}
+	if err != nil {
+		if !errors.Is(err, errReadTimeout) {
+			_ = c.teardown(!errors.Is(err, errDestroyedByRelay))
+		}
+		return 0, 0, 0, nil, err
+	}
+	return hopIdx, relayCmd, streamID, data, nil
 }
 
 // receiveRelay reads and decrypts a relay cell from the circuit.
-// It skips PADDING cells and returns an error on DESTROY.
+// It skips PADDING cells and returns an error on anything that ends the circuit:
+// DESTROY, TRUNCATED, an inbound RELAY_EARLY or a cell no hop recognizes.
 // ReadCell is called without holding rmu (it may block on a channel);
 // rmu is only acquired for the decrypt + digest capture on RELAY/RELAY_EARLY cells.
-// The returned digest is the backward digest snapshot captured under rmu after decryption,
-// for use in SENDME v1 flow control.
+// The returned digest is the backward digest snapshot of the hop that sent the cell,
+// captured under rmu after decryption, for use in SENDME v1 flow control.
 func (c *Circuit) receiveRelay() (hopIdx int, relayCmd uint8, streamID uint16, data []byte, digest []byte, err error) {
 	return c.receiveRelayBefore(time.Time{})
 }
@@ -305,8 +330,12 @@ func (c *Circuit) receiveRelayBefore(deadline time.Time) (hopIdx int, relayCmd u
 			continue
 		case cell.CmdDestroy:
 			reason := incoming.Payload()[0]
-			return 0, 0, 0, nil, nil, fmt.Errorf("circuit destroyed by relay (reason=%d)", reason)
-		case cell.CmdRelay, cell.CmdRelayEarly:
+			return 0, 0, 0, nil, nil, fmt.Errorf("%w (reason=%d)", errDestroyedByRelay, reason)
+		case cell.CmdRelayEarly:
+			// Only clients send RELAY_EARLY, so an inbound one is a relay marking
+			// the circuit for another relay to see (tor-spec §5.6).
+			return 0, 0, 0, nil, nil, fmt.Errorf("inbound RELAY_EARLY cell")
+		case cell.CmdRelay:
 			c.rmu.Lock()
 			h, rc, sid, d, derr := c.decryptRelayLocked(incoming)
 			if derr != nil {
@@ -314,11 +343,12 @@ func (c *Circuit) receiveRelayBefore(deadline time.Time) (hopIdx int, relayCmd u
 				return 0, 0, 0, nil, nil, derr
 			}
 			// Capture backward digest under rmu to avoid race with concurrent cells.
-			var bwDigest []byte
-			if len(c.Hops) > 0 {
-				bwDigest = c.Hops[len(c.Hops)-1].db.Sum(nil)
-			}
+			bwDigest := c.Hops[h].db.Sum(nil)
 			c.rmu.Unlock()
+			if rc == RelayTruncated {
+				// The part of the circuit behind hop h is gone (tor-spec §5.4).
+				return 0, 0, 0, nil, nil, fmt.Errorf("circuit truncated at hop %d", h)
+			}
 			return h, rc, sid, d, bwDigest, nil
 		default:
 			return 0, 0, 0, nil, nil, fmt.Errorf("unexpected cell command %d on circuit", cmd)
@@ -327,7 +357,8 @@ func (c *Circuit) receiveRelayBefore(deadline time.Time) (hopIdx int, relayCmd u
 }
 
 // readCellBefore reads a cell from reader, enforcing deadline when reader is a
-// *link.CircuitReceiver. A zero deadline disables the timeout.
+// *link.CircuitReceiver. A zero deadline disables the timeout. Cells that were
+// queued before the link closed are still returned.
 func readCellBefore(reader CellReader, deadline time.Time) (cell.Cell, error) {
 	if deadline.IsZero() {
 		return reader.ReadCell()
@@ -336,20 +367,41 @@ func readCellBefore(reader CellReader, deadline time.Time) (cell.Cell, error) {
 	if !ok {
 		return reader.ReadCell()
 	}
+	if cl, err := queuedCell(cr); cl != nil || err != nil {
+		return cl, err
+	}
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
-		return nil, fmt.Errorf("timeout reading cell")
+		return nil, errReadTimeout
 	}
 	select {
 	case cl, open := <-cr.Cells:
 		if !open {
-			return nil, fmt.Errorf("circuit receiver channel closed")
+			return nil, errReceiverClosed
 		}
 		return cl, nil
 	case <-cr.Done:
+		if cl, err := queuedCell(cr); cl != nil || err != nil {
+			return cl, err
+		}
 		return nil, fmt.Errorf("circuit receiver done")
 	case <-time.After(remaining):
-		return nil, fmt.Errorf("timeout reading cell")
+		return nil, errReadTimeout
+	}
+}
+
+var errReceiverClosed = errors.New("circuit receiver channel closed")
+
+// queuedCell returns the next cell already in cr's queue, or nil if there is none.
+func queuedCell(cr *link.CircuitReceiver) (cell.Cell, error) {
+	select {
+	case cl, open := <-cr.Cells:
+		if !open {
+			return nil, errReceiverClosed
+		}
+		return cl, nil
+	default:
+		return nil, nil
 	}
 }
 
@@ -362,7 +414,16 @@ func (c *Circuit) getCellReader() CellReader {
 	return c.Link.Reader
 }
 
+// lastHop returns the index of the circuit's last hop, which is where SendRelay
+// addresses every cell, or -1 if the circuit has no hops.
+func (c *Circuit) lastHop() int {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+	return len(c.Hops) - 1
+}
+
 // RegisterStream creates and stores a StreamReceiver for the given stream ID.
+// The stream ends at the current last hop, and only that hop may send cells on it.
 // Returns an error if the ID is already registered or the circuit is destroyed.
 func (c *Circuit) RegisterStream(id uint16) (*StreamReceiver, error) {
 	doneCh := make(chan struct{})
@@ -370,6 +431,7 @@ func (c *Circuit) RegisterStream(id uint16) (*StreamReceiver, error) {
 		Cells: make(chan RelayCell, 64),
 		Done:  doneCh,
 		done:  doneCh,
+		hop:   c.lastHop(),
 	}
 
 	c.streamsMu.Lock()
@@ -390,8 +452,6 @@ func (c *Circuit) RegisterStream(id uint16) (*StreamReceiver, error) {
 }
 
 // UnregisterStream removes a stream from the dispatch table and signals Done.
-// It does NOT close sr.Cells - the cells channel is only closed in cleanupAllStreams
-// (on circuit death) to avoid a race with runReadLoop sending to the channel.
 // Consumers should select on sr.Done to detect unregistration/circuit death.
 func (c *Circuit) UnregisterStream(id uint16) {
 	c.streamsMu.Lock()
@@ -421,63 +481,98 @@ func (c *Circuit) StartReadLoop() {
 }
 
 // runReadLoop is the background goroutine that reads cells and routes them to streams.
+// However it ends, it tears the circuit down: nobody reads the circuit's cells any
+// more, and left registered they would fill its queue and block the whole link.
 func (c *Circuit) runReadLoop() {
-	defer c.cleanupAllStreams() // runs second (LIFO)
-	defer c.destroy()           // runs first: closes c.done so RegisterStream rejects new streams
-
 	for {
 		hopIdx, relayCmd, streamID, data, digest, err := c.receiveRelay()
 		if err != nil {
 			// Circuit died (DESTROY, read error, etc.)
 			slog.Debug("read loop exiting", "circID", fmt.Sprintf("0x%08x", c.ID), "err", err)
+			_ = c.teardown(!errors.Is(err, errDestroyedByRelay))
 			return
 		}
 
-		rc := RelayCell{
+		select {
+		case <-c.done:
+			return // Destroy was called; drop what is still queued
+		default:
+		}
+
+		err = c.handleRelayCell(RelayCell{
 			HopIdx:   hopIdx,
 			Cmd:      relayCmd,
 			StreamID: streamID,
 			Data:     data,
 			Digest:   digest,
-		}
-
-		if streamID == 0 {
-			c.handleCircuitCell(rc)
-			continue
-		}
-
-		// Count DATA cells for circuit-level flow control
-		if relayCmd == RelayData {
-			if err := c.handleCircuitDataReceived(digest); err != nil {
-				slog.Error("circuit SENDME failed", "circID", fmt.Sprintf("0x%08x", c.ID), "err", err)
-				return
-			}
-		}
-
-		c.streamsMu.RLock()
-		sr, exists := c.streams[streamID]
-		c.streamsMu.RUnlock()
-
-		if !exists {
-			slog.Debug("discarding cell for unknown stream", "streamID", streamID, "cmd", relayCmd)
-			continue
-		}
-
-		select {
-		case sr.Cells <- rc:
-		case <-sr.Done:
-			// Stream closed; discard the cell.
-			slog.Debug("discarding cell for closed stream", "streamID", streamID, "cmd", relayCmd)
-		case <-c.done:
+		})
+		if err != nil {
+			slog.Warn("closing circuit", "circID", fmt.Sprintf("0x%08x", c.ID), "err", err)
+			_ = c.teardown(true)
 			return
 		}
 	}
 }
 
+// handleRelayCell processes one relay cell in the read loop. An error means that
+// the circuit must be closed.
+func (c *Circuit) handleRelayCell(rc RelayCell) error {
+	if rc.StreamID == 0 {
+		return c.handleCircuitCell(rc)
+	}
+	return c.handleStreamCell(rc)
+}
+
+// handleStreamCell routes a cell with a non-zero stream ID to its stream.
+//
+// Every hop shares keys with us, so any of them can build a cell that decrypts
+// correctly. Only the hop that a stream ends at has any business sending cells on
+// it; a cell from another hop is an attempt to inject data and closes the circuit.
+func (c *Circuit) handleStreamCell(rc RelayCell) error {
+	c.streamsMu.RLock()
+	sr, exists := c.streams[rc.StreamID]
+	c.streamsMu.RUnlock()
+
+	wantHop := c.lastHop()
+	if exists {
+		wantHop = sr.hop
+	}
+	if rc.HopIdx != wantHop {
+		return fmt.Errorf("relay command %d on stream %d came from hop %d, expected hop %d", rc.Cmd, rc.StreamID, rc.HopIdx, wantHop)
+	}
+
+	// Count DATA cells for circuit-level flow control
+	if rc.Cmd == RelayData {
+		if err := c.handleCircuitDataReceived(rc.Digest); err != nil {
+			return err
+		}
+	}
+
+	if !exists {
+		// Expected for a while after we close a stream: cells in flight still arrive.
+		slog.Debug("discarding cell for unknown stream", "streamID", rc.StreamID, "cmd", rc.Cmd)
+		return nil
+	}
+
+	select {
+	case sr.Cells <- rc:
+	case <-sr.Done:
+		// Stream closed; discard the cell.
+		slog.Debug("discarding cell for closed stream", "streamID", rc.StreamID, "cmd", rc.Cmd)
+	case <-c.done:
+	}
+	return nil
+}
+
 // handleCircuitCell handles circuit-level relay cells (streamID=0) such as SENDME.
-func (c *Circuit) handleCircuitCell(rc RelayCell) {
+// An error means that the circuit must be closed.
+func (c *Circuit) handleCircuitCell(rc RelayCell) error {
 	switch rc.Cmd {
 	case RelaySendMe:
+		// All our DATA goes to the last hop, so only that hop can acknowledge it.
+		if last := c.lastHop(); rc.HopIdx != last {
+			return fmt.Errorf("circuit SENDME came from hop %d, expected hop %d", rc.HopIdx, last)
+		}
 		c.streamsMu.Lock()
 		c.circWindow += circSendMeWindow
 		newWindow := c.circWindow
@@ -491,6 +586,7 @@ func (c *Circuit) handleCircuitCell(rc RelayCell) {
 	default:
 		slog.Debug("circuit-level cell", "circID", fmt.Sprintf("0x%08x", c.ID), "cmd", rc.Cmd)
 	}
+	return nil
 }
 
 // CircuitWindow returns the current circuit-level send window.
@@ -585,7 +681,7 @@ func (c *Circuit) destroy() {
 	})
 }
 
-// cleanupAllStreams closes all stream done and cells channels so consumers unblock.
+// cleanupAllStreams closes all stream done channels so consumers unblock.
 // Holds streamsMu for the entire operation to prevent concurrent registrations
 // (safe because destroy() has already closed c.done, so RegisterStream will reject
 // under the lock, and the channel closes are fast).
@@ -595,7 +691,6 @@ func (c *Circuit) cleanupAllStreams() {
 
 	for _, sr := range c.streams {
 		sr.closeDone()
-		sr.closeCells()
 	}
 }
 
@@ -618,9 +713,7 @@ func SendMeV1(digest []byte) ([]byte, error) {
 // The digest parameter is the backward digest snapshot captured after decryption.
 //
 // If SendRelay fails after the counter has been reset to 0, the lost SENDME is
-// acceptable because the error causes the read loop to return, which tears down
-// the circuit (via destroy + cleanupAllStreams). The relay will eventually
-// time out and clean up its side.
+// acceptable because the error causes the read loop to tear the circuit down.
 func (c *Circuit) handleCircuitDataReceived(digest []byte) error {
 	c.streamsMu.Lock()
 	c.circDataReceived++
@@ -707,35 +800,34 @@ func (c *Circuit) SendRelayEarly(payload []byte) error {
 	return c.Link.Writer.WriteCell(earlyCell)
 }
 
-// Destroy tears down the circuit: sends a DESTROY cell, closes all streams,
-// releases the circuit ID, and signals circuit death. Idempotent - second call returns nil.
+// Destroy tears down the circuit: signals circuit death, closes all streams, sends
+// a DESTROY cell and releases the circuit ID. Idempotent - second call returns nil.
 func (c *Circuit) Destroy() error {
-	var err error
-	c.destroyCallOnce.Do(func() {
-		// Send DESTROY cell if Link is available.
-		if c.Link != nil {
-			destroy := cell.NewFixedCell(c.ID, cell.CmdDestroy)
-			destroy.Payload()[0] = 0 // reason = NONE
-			err = c.Link.Writer.WriteCell(destroy)
-		}
-
-		// Signal circuit death (idempotent via destroyOnce).
-		c.destroy()
-
-		// Close all stream channels so consumers unblock.
-		c.cleanupAllStreams()
-
-		// Unregister from the link's circuit dispatch table.
-		if c.Link != nil {
-			c.Link.UnregisterCircuit(c.ID)
-		}
-
-		// Release the circuit ID from the link's tracking.
-		if c.Link != nil {
-			c.Link.ReleaseCircID(c.ID)
-		}
-	})
+	err := c.teardown(true)
+	if c.Link != nil {
+		c.destroyCallOnce.Do(func() { c.Link.ReleaseCircID(c.ID) })
+	}
 	return err
+}
+
+// teardown ends the circuit on our side and, if notifyRelay is set, sends DESTROY.
+// The write comes last: a relay that has stopped reading can block it, and that
+// must not keep streams, or the link's read loop, waiting on a dead circuit.
+// The circuit ID stays claimed until the owner calls Destroy.
+func (c *Circuit) teardown(notifyRelay bool) error {
+	c.destroy()
+	c.cleanupAllStreams()
+
+	if c.Link == nil || !c.tornDown.CompareAndSwap(false, true) {
+		return nil
+	}
+	c.Link.UnregisterCircuit(c.ID)
+	if !notifyRelay {
+		return nil
+	}
+	destroy := cell.NewFixedCell(c.ID, cell.CmdDestroy)
+	destroy.Payload()[0] = 0 // reason = NONE
+	return c.Link.Writer.WriteCell(destroy)
 }
 
 // NewHop creates a Hop with caller-provided cipher streams and digest hashes.
@@ -753,23 +845,18 @@ func (c *Circuit) AddHop(hop *Hop) {
 	c.wmu.Unlock()
 }
 
+// createTimeout bounds the wait for a CREATED2 reply from the first relay.
+const createTimeout = 30 * time.Second
+
 // receiveCreated2 reads a CREATED2 response from the link circuit receiver and
 // returns the 64-byte server handshake data. It returns an error if the link
 // dies, times out, or sends an unexpected response.
 func receiveCreated2(linkRecv *link.CircuitReceiver) ([64]byte, error) {
 	var serverData [64]byte
 
-	var resp cell.Cell
-	select {
-	case c, ok := <-linkRecv.Cells:
-		if !ok {
-			return serverData, fmt.Errorf("read CREATED2: circuit receiver channel closed")
-		}
-		resp = c
-	case <-linkRecv.Done:
-		return serverData, fmt.Errorf("read CREATED2: circuit receiver done")
-	case <-time.After(30 * time.Second):
-		return serverData, fmt.Errorf("read CREATED2: timeout waiting for CREATED2")
+	resp, err := readCellBefore(linkRecv, time.Now().Add(createTimeout))
+	if err != nil {
+		return serverData, fmt.Errorf("read CREATED2: %w", err)
 	}
 
 	cmd := resp.Command()
