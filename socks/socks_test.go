@@ -6,7 +6,9 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/cvsouth/tor-go/circuit"
 )
@@ -416,3 +418,240 @@ func TestReadConnectEmptyDomain(t *testing.T) {
 		t.Fatal("expected error for empty domain")
 	}
 }
+
+func TestOnionNamesNeverReachAnExit(t *testing.T) {
+	refuse := func(string, uint16) (io.ReadWriteCloser, error) { return nil, fmt.Errorf("refused") }
+	for _, tt := range []struct {
+		host    string
+		handler OnionHandler
+	}{
+		{"name.onion", refuse},
+		{"name.onion.", refuse},
+		{"NAME.Onion.", refuse},
+		{"name.onion..", refuse},
+		{"name.onion", nil},
+		{"name.onion.", nil},
+	} {
+		s := &Server{
+			Logger: slog.New(slog.DiscardHandler),
+			GetCirc: func(target string) (*circuit.Circuit, error) {
+				t.Errorf("%q was given an exit circuit (handler set: %v)", tt.host, tt.handler != nil)
+				return nil, fmt.Errorf("no circuit")
+			},
+		}
+		var handled string
+		if tt.handler != nil {
+			s.OnionHandler = func(addr string, port uint16) (io.ReadWriteCloser, error) {
+				handled = addr
+				return tt.handler(addr, port)
+			}
+		}
+
+		client, server := net.Pipe()
+		done := make(chan struct{})
+		go func() {
+			s.handleConn(server)
+			close(done)
+		}()
+		_, _ = client.Write([]byte{0x05, 0x01, 0x00})
+		_, _ = io.ReadFull(client, make([]byte, 2))
+		msg := append([]byte{0x05, 0x01, 0x00, 0x03, byte(len(tt.host))}, tt.host...)
+		_, _ = client.Write(append(msg, 0x00, 0x50))
+		reply := make([]byte, 10)
+		_, _ = io.ReadFull(client, reply)
+		_ = client.Close()
+		<-done
+
+		if reply[1] == 0x00 {
+			t.Errorf("%q: got a success reply", tt.host)
+		}
+		if tt.handler != nil && !bytes.EqualFold([]byte(handled), []byte("name.onion")) {
+			t.Errorf("%q: handler was given %q", tt.host, handled)
+		}
+	}
+}
+
+// fakeRemote is the Tor side of a relayed connection. Reads return response and
+// then EOF, or block until Close if it is nil.
+type fakeRemote struct {
+	response io.Reader
+	onWrite  func(p []byte) error // optional, called before the data is recorded
+
+	mu       sync.Mutex
+	received []byte
+	closed   chan struct{}
+	once     sync.Once
+}
+
+func (r *fakeRemote) Read(p []byte) (int, error) {
+	if r.response != nil {
+		return r.response.Read(p)
+	}
+	<-r.closed
+	return 0, io.EOF
+}
+
+func (r *fakeRemote) Write(p []byte) (int, error) {
+	if r.onWrite != nil {
+		if err := r.onWrite(p); err != nil {
+			return 0, err
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.received = append(r.received, p...)
+	return len(p), nil
+}
+
+func (r *fakeRemote) Close() error {
+	r.once.Do(func() { close(r.closed) })
+	return nil
+}
+
+// startRelay runs relay between remote and a TCP connection, whose application
+// end it returns, and closes the connection afterwards as handleConn does.
+func startRelay(t *testing.T, remote *fakeRemote) (app *net.TCPConn, done chan struct{}) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	_ = c.(*net.TCPConn).SetReadBuffer(4096)
+	_ = c.SetDeadline(time.Now().Add(20 * time.Second))
+	conn, err := ln.Accept()
+	if err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+	_ = conn.(*net.TCPConn).SetWriteBuffer(1 << 18)
+	done = make(chan struct{})
+	go func() {
+		defer close(done)
+		relay(conn, remote)
+		_ = conn.Close()
+	}()
+	return c.(*net.TCPConn), done
+}
+
+func waitDone(t *testing.T, done <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatalf("timeout waiting for %s", what)
+	}
+}
+
+func TestRelayClosesStreamWhenApplicationCloses(t *testing.T) {
+	upload := bytes.Repeat([]byte("upload "), 100_000)
+	remote := &fakeRemote{closed: make(chan struct{})}
+	app, done := startRelay(t, remote)
+	if _, err := app.Write(upload); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	_ = app.Close()
+
+	waitDone(t, remote.closed, "the Tor stream to be closed")
+	waitDone(t, done, "relay to return")
+	if !bytes.Equal(remote.received, upload) {
+		t.Fatalf("stream was sent %d of %d bytes", len(remote.received), len(upload))
+	}
+}
+
+func TestRelayPassesDestinationCloseToApplication(t *testing.T) {
+	// When the destination closes, most of the response is still in the proxy's
+	// send buffer, and the application has sent data nobody is going to read.
+	response := bytes.Repeat([]byte("response"), 8_000)
+	remote := &fakeRemote{response: bytes.NewReader(response), closed: make(chan struct{})}
+	remote.onWrite = func([]byte) error {
+		<-remote.closed
+		return io.ErrClosedPipe
+	}
+	app, done := startRelay(t, remote)
+	if _, err := app.Write(make([]byte, 100_000)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	waitDone(t, remote.closed, "the end of the response")
+	time.Sleep(50 * time.Millisecond) // let a premature close take effect
+
+	start := time.Now()
+	got, err := io.ReadAll(app)
+	if err != nil {
+		t.Errorf("application got an error in place of EOF: %v", err)
+	}
+	if d := time.Since(start); d > lingerTimeout/2 {
+		t.Errorf("application was told of the close only after %v", d)
+	}
+	if !bytes.Equal(got, response) {
+		t.Errorf("application got %d of %d bytes", len(got), len(response))
+	}
+	_ = app.Close()
+	waitDone(t, done, "relay to return")
+}
+
+func TestRelayFinishesUploadAfterApplicationIsGone(t *testing.T) {
+	// Like stream.Stream, this remote only takes data while it is being read.
+	appClosed := make(chan struct{})
+	credit := make(chan struct{})
+	remote := &fakeRemote{closed: make(chan struct{})}
+	remote.response = readerFunc(func(p []byte) (int, error) {
+		<-appClosed
+		select {
+		case credit <- struct{}{}:
+			time.Sleep(time.Millisecond) // time for the reset to come back
+			return copy(p, "progress"), nil
+		case <-remote.closed:
+			return 0, io.EOF
+		}
+	})
+	remote.onWrite = func([]byte) error {
+		for range 50 {
+			select {
+			case <-credit:
+			case <-remote.closed:
+				return io.ErrClosedPipe
+			}
+		}
+		return nil
+	}
+	app, done := startRelay(t, remote)
+	upload := []byte("the last thing the application sends")
+	if _, err := app.Write(upload); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	_ = app.Close()
+	close(appClosed)
+
+	waitDone(t, done, "relay to return")
+	if !bytes.Equal(remote.received, upload) {
+		t.Fatalf("stream was sent %q, want %q", remote.received, upload)
+	}
+}
+
+func TestRelayClosesWhenStreamFails(t *testing.T) {
+	remote := &fakeRemote{closed: make(chan struct{})}
+	failed := false
+	remote.response = readerFunc(func([]byte) (int, error) {
+		if !failed {
+			failed = true
+			return 0, fmt.Errorf("unexpected relay command")
+		}
+		<-remote.closed // the stream itself is still open
+		return 0, io.EOF
+	})
+	app, done := startRelay(t, remote)
+	if got, err := io.ReadAll(app); err != nil || len(got) != 0 {
+		t.Fatalf("application got %q, %v; want EOF", got, err)
+	}
+	_ = app.Close()
+	waitDone(t, done, "relay to return")
+}
+
+type readerFunc func(p []byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
