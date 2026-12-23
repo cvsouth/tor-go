@@ -54,16 +54,23 @@ func SelectExitForPort(consensus *directory.Consensus, port uint16) (*directory.
 }
 
 func selectExit(consensus *directory.Consensus, ports ...uint16) (*directory.Relay, error) {
-	var candidates []directory.Relay
+	var candidates []*directory.Relay
 	var weights []int64
 
 	wee := getWeight(consensus, "Wee", 10000)
+	allowed := make(map[string]bool) // by policy: thousands of exits share a few hundred
 
-	for _, r := range consensus.Relays {
+	for i := range consensus.Relays {
+		r := &consensus.Relays[i]
 		if !r.Flags.Exit || r.Flags.BadExit || !r.Flags.Running || !r.Flags.Valid || !r.HasNtorKey {
 			continue
 		}
-		if slices.ContainsFunc(ports, func(port uint16) bool { return !r.AllowsPort(port) }) {
+		ok, known := allowed[r.ExitPolicy]
+		if !known {
+			ok = !slices.ContainsFunc(ports, func(port uint16) bool { return !r.AllowsPort(port) })
+			allowed[r.ExitPolicy] = ok
+		}
+		if !ok {
 			continue
 		}
 		candidates = append(candidates, r)
@@ -78,7 +85,8 @@ func selectExit(consensus *directory.Consensus, ports ...uint16) (*directory.Rel
 	if err != nil {
 		return nil, err
 	}
-	return &candidates[idx], nil
+	selected := *candidates[idx]
+	return &selected, nil
 }
 
 // SelectGuard selects a guard relay with Guard+Fast+Running flags, not in the same network range

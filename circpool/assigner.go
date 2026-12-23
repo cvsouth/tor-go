@@ -3,6 +3,7 @@ package circpool
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -17,22 +18,36 @@ const (
 	// just before the last stream ended may still be on its way: relays drop what
 	// they have queued for a circuit when it is destroyed.
 	idleGrace = time.Minute
+	// minIdleGrace is how much of that is left to a circuit if the number of
+	// circuits is at its limit and another one is needed.
+	minIdleGrace = 5 * time.Second
 	// sweepInterval is how often circuits are checked for being due to retire,
 	// or for having become unused.
-	sweepInterval = 15 * time.Second
+	sweepInterval = 5 * time.Second
 
 	// Circuits that are added because no exit at hand takes a destination are
 	// limited to addBurst at once and one per addInterval after that. Without a
-	// limit, an application that keeps trying a port no exit allows would have
-	// the client build circuits all the time.
+	// limit, an application that tries one port after the other would have the
+	// client build circuits all the time. The same goes for replacing circuits whose
+	// exits resolve no names, unless another exit has shown that they should.
 	addBurst    = 8
 	addInterval = 30 * time.Second
+	// freeCircuits is how many circuits an isolated session can have before that
+	// limit concerns it: as many as a stream is tried on.
+	freeCircuits = 3
+
+	// maxUnresolved is for how many hosts an exit may fail to resolve the name
+	// before it is taken to be unable to resolve any.
+	maxUnresolved = 3
 )
+
+// ErrNoExit is returned for a stream to a port that no exit allows.
+var ErrNoExit = errors.New("no exit relay allows the destination port")
 
 // Request describes a stream that needs a circuit.
 type Request struct {
 	Host string // destination host
-	Port uint16 // destination port, 0 if not known; only matters after Refused
+	Port uint16 // destination port, 0 if not known
 
 	// Isolation, if set, keeps the stream apart from all streams with another
 	// value or none: they never share a circuit. Streams with the same value
@@ -78,13 +93,17 @@ type assignment struct {
 	lastUse  time.Time            // see observe
 	active   bool                 // assigned or seen to have streams since it was last seen without
 	refused  map[destination]bool // what its exit refused
-	unused   chan struct{}        // closed to have watch destroy the circuit
+	// unresolved has the hosts whose names its exit could not resolve. The value
+	// is whether another exit could.
+	unresolved map[string]bool
+	unused     chan struct{} // closed to have watch destroy the circuit
 }
 
 // takes reports whether the stream can be put on the circuit, as far as its exit
 // is concerned.
 func (u *assignment) takes(req Request) bool {
-	return isCircuitHealthy(u.circ) && !u.refused[req.destination()] && !slices.Contains(req.Avoid, u.circ)
+	return isCircuitHealthy(u.circ) && u.serves(req.Port) && !u.refused[req.destination()] &&
+		!slices.Contains(req.Avoid, u.circ)
 }
 
 // use notes that a stream is about to be opened on the circuit.
@@ -116,8 +135,9 @@ func (u *assignment) idle(grace time.Duration) bool {
 // different circuits while the pool has capacity. .onion addresses are never
 // put on a circuit with clearnet hosts.
 //
-// If no exit at hand takes a destination, a circuit is added for it. The others
-// stay in use for what they are used for.
+// If the pool's builder is an ExitBuilder, a stream is only put on a circuit whose
+// exit allows its port. Circuits for ports that the pool's own do not allow are
+// used on top of those, so that they do not take the place of the ones for the web.
 //
 // A circuit gets no new streams once the pool's MaxAge has passed since its
 // first use, so that a host does not see the same exit for ever. An isolated
@@ -131,7 +151,7 @@ type Assigner struct {
 	circuits map[*assignment]struct{} // circuits that take new streams
 	retired  map[*assignment]struct{} // circuits that do not, but still have streams
 	mapping  map[key][]*assignment    // which of circuits the streams of a key go on
-	waiting  map[key]fetch            // keys with a pool.getBefore in progress, and what for
+	waiting  map[key]fetch            // keys with a pool.getBefore in progress
 	changed  chan struct{}            // closed and replaced when any of these changes
 
 	additions   int       // circuits that may be added because no other takes a stream
@@ -140,7 +160,8 @@ type Assigner struct {
 
 // fetch describes a circuit that is wanted from the pool.
 type fetch struct {
-	extra bool // on top of the pool's Size
+	extra bool   // on top of the pool's Size
+	port  uint16 // as returned by poolPort
 }
 
 // NewAssigner creates an Assigner backed by the given pool. It works until the
@@ -177,6 +198,9 @@ func (a *Assigner) AssignCircuit(origin string) (*circuit.Circuit, error) {
 // It waits up to the pool's GetTimeout for a circuit, without holding up
 // requests for which there already is one.
 func (a *Assigner) Assign(req Request) (*circuit.Circuit, error) {
+	if isOnion(req.Host) {
+		req.Port = 0 // no exit is involved
+	}
 	deadline := time.Now().Add(a.pool.config.GetTimeout)
 	for {
 		a.mu.Lock()
@@ -200,7 +224,7 @@ func (a *Assigner) Assign(req Request) (*circuit.Circuit, error) {
 		case <-changed:
 			timer.Stop()
 		case <-timer.C:
-			return nil, fmt.Errorf("no circuits available: %w", timeoutError(a.pool.lastBuildError()))
+			return nil, fmt.Errorf("no circuits available: %w", timeoutError(a.pool.lastBuildError(a.pool.poolPort(req.Port))))
 		}
 	}
 }
@@ -213,6 +237,49 @@ func (a *Assigner) Refused(req Request, circ *circuit.Circuit) {
 	defer a.mu.Unlock()
 	if u := a.find(circ); u != nil {
 		u.refused[req.destination()] = true
+	}
+}
+
+// Unresolved reports that the exit of circ could not resolve the name of req's
+// host. If resolvable is set, another exit could, and streams to that host and port
+// are given another circuit from then on. Otherwise the name may not exist. After
+// too many different names, circ gets no new streams at all.
+func (a *Assigner) Unresolved(req Request, circ *circuit.Circuit, resolvable bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	u := a.find(circ)
+	if u == nil {
+		return
+	}
+	if resolvable {
+		u.refused[req.destination()] = true
+	}
+	u.unresolved[req.Host] = u.unresolved[req.Host] || resolvable
+	if len(u.unresolved) < maxUnresolved {
+		return
+	}
+	proven := 0
+	for _, resolvable := range u.unresolved {
+		if resolvable {
+			proven++
+		}
+	}
+	// Without proof there is a limit, or an application that looks up names that do
+	// not exist would have the client build circuits all the time.
+	if proven >= maxUnresolved || a.mayAdd() {
+		a.retire(u)
+	}
+}
+
+// Opened reports that a stream was opened on circ. So its exit can resolve names,
+// and those that no exit could resolve do not count against it. The stream also
+// counts as use of the circuit if it ends before the next sweep.
+func (a *Assigner) Opened(circ *circuit.Circuit) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if u := a.find(circ); u != nil {
+		u.use()
+		maps.DeleteFunc(u.unresolved, func(_ string, resolvable bool) bool { return !resolvable })
 	}
 }
 
@@ -259,12 +326,14 @@ func (a *Assigner) pick(req Request) (u *assignment, want *fetch, err error) {
 			return u, nil, nil
 		}
 	}
+	if !a.pool.hasExit(req.Port) {
+		return nil, nil, ErrNoExit
+	}
 	if _, ok := a.waiting[k]; ok {
 		return nil, nil, nil
 	}
 	if k.isolation != "" {
-		// A circuit it has already, but cannot use, makes this one more.
-		want, err = a.makeRoom(len(a.mapping[k]) > 0)
+		want, err = a.makeRoom(req, len(a.mapping[k]) >= freeCircuits)
 	} else {
 		u, want, err = a.pickShared(req)
 	}
@@ -278,9 +347,17 @@ func (a *Assigner) pick(req Request) (u *assignment, want *fetch, err error) {
 // circuit, or what to fetch from the pool, or neither if the choice has to wait
 // for a fetch in progress. Caller must hold a.mu.
 func (a *Assigner) pickShared(req Request) (u *assignment, want *fetch, err error) {
+	port := a.pool.poolPort(req.Port)
 	circuits, waiting := a.countShared()
 	if circuits+waiting < a.pool.Size() {
-		return nil, &fetch{}, nil
+		if port == 0 {
+			return nil, &fetch{}, nil
+		}
+		// Do not build one for this port in the place of one for the web, but
+		// the exits of those that are ready may allow it too.
+		if entry := a.pool.takeReady(port); entry != nil {
+			return a.add(req, entry, false), nil, nil
+		}
 	}
 
 	// Every pool circuit is spoken for, so getting one would block: share.
@@ -288,12 +365,12 @@ func (a *Assigner) pickShared(req Request) (u *assignment, want *fetch, err erro
 		a.assign(req, u)
 		return u, nil, nil
 	}
-	for k := range a.waiting {
-		if k.isolation == "" {
+	for k, f := range a.waiting {
+		if k.isolation == "" && f.port == port {
 			return nil, nil, nil
 		}
 	}
-	want, err = a.makeRoom(true)
+	want, err = a.makeRoom(req, true)
 	return nil, want, err
 }
 
@@ -302,18 +379,20 @@ func (a *Assigner) pickShared(req Request) (u *assignment, want *fetch, err erro
 // the circuits that addBurst and addInterval are for. If the limit is reached and
 // no circuit can be closed, the answer is an error: an isolated stream must never
 // be put on a circuit with others. Caller must hold a.mu.
-func (a *Assigner) makeRoom(limited bool) (*fetch, error) {
-	extra := len(a.retired)
-	var oldest *assignment
+func (a *Assigner) makeRoom(req Request, limited bool) (*fetch, error) {
+	added := slices.Collect(maps.Keys(a.retired))
 	for u := range a.circuits {
-		if !u.extra {
-			continue
+		if u.extra {
+			added = append(added, u)
 		}
-		extra++
-		if u.idle(a.grace) && (oldest == nil || u.lastUse.Before(oldest.lastUse)) {
+	}
+	var oldest *assignment
+	for _, u := range added {
+		if u.idle(min(a.grace, minIdleGrace)) && (oldest == nil || u.lastUse.Before(oldest.lastUse)) {
 			oldest = u
 		}
 	}
+	extra := len(added)
 	for _, f := range a.waiting {
 		if f.extra {
 			extra++
@@ -327,15 +406,15 @@ func (a *Assigner) makeRoom(limited bool) (*fetch, error) {
 		return nil, errors.New("no circuit has an exit that takes this destination, and too many were added for others lately")
 	}
 	if full {
-		a.retire(oldest)
+		a.close(oldest)
 	}
-	return &fetch{extra: true}, nil
+	return &fetch{extra: true, port: a.pool.poolPort(req.Port)}, nil
 }
 
 // fetch gets a fresh circuit from the pool for a stream whose key pick has
 // marked as waiting. It must be called without a.mu, because it can block.
 func (a *Assigner) fetch(req Request, want fetch, deadline time.Time) (*circuit.Circuit, error) {
-	entry, err := a.pool.getBefore(deadline, want.extra)
+	entry, err := a.pool.getBefore(deadline, want.extra, want.port)
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -366,7 +445,9 @@ func (a *Assigner) add(req Request, entry *poolEntry, extra bool) *assignment {
 		onion:     isOnion(req.Host),
 		firstUse:  time.Now(),
 		refused:   make(map[destination]bool),
-		unused:    make(chan struct{}),
+
+		unresolved: make(map[string]bool),
+		unused:     make(chan struct{}),
 	}
 	a.circuits[u] = struct{}{}
 	a.assign(req, u)
@@ -463,13 +544,19 @@ func (a *Assigner) mayAdd() bool {
 // retire takes a circuit out of use for new streams, and has it destroyed if it
 // has no streams. Caller must hold a.mu.
 func (a *Assigner) retire(u *assignment) {
-	a.forget(u)
 	if u.idle(a.grace) {
-		close(u.unused)
+		a.close(u)
 		return
 	}
+	a.forget(u)
 	a.retired[u] = struct{}{}
 	a.pool.detach(u.circ)
+}
+
+// close has a circuit destroyed. Caller must hold a.mu.
+func (a *Assigner) close(u *assignment) {
+	a.forget(u)
+	close(u.unused)
 }
 
 // retireExpired retires the circuits that have been in use for long enough, and
@@ -546,8 +633,7 @@ func (a *Assigner) sweep() {
 	a.retireExpired()
 	for u := range a.retired {
 		if u.idle(a.grace) {
-			a.forget(u)
-			close(u.unused)
+			a.close(u)
 		}
 	}
 }
