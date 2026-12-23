@@ -1,0 +1,336 @@
+package main
+
+import (
+	"bufio"
+	"crypto"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/hkdf"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha1"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"fmt"
+	"hash"
+	"io"
+	"math/big"
+	"net"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/cvsouth/tor-go/cell"
+	"github.com/cvsouth/tor-go/circuit"
+	"github.com/cvsouth/tor-go/descriptor"
+	"github.com/cvsouth/tor-go/directory"
+	"github.com/cvsouth/tor-go/stream"
+	"golang.org/x/crypto/curve25519"
+)
+
+// TestCircuitBuilderLeavesReadLoopToOnion checks that onion.ConnectOnionService
+// can exchange its setup messages on the client's circuits, which it cannot do
+// once a circuit's read loop is running.
+func TestCircuitBuilderLeavesReadLoopToOnion(t *testing.T) {
+	cb := newLoopbackRelay(t).circuitBuilder()
+	for name, target := range map[string]*descriptor.RelayInfo{
+		"rendezvous point":   nil,
+		"introduction point": {Address: "10.3.0.1", ORPort: 9001, NtorOnionKey: cb.consensus.Relays[0].NtorOnionKey},
+	} {
+		t.Run(name, func(t *testing.T) {
+			built, err := cb.BuildCircuit(target)
+			if err != nil {
+				t.Fatalf("BuildCircuit: %v", err)
+			}
+			defer func() { _ = built.LinkCloser.Close() }()
+
+			if err := built.Circuit.SendRelay(circuit.RelayEstablishRendezvous, 0, make([]byte, 20)); err != nil {
+				t.Fatalf("SendRelay: %v", err)
+			}
+			_, cmd, _, _, err := built.Circuit.ReceiveRelaySetup(10 * time.Second)
+			if err != nil || cmd != circuit.RelayRendezvousEstablished {
+				t.Fatalf("ReceiveRelaySetup: command %d, %v; want RENDEZVOUS_ESTABLISHED", cmd, err)
+			}
+		})
+	}
+}
+
+// TestPoolBuilderCircuitCarriesStreams checks that ordinary traffic works on a
+// pooled circuit, which needs its read loop running.
+func TestPoolBuilderCircuitCarriesStreams(t *testing.T) {
+	pb := &poolBuilder{cb: newLoopbackRelay(t).circuitBuilder()}
+	circ, closer, err := pb.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	defer func() { _ = closer.Close() }()
+
+	s, err := stream.Begin(circ, "example.com:80")
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if _, err := s.Write([]byte("hello")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(s, buf); err != nil || string(buf) != "hello" {
+		t.Fatalf("read %q, %v; want an echo", buf, err)
+	}
+}
+
+// loopbackRelay is a relay on 127.0.0.1. It speaks the link protocol and plays
+// every hop of the circuits built through it: it never contacts another relay.
+type loopbackRelay struct {
+	ln        *net.TCPListener
+	tlsCert   tls.Certificate
+	certsCell cell.Cell
+	identity  [20]byte
+	edID      ed25519.PublicKey
+	ntorPriv  []byte
+	ntorPub   []byte
+}
+
+func newLoopbackRelay(t *testing.T) *loopbackRelay {
+	t.Helper()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := &loopbackRelay{ntorPriv: make([]byte, 32)}
+	_, _ = rand.Read(r.ntorPriv)
+	var err error
+	r.ntorPub, err = curve25519.X25519(r.ntorPriv, curve25519.Basepoint)
+	must(err)
+
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	tlsKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	must(err)
+	tlsDER, err := x509.CreateCertificate(rand.Reader, template, template, &tlsKey.PublicKey, tlsKey)
+	must(err)
+	r.tlsCert = tls.Certificate{Certificate: [][]byte{tlsDER}, PrivateKey: tlsKey}
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 1024)
+	must(err)
+	rsaDER, err := x509.CreateCertificate(rand.Reader, template, template, &rsaKey.PublicKey, rsaKey)
+	must(err)
+	r.identity = sha1.Sum(x509.MarshalPKCS1PublicKey(&rsaKey.PublicKey))
+
+	var edKey, signingKey ed25519.PrivateKey
+	r.edID, edKey, err = ed25519.GenerateKey(rand.Reader)
+	must(err)
+	signingPub, signingKey, err := ed25519.GenerateKey(rand.Reader)
+	must(err)
+
+	// The certificates of a CERTS cell, per cert-spec.
+	expires := uint32(time.Now().Add(24*time.Hour).Unix() / 3600)
+	edCert := func(certType, keyType byte, key []byte, signer ed25519.PrivateKey) []byte {
+		b := binary.BigEndian.AppendUint32([]byte{1, certType}, expires)
+		b = slices.Concat(b, []byte{keyType}, key, []byte{1, 0, 32, 4, 0}, signer.Public().(ed25519.PublicKey))
+		return append(b, ed25519.Sign(signer, b)...)
+	}
+	cross := binary.BigEndian.AppendUint32(slices.Clone(r.edID), expires)
+	crossHash := sha256.Sum256(append([]byte("Tor TLS RSA/Ed25519 cross-certificate"), cross...))
+	crossSig, err := rsa.SignPKCS1v15(nil, rsaKey, crypto.Hash(0), crossHash[:])
+	must(err)
+	tlsHash := sha256.Sum256(tlsDER)
+	certs := []byte{4}
+	for _, c := range []struct {
+		certType byte
+		body     []byte
+	}{
+		{2, rsaDER},
+		{4, edCert(4, 1, signingPub, edKey)},
+		{5, edCert(5, 3, tlsHash[:], signingKey)},
+		{7, slices.Concat(cross, []byte{byte(len(crossSig))}, crossSig)},
+	} {
+		certs = binary.BigEndian.AppendUint16(append(certs, c.certType), uint16(len(c.body)))
+		certs = append(certs, c.body...)
+	}
+	r.certsCell = cell.NewVarCell(0, cell.CmdCerts, certs)
+
+	r.ln, err = net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	must(err)
+	t.Cleanup(func() { _ = r.ln.Close() })
+	go func() {
+		for {
+			conn, err := r.ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = conn.Close() }()
+				if err := r.serve(conn); err != nil {
+					t.Errorf("loopback relay: %v", err)
+				}
+			}()
+		}
+	}()
+	return r
+}
+
+// circuitBuilder returns the client's circuit builder on a network in which this
+// relay is the only guard.
+func (r *loopbackRelay) circuitBuilder() *circuitBuilder {
+	relay := func(addr string, port uint16, id [20]byte, flags directory.RelayFlags) directory.Relay {
+		flags.Running, flags.Valid = true, true
+		return directory.Relay{
+			Address: addr, ORPort: port, Identity: id, Flags: flags, Bandwidth: 1000,
+			NtorOnionKey: [32]byte(r.ntorPub), HasNtorKey: true, Ed25519ID: [32]byte{id[0]}, HasEd25519: true,
+		}
+	}
+	guard := relay("127.0.0.1", uint16(r.ln.Addr().(*net.TCPAddr).Port), r.identity, directory.RelayFlags{Guard: true, Fast: true})
+	guard.Ed25519ID = [32]byte(r.edID)
+	return &circuitBuilder{logger: testLogger(), consensus: &directory.Consensus{ValidUntil: time.Now().Add(time.Hour), Relays: []directory.Relay{
+		guard,
+		relay("10.1.0.1", 9001, [20]byte{1}, directory.RelayFlags{Fast: true}),
+		relay("10.2.0.1", 9001, [20]byte{2}, directory.RelayFlags{Exit: true}),
+	}}}
+}
+
+// serve handles one connection carrying one circuit until the client closes it.
+func (r *loopbackRelay) serve(tcp net.Conn) error {
+	conn := tls.Server(tcp, &tls.Config{Certificates: []tls.Certificate{r.tlsCert}, MinVersion: tls.VersionTLS12})
+	in, out := cell.NewReader(bufio.NewReader(conn)), cell.NewWriter(conn)
+	if _, err := in.ReadVersionsCell(); err != nil {
+		return err
+	}
+	netinfo := cell.NewFixedCell(0, cell.CmdNetInfo)
+	copy(netinfo.Payload()[4:], []byte{4, 4, 127, 0, 0, 1, 1, 4, 4, 127, 0, 0, 1})
+	authChallenge := make([]byte, 36)
+	authChallenge = append(authChallenge[:32], 0, 1, 0, 3)
+	for _, c := range []cell.Cell{
+		cell.NewVersionsCell([]uint16{3, 4, 5}), r.certsCell,
+		cell.NewVarCell(0, cell.CmdAuthChallenge, authChallenge), netinfo,
+	} {
+		if err := out.WriteCell(c); err != nil {
+			return err
+		}
+	}
+
+	var hops []relayHop
+	for {
+		c, err := in.ReadCell()
+		if err != nil {
+			return nil // the client closed the link
+		}
+		switch c.Command() {
+		case cell.CmdNetInfo, cell.CmdDestroy:
+		case cell.CmdCreate2:
+			reply, hop := r.ntorReply(c.Payload()[4:88])
+			created := cell.NewFixedCell(c.CircID(), cell.CmdCreated2)
+			copy(created.Payload(), reply)
+			hops = append(hops, hop)
+			_ = out.WriteCell(created)
+		case cell.CmdRelay, cell.CmdRelayEarly:
+			reply, hop, err := r.answer(hops, c)
+			if err != nil {
+				return err
+			}
+			_ = out.WriteCell(reply)
+			if hop != nil {
+				hops = append(hops, *hop)
+			}
+		default:
+			return fmt.Errorf("unexpected cell command %d", c.Command())
+		}
+	}
+}
+
+// answer replies to a relay cell as the last hop. For EXTEND2 it also returns
+// the new hop.
+func (r *loopbackRelay) answer(hops []relayHop, c cell.Cell) (cell.Cell, *relayHop, error) {
+	msg := slices.Clone(c.Payload())
+	for _, h := range hops {
+		h.kf.XORKeyStream(msg, msg)
+	}
+	last := hops[len(hops)-1]
+	digest := [4]byte(msg[5:9])
+	clear(msg[5:9])
+	_, _ = last.df.Write(msg)
+	if [4]byte(last.df.Sum(nil)) != digest {
+		return nil, nil, fmt.Errorf("relay cell not addressed to the last hop")
+	}
+	data := msg[11 : 11+binary.BigEndian.Uint16(msg[9:11])]
+
+	var newHop *relayHop
+	var replyCmd uint8
+	var replyData []byte
+	switch msg[0] {
+	case circuit.RelayExtend2:
+		reply, hop := r.ntorReply(data[len(data)-84:])
+		replyCmd, replyData, newHop = circuit.RelayExtended2, reply, &hop
+	case circuit.RelayEstablishRendezvous:
+		replyCmd = circuit.RelayRendezvousEstablished
+	case circuit.RelayBegin:
+		replyCmd = circuit.RelayConnected
+	case circuit.RelayData: // echo it
+		replyCmd, replyData = circuit.RelayData, data
+	default:
+		return nil, nil, fmt.Errorf("unexpected relay command %d", msg[0])
+	}
+
+	reply := cell.NewFixedCell(c.CircID(), cell.CmdRelay)
+	p := reply.Payload()
+	p[0] = replyCmd
+	copy(p[3:5], msg[3:5]) // stream ID
+	binary.BigEndian.PutUint16(p[9:11], uint16(len(replyData)))
+	copy(p[11:], replyData)
+	_, _ = last.db.Write(p)
+	copy(p[5:9], last.db.Sum(nil))
+	for i := len(hops) - 1; i >= 0; i-- {
+		hops[i].kb.XORKeyStream(p, p)
+	}
+	return reply, newHop, nil
+}
+
+type relayHop struct {
+	kf, kb cipher.Stream
+	df, db hash.Hash
+}
+
+// ntorReply does the relay's side of the ntor handshake (tor-spec) with the
+// client's NODEID | KEYID | X. It returns HLEN | Y | AUTH and the hop's state.
+func (r *loopbackRelay) ntorReply(client []byte) ([]byte, relayHop) {
+	const protoID = "ntor-curve25519-sha256-1"
+	nodeID, keyID, clientPK := client[:20], client[20:52], client[52:84]
+	y := make([]byte, 32)
+	_, _ = rand.Read(y)
+	pk, _ := curve25519.X25519(y, curve25519.Basepoint)
+	xy, _ := curve25519.X25519(y, clientPK)
+	xb, _ := curve25519.X25519(r.ntorPriv, clientPK)
+
+	mac := func(tweak string, msg []byte) []byte {
+		h := hmac.New(sha256.New, []byte(protoID+tweak))
+		_, _ = h.Write(msg)
+		return h.Sum(nil)
+	}
+	secret := slices.Concat(xy, xb, nodeID, keyID, clientPK, pk, []byte(protoID))
+	auth := mac(":mac", slices.Concat(mac(":verify", secret), nodeID, keyID, pk, clientPK, []byte(protoID+"Server")))
+	keys, err := hkdf.Key(sha256.New, secret, []byte(protoID+":key_extract"), protoID+":key_expand", 72)
+	if err != nil {
+		panic(err)
+	}
+
+	stream := func(key []byte) cipher.Stream {
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			panic(err)
+		}
+		return cipher.NewCTR(block, make([]byte, aes.BlockSize))
+	}
+	digest := func(seed []byte) hash.Hash {
+		h := sha1.New()
+		_, _ = h.Write(seed)
+		return h
+	}
+	hop := relayHop{stream(keys[40:56]), stream(keys[56:72]), digest(keys[:20]), digest(keys[20:40])}
+	return slices.Concat([]byte{0, 64}, pk, auth), hop
+}
