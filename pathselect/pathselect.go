@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"slices"
 
 	"github.com/cvsouth/tor-go/directory"
 )
@@ -36,8 +37,19 @@ func SelectPath(consensus *directory.Consensus) (*Path, error) {
 	return &Path{Guard: *guard, Middle: *middle, Exit: *exit}, nil
 }
 
-// SelectExit selects an exit relay with the Exit flag and no BadExit.
+// SelectExit selects an exit relay with the Exit flag and no BadExit, for use when
+// the destination port is not known yet. The exit allows at least the web ports.
 func SelectExit(consensus *directory.Consensus) (*directory.Relay, error) {
+	return selectExit(consensus, 80, 443)
+}
+
+// SelectExitForPort is SelectExit for a known destination port, which the exit
+// allows. Check directory.Relay.AllowsPort before using that exit for another port.
+func SelectExitForPort(consensus *directory.Consensus, port uint16) (*directory.Relay, error) {
+	return selectExit(consensus, port)
+}
+
+func selectExit(consensus *directory.Consensus, ports ...uint16) (*directory.Relay, error) {
 	var candidates []directory.Relay
 	var weights []int64
 
@@ -47,12 +59,15 @@ func SelectExit(consensus *directory.Consensus) (*directory.Relay, error) {
 		if !r.Flags.Exit || r.Flags.BadExit || !r.Flags.Running || !r.Flags.Valid || !r.HasNtorKey {
 			continue
 		}
+		if slices.ContainsFunc(ports, func(port uint16) bool { return !r.AllowsPort(port) }) {
+			continue
+		}
 		candidates = append(candidates, r)
 		weights = append(weights, r.Bandwidth*wee/10000)
 	}
 
 	if len(candidates) == 0 {
-		return nil, fmt.Errorf("no suitable exit relays found")
+		return nil, fmt.Errorf("no suitable exit relays found for ports %v", ports)
 	}
 
 	idx, err := weightedRandom(weights)
@@ -62,33 +77,29 @@ func SelectExit(consensus *directory.Consensus) (*directory.Relay, error) {
 	return &candidates[idx], nil
 }
 
-// SelectGuard selects a guard relay with Guard+Fast+Running flags, not in the same /16 as the exit.
+// SelectGuard selects a guard relay with Guard+Fast+Running flags, not in the same /16 or family as
+// the exit. It has an Ed25519 identity, without which the link to it could not be authenticated.
+// Each call draws a new guard. A client should use Guards instead, which keeps to the same few.
 func SelectGuard(consensus *directory.Consensus, exit *directory.Relay) (*directory.Relay, error) {
 	var candidates []directory.Relay
 	var weights []int64
 
-	wgg := getWeight(consensus, "Wgg", 10000)
-	wgd := getWeight(consensus, "Wgd", 10000)
 	exitSubnet := subnet16(exit.Address)
 
 	for _, r := range consensus.Relays {
-		if !r.Flags.Guard || !r.Flags.Fast || !r.Flags.Running || !r.Flags.Valid || !r.HasNtorKey {
+		if !r.Flags.Guard || !r.Flags.Fast || !r.Flags.Running || !r.Flags.Valid || !r.HasNtorKey || !r.HasEd25519 {
 			continue
 		}
 		// Same /16 subnet check
 		if subnet16(r.Address) == exitSubnet {
 			continue
 		}
-		// Don't pick the same relay as exit
-		if r.Identity == exit.Identity {
+		// Don't pick the same relay as exit, or one from its family
+		if r.Identity == exit.Identity || r.SameFamily(exit) {
 			continue
 		}
 		candidates = append(candidates, r)
-		w := wgg
-		if r.Flags.Exit {
-			w = wgd
-		}
-		weights = append(weights, r.Bandwidth*w/10000)
+		weights = append(weights, guardWeight(consensus, &r))
 	}
 
 	if len(candidates) == 0 {
@@ -102,7 +113,16 @@ func SelectGuard(consensus *directory.Consensus, exit *directory.Relay) (*direct
 	return &candidates[idx], nil
 }
 
-// SelectMiddle selects a middle relay with Fast+Running flags, not in same /16 as guard or exit.
+// guardWeight returns the weight for drawing the relay as a guard.
+func guardWeight(consensus *directory.Consensus, r *directory.Relay) int64 {
+	key := "Wgg"
+	if r.Flags.Exit {
+		key = "Wgd"
+	}
+	return r.Bandwidth * getWeight(consensus, key, 10000) / 10000
+}
+
+// SelectMiddle selects a middle relay with Fast+Running flags, not in same /16 or family as guard or exit.
 func SelectMiddle(consensus *directory.Consensus, guard, exit *directory.Relay) (*directory.Relay, error) {
 	var candidates []directory.Relay
 	var weights []int64
@@ -158,6 +178,9 @@ func isMiddleCandidate(r directory.Relay, guard, exit *directory.Relay, guardSub
 	}
 	s := subnet16(r.Address)
 	if s == guardSubnet || s == exitSubnet {
+		return false
+	}
+	if r.SameFamily(guard) || r.SameFamily(exit) {
 		return false
 	}
 	return r.Identity != guard.Identity && r.Identity != exit.Identity

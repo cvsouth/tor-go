@@ -1,6 +1,7 @@
 package pathselect
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/cvsouth/tor-go/directory"
@@ -87,7 +88,91 @@ func testConsensus() *directory.Consensus {
 	r5.Flags.Valid = true
 
 	c.Relays = []directory.Relay{r1, r2, r3, r4, r5}
+	for i := range c.Relays {
+		c.Relays[i].Ed25519ID = [32]byte{byte(i + 1)}
+		c.Relays[i].HasEd25519 = true
+	}
 	return c
+}
+
+// testRelay returns a relay in a /16 and with an identity of its own.
+func testRelay(id byte, bandwidth int64, flags directory.RelayFlags) directory.Relay {
+	flags.Fast, flags.Running, flags.Valid = true, true, true
+	return directory.Relay{
+		Address: fmt.Sprintf("10.%d.0.1", id), Identity: [20]byte{id}, Bandwidth: bandwidth, Flags: flags,
+		HasNtorKey: true, HasEd25519: true, Ed25519ID: [32]byte{id},
+	}
+}
+
+// huge is enough bandwidth to always be selected ahead of a relay that has 1.
+const huge = 1 << 40
+
+func TestSelectionExcludesFamily(t *testing.T) {
+	const familyID = "ed25519:AAAA"
+	hexID := func(id byte) string { return fmt.Sprintf("$%02X%038d", id, 0) }
+
+	for name, join := range map[string]func(a, b *directory.Relay){
+		"family ID": func(a, b *directory.Relay) {
+			a.FamilyIDs = []string{"ed25519:BBBB", familyID}
+			b.FamilyIDs = []string{familyID}
+		},
+		"family lists": func(a, b *directory.Relay) {
+			a.Family = []string{hexID(a.Identity[0]), hexID(b.Identity[0])}
+			b.Family = []string{hexID(a.Identity[0]), hexID(b.Identity[0])}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			relative := testRelay(1, huge, directory.RelayFlags{Guard: true})
+			other := testRelay(2, 1, directory.RelayFlags{Guard: true})
+			exit := testRelay(3, 1, directory.RelayFlags{Exit: true})
+			join(&relative, &exit)
+			unrelated := testRelay(4, 1, directory.RelayFlags{Exit: true})
+			c := &directory.Consensus{Relays: []directory.Relay{relative, other}}
+
+			if guard, err := SelectGuard(c, &exit); err != nil || guard.Identity != other.Identity {
+				t.Errorf("SelectGuard = %v, %v; want the guard outside the exit's family", guard, err)
+			}
+			if middle, err := SelectMiddle(c, &unrelated, &exit); err != nil || middle.Identity != other.Identity {
+				t.Errorf("SelectMiddle = %v, %v; want the relay outside the exit's family", middle, err)
+			}
+			if middle, err := SelectMiddle(c, &exit, &unrelated); err != nil || middle.Identity != other.Identity {
+				t.Errorf("SelectMiddle = %v, %v; want the relay outside the guard's family", middle, err)
+			}
+		})
+	}
+}
+
+func TestSelectGuardNeedsEd25519Identity(t *testing.T) {
+	unknown := testRelay(1, huge, directory.RelayFlags{Guard: true})
+	unknown.HasEd25519 = false
+	known := testRelay(2, 1, directory.RelayFlags{Guard: true})
+	exit := testRelay(3, 1, directory.RelayFlags{Exit: true})
+
+	guard, err := SelectGuard(&directory.Consensus{Relays: []directory.Relay{unknown, known}}, &exit)
+	if err != nil || guard.Identity != known.Identity {
+		t.Fatalf("SelectGuard = %v, %v; want the guard whose link can be authenticated", guard, err)
+	}
+}
+
+func TestSelectExitByPort(t *testing.T) {
+	irc := testRelay(1, huge, directory.RelayFlags{Exit: true})
+	irc.ExitPolicy = "accept 443,6660-6669"
+	web := testRelay(2, 1, directory.RelayFlags{Exit: true})
+	web.ExitPolicy = "accept 80,443"
+	c := &directory.Consensus{Relays: []directory.Relay{irc, web}}
+
+	if exit, err := SelectExit(c); err != nil || exit.Identity != web.Identity {
+		t.Errorf("SelectExit = %v, %v; want the exit that allows both web ports", exit, err)
+	}
+	if exit, err := SelectExitForPort(c, 80); err != nil || exit.Identity != web.Identity {
+		t.Errorf("SelectExitForPort(80) = %v, %v; want the exit that allows it", exit, err)
+	}
+	if exit, err := SelectExitForPort(c, 6667); err != nil || exit.Identity != irc.Identity {
+		t.Errorf("SelectExitForPort(6667) = %v, %v; want the exit that allows it", exit, err)
+	}
+	if exit, err := SelectExitForPort(c, 25); err == nil {
+		t.Errorf("SelectExitForPort(25) = %v, want an error because no exit allows it", exit)
+	}
 }
 
 func TestSelectExit(t *testing.T) {

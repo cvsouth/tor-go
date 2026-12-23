@@ -1,7 +1,11 @@
 package main
 
 import (
+	"errors"
+	"log/slog"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -164,6 +168,169 @@ func realKeyCerts(t *testing.T) []directory.KeyCert {
 		t.Fatalf("ParseKeyCerts: %d certs, err %v", len(certs), err)
 	}
 	return certs
+}
+
+// TestFetchFromAuthoritiesBadDocuments verifies that documents that do not
+// validate neither end the client nor stop it from asking the next authority,
+// and that they are not cached.
+func TestFetchFromAuthoritiesBadDocuments(t *testing.T) {
+	cache := &directory.Cache{Dir: t.TempDir()}
+	asked := make(map[string]int)
+	fetch := func(auth *directory.DirAuthority, _ *slog.Logger) (*bootstrapData, error) {
+		asked[auth.Nickname]++
+		if len(asked) == 1 {
+			return nil, errors.New("unreachable")
+		}
+		return &bootstrapData{
+			consensusText: "network-status-version 3 microdesc\nvalid-until 2099-01-01 00:00:00\ndirectory-signature A B\n",
+			keyCerts:      []directory.KeyCert{{IdentityFingerprint: "A", SigningKeyDigest: "B"}},
+		}, nil
+	}
+	if consensus, err := fetchFromAuthorities(fetch, cache, testLogger()); err == nil {
+		t.Fatalf("accepted an unsigned consensus: %+v", consensus)
+	}
+	for _, auth := range directory.DirAuthorities {
+		if asked[auth.Nickname] != 1 {
+			t.Errorf("%s was asked %d times, want once", auth.Nickname, asked[auth.Nickname])
+		}
+	}
+	if files, err := os.ReadDir(cache.Dir); err != nil || len(files) != 0 {
+		t.Errorf("cached unvalidated documents: %v (err %v)", files, err)
+	}
+}
+
+// TestBootstrapBadCache verifies that a cached consensus that does not validate
+// is fetched again instead of ending the client.
+func TestBootstrapBadCache(t *testing.T) {
+	saved := directory.DirAuthorities
+	defer func() { directory.DirAuthorities = saved }()
+	directory.DirAuthorities = nil // so that fetching fails at once, without the network
+
+	atKeyCertTime(t, func(t *testing.T) {
+		// The consensus is in date but not signed.
+		cache := &directory.Cache{Dir: t.TempDir()}
+		if err := cache.SaveConsensus("network-status-version 3 microdesc\n", time.Now().Add(time.Hour), time.Now().Add(2*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.SaveKeyCerts(realKeyCerts(t)); err != nil {
+			t.Fatal(err)
+		}
+		if loadFromCache(cache) == nil {
+			t.Fatal("expected a cache hit")
+		}
+
+		consensus, err := bootstrap(cache, testLogger())
+		if err == nil {
+			t.Fatalf("accepted an unsigned consensus: %+v", consensus)
+		}
+		if !strings.Contains(err.Error(), "no directory authority") {
+			t.Fatalf("did not go on to ask the authorities: %v", err)
+		}
+	})
+}
+
+// microdescTestConsensus returns a consensus whose relays all lack
+// microdescriptors. Each group of three is a guard, a middle and an exit.
+func microdescTestConsensus(relays int) *directory.Consensus {
+	consensus := &directory.Consensus{}
+	for i := range relays {
+		flags := directory.RelayFlags{Running: true, Valid: true, Fast: true, Guard: i%3 == 0, Exit: i%3 == 2}
+		consensus.Relays = append(consensus.Relays, directory.Relay{Flags: flags, Bandwidth: 1000})
+	}
+	return consensus
+}
+
+// TestFetchMissingMicrodescriptorsAsksUntilEnough verifies that an authority
+// that supplies only the relays of its choice does not decide the client's paths.
+func TestFetchMissingMicrodescriptorsAsksUntilEnough(t *testing.T) {
+	consensus := microdescTestConsensus(300)
+	calls := 0
+	fetch := func(_ *directory.DirAuthority, relays []directory.Relay, _ *slog.Logger) error {
+		calls++
+		supply := 3 // a complete path, and nothing else
+		switch calls {
+		case 2:
+			return errors.New("unreachable")
+		case 3:
+			supply = 297
+		}
+		for i := range relays[:supply] {
+			relays[i].HasNtorKey, relays[i].HasEd25519 = true, true
+		}
+		return nil
+	}
+	if err := fetchMissingMicrodescriptors(fetch, consensus, testLogger()); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 3 {
+		t.Fatalf("asked %d authorities, want 3", calls)
+	}
+}
+
+// TestFetchMissingMicrodescriptorsTooFew verifies that the client does not go on
+// to build circuits when the authorities together supply too few relays.
+func TestFetchMissingMicrodescriptorsTooFew(t *testing.T) {
+	for _, supply := range []int{0, 3, 150} {
+		consensus := microdescTestConsensus(300)
+		calls := 0
+		fetch := func(_ *directory.DirAuthority, relays []directory.Relay, _ *slog.Logger) error {
+			calls++
+			if supply == 0 {
+				return errors.New("unreachable")
+			}
+			for i := range relays[:supply] {
+				relays[i].HasNtorKey, relays[i].HasEd25519 = true, true
+			}
+			return nil
+		}
+		if err := fetchMissingMicrodescriptors(fetch, consensus, testLogger()); err == nil {
+			t.Errorf("%d of 300 relays: expected an error", supply)
+		}
+		if calls != len(directory.DirAuthorities) {
+			t.Errorf("%d of 300 relays: asked %d authorities, want all %d", supply, calls, len(directory.DirAuthorities))
+		}
+	}
+}
+
+// TestFetchMissingMicrodescriptorsAuthoritiesDown verifies that a client whose
+// cache already covers enough paths can start without the authorities.
+func TestFetchMissingMicrodescriptorsAuthoritiesDown(t *testing.T) {
+	consensus := microdescTestConsensus(300)
+	for i := range consensus.Relays[:290] {
+		consensus.Relays[i].HasNtorKey, consensus.Relays[i].HasEd25519 = true, true
+	}
+	fetch := func(*directory.DirAuthority, []directory.Relay, *slog.Logger) error {
+		return errors.New("unreachable")
+	}
+	if err := fetchMissingMicrodescriptors(fetch, consensus, testLogger()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSetupLoggingDebugLogIsOptIn verifies that nothing is written to disk
+// unless a debug log is asked for.
+func TestSetupLoggingDebugLogIsOptIn(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	logger, logFile := setupLogging("")
+	logger.Debug("connecting", "addr", "192.0.2.1:443")
+	if logFile != nil {
+		t.Fatalf("opened %s", logFile.Name())
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("wrote files: %v (err %v)", files, err)
+	}
+
+	path := filepath.Join(dir, "my.log")
+	logger, logFile = setupLogging(path)
+	logger.Debug("connecting", "addr", "192.0.2.1:443")
+	if err := logFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if text, err := os.ReadFile(path); err != nil || !strings.Contains(string(text), "192.0.2.1:443") {
+		t.Fatalf("debug log is %q (err %v)", text, err)
+	}
 }
 
 // TestCountNtorKeys verifies the countNtorKeys helper.
