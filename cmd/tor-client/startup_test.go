@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -152,20 +153,29 @@ func TestFetchNewerConsensusWrongClock(t *testing.T) {
 		}{
 			{"slow clock", "", []string{"forged", "+6h", "-1h"}, 2, "+6h", ""},
 			{"slow clock, nothing newer", "+6h", []string{"+6h", "+6h", "-1h"}, 2, "+6h", ""},
+			{"slow clock, nothing newer, says the server", "+6h", []string{"304", "304", "-1h"}, 2, "+6h", ""},
 			{"very slow clock", "", []string{"+30h", "-1h"}, 1, "", "clock is slow"},
 			{"fast clock", "", []string{"-9h", "forged", "-8h", "-1h"}, 3, "-8h", ""},
 			{"fast clock, the first is newer", "", []string{"-8h", "-9h", "-1h"}, 2, "-8h", ""},
 			{"fast clock, newer than the current one", "-9h", []string{"-8h", "-8h", "-1h"}, 2, "-8h", ""},
 			{"fast clock, nothing newer", "-8h", []string{"-9h", "-8h", "-1h"}, 2, "-8h", ""},
+			{"fast clock, nothing newer, says the server", "-8h", []string{"304", "304", "-1h"}, 2, "-8h", ""},
+			{"fast clock, the second agrees with the first", "", []string{"-8h", "304", "-1h"}, 2, "-8h", ""},
+			{"one server says there is nothing newer", "-8h", []string{"304", "-1h"}, 2, "-1h", ""},
+			{"only one server answers, and has nothing newer", "-8h", []string{"304", "forged"}, 2, "-8h", ""},
 			{"very fast clock", "", []string{"-40h", "-40h", "-1h"}, 2, "", "clock seems to be fast"},
 			{"one server out of date", "", []string{"-8h", "-1h"}, 2, "-1h", ""},
 			{"only one server answers", "", []string{"forged", "-8h", "forged"}, 3, "-8h", ""},
 			{"no server answers", "-8h", []string{"forged", "forged"}, 2, "", "no directory supplied"},
 			{"current one is valid", "-1h", []string{"-8h", "-8h", "-1h"}, 2, "", "no directory supplied"},
+			{"current one is valid, nothing newer", "-1h", []string{"304", "304", "304"}, 3, "", "no directory supplied"},
 		} {
 			asked := 0
-			fetch := func(server dirServer) (*bootstrapData, error) {
+			fetch := func(server dirServer, _ *directory.Consensus) (*bootstrapData, error) {
 				asked++
+				if server.name == "304" {
+					return nil, fmt.Errorf("fetch: %w", directory.ErrNotModified)
+				}
 				return &bootstrapData{consensusText: server.name}, nil
 			}
 			cache := &directory.Cache{Dir: t.TempDir()}

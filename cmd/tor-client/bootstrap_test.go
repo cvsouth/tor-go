@@ -178,7 +178,7 @@ func realKeyCerts(t *testing.T) []directory.KeyCert {
 func TestFetchFromAuthoritiesBadDocuments(t *testing.T) {
 	cache := &directory.Cache{Dir: t.TempDir()}
 	asked := make(map[string]int)
-	fetch := func(server dirServer) (*bootstrapData, error) {
+	fetch := func(server dirServer, _ *directory.Consensus) (*bootstrapData, error) {
 		asked[server.name]++
 		if len(asked) == 1 {
 			return nil, errors.New("unreachable")

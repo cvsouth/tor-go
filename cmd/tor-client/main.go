@@ -148,9 +148,9 @@ func setFirstConsensus(cb *circuitBuilder, consensus *directory.Consensus) {
 // nor in that one. If there is no newer one, it returns the one that the circuit
 // builder has.
 func fetchConsensus(cb *circuitBuilder, cache *directory.Cache) (*directory.Consensus, error) {
-	fetch := func(server dirServer) (*bootstrapData, error) {
+	fetch := func(server dirServer, held *directory.Consensus) (*bootstrapData, error) {
 		keyCerts, _ := cache.LoadKeyCerts() // new ones are fetched if there are none
-		return fetchDocuments(server, keyCerts, directory.ValidateSignatures)
+		return fetchDocuments(server, held, keyCerts, directory.ValidateSignatures)
 	}
 	current := cb.currentConsensus()
 	consensus, err := fetchNewerConsensus(consensusServers(cb), fetch, verifyConsensus, current, cache, cb.logger)
@@ -204,24 +204,32 @@ func loadFromCache(cache *directory.Cache) *bootstrapData {
 // has a better one. Then either this computer's clock is fast, or the authorities
 // have not made a new one, and asking the others would only repeat the download. If
 // that consensus is no newer than the current one, the result is the current one.
+//
+// Each server is told which consensus the client has, so that it only sends what is new.
+// If it says that nothing is, that counts as sending the consensus again: it is a claim
+// that nobody can check in either case. After a diff that does not fit, the others are
+// asked for the whole consensus, so that bad diffs cannot keep the client on an old one.
 func fetchNewerConsensus(
 	servers []dirServer,
-	fetch func(dirServer) (*bootstrapData, error),
+	fetch func(server dirServer, held *directory.Consensus) (*bootstrapData, error),
 	verify func(string, []directory.KeyCert) (*directory.Consensus, error),
 	current *directory.Consensus, cache *directory.Cache, logger *slog.Logger,
 ) (*directory.Consensus, error) {
 	fmt.Println("Fetching consensus...")
-	best, expired := current, 0
+	best, held, expired := current, current, 0
 	var bestData *bootstrapData
 	for server := range inTurn(servers) {
-		data, consensus, err := fetchVerified(server, fetch, verify)
+		data, consensus, err := fetchVerified(server, held, fetch, verify)
+		if errors.Is(err, directory.ErrBadDiff) {
+			held = nil
+		}
 		if err != nil {
 			logger.Warn("consensus fetch failed", "directory", server.name, "error", err)
 			continue
 		}
 		problem := checkClock(consensus)
 		if best == nil || consensus.ValidAfter.After(best.ValidAfter) {
-			best, bestData = consensus, data
+			best, held, bestData = consensus, consensus, data
 			if problem == nil || problem.slow() {
 				break // there is no newer one
 			}
@@ -248,11 +256,14 @@ func fetchNewerConsensus(
 
 // fetchVerified fetches a consensus from the server and verifies it.
 func fetchVerified(
-	server dirServer,
-	fetch func(dirServer) (*bootstrapData, error),
+	server dirServer, held *directory.Consensus,
+	fetch func(dirServer, *directory.Consensus) (*bootstrapData, error),
 	verify func(string, []directory.KeyCert) (*directory.Consensus, error),
 ) (*bootstrapData, *directory.Consensus, error) {
-	data, err := fetch(server)
+	data, err := fetch(server, held)
+	if errors.Is(err, directory.ErrNotModified) {
+		return nil, held, nil
+	}
 	if err != nil {
 		return nil, nil, err
 	}

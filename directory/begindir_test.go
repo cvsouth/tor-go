@@ -422,7 +422,7 @@ func TestFetchViaBeginDirTimeLimitWhileWriting(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		circ, _ := newFakeDirectory(t, func(string, io.Writer) {})
 		circ.SetCircuitWindowForTest(0)
-		body, err := fetchViaBeginDir(circ, "/test", 1024, time.Now().Add(10*time.Second))
+		body, err := fetchViaBeginDir(circ, "/test", heldConsensus{}, 1024, time.Now().Add(10*time.Second))
 		if !errors.Is(err, errFetchTimeout) {
 			t.Fatalf("got %q, error %v, want a timeout", body, err)
 		}
@@ -456,8 +456,30 @@ func TestHTTPRequestHost(t *testing.T) {
 		"[2001:db8::80]:80":  "[2001:db8::80]",
 	} {
 		want := "GET /test HTTP/1.0\r\nHost: " + host + "\r\n\r\n"
-		if got := string(httpRequest("/test", addr, true)); got != want {
+		if got := string(httpRequest("/test", addr, true, heldConsensus{})); got != want {
 			t.Errorf("request to %s is %q, want %q", addr, got, want)
+		}
+	}
+}
+
+// TestHTTPRequestHeldConsensus verifies the order and the form of the headers against what
+// C Tor sends.
+func TestHTTPRequestHeldConsensus(t *testing.T) {
+	held := heldConsensus{modifiedSince: time.Date(2026, 1, 2, 5, 3, 0, 0, time.FixedZone("", 7200)), hash: "0A1B"}
+	since := "If-Modified-Since: Fri, 02 Jan 2026 03:03:00 GMT\r\n"
+	for _, tc := range []struct {
+		held      heldConsensus
+		anonymous bool
+		want      string
+	}{
+		{held, false, since + "Accept-Encoding: deflate, gzip, identity\r\nX-Or-Diff-From-Consensus: 0A1B\r\n"},
+		{held, true, since + "X-Or-Diff-From-Consensus: 0A1B\r\n"},
+		{heldConsensus{modifiedSince: held.modifiedSince}, true, since},
+		{heldConsensus{}, true, ""},
+	} {
+		want := "GET /test HTTP/1.0\r\nHost: 192.0.2.1:9001\r\n" + tc.want + "\r\n"
+		if got := string(httpRequest("/test", "192.0.2.1:9001", tc.anonymous, tc.held)); got != want {
+			t.Errorf("got  %q\nwant %q", got, want)
 		}
 	}
 }
