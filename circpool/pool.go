@@ -43,10 +43,11 @@ type PoolConfig struct {
 	MaxAge     time.Duration // Max time a circuit waits in the pool, or is given new streams by an Assigner (default 10 minutes)
 	GetTimeout time.Duration // Max time to wait for a circuit (default 90s)
 
-	// MaxExtra limits the circuits an Assigner uses on top of Size (default 64).
-	// Those are the circuits of isolated streams, and circuits that take no new
-	// streams any more but still have some. An isolated stream that would exceed
-	// it gets an error; streams that are already open are never cut.
+	// MaxExtra limits the circuits an Assigner keeps or gets on top of Size without a
+	// stream on them (default 64), such as those of isolated sessions. If there are
+	// too many, it closes the one that was unused for longest, or waits until one is
+	// unused. Circuits with streams do not count: there are no more of them than the
+	// caller has streams, and those are never cut.
 	MaxExtra int
 
 	Logger *slog.Logger // default slog.Default()
