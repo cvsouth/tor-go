@@ -1,0 +1,351 @@
+package stream_test
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/cvsouth/tor-go/circuit"
+	"github.com/cvsouth/tor-go/stream"
+)
+
+// readUpTo is one Read of up to size bytes.
+func readUpTo(t *testing.T, s io.Reader, size int) (data []byte, err error) {
+	t.Helper()
+	buf := make([]byte, size)
+	err = within(t, "Read", func() error {
+		n, err := s.Read(buf)
+		data = buf[:n]
+		return err
+	})
+	return data, err
+}
+
+// Read returns what has arrived already, in one go. The end comes after it, in a call of
+// its own, and stays.
+func TestReadTakesAllThatArrived(t *testing.T) {
+	nonsense := errors.New("anything else")
+	for name, tc := range map[string]struct {
+		cmd    uint8
+		reason byte
+		want   error
+	}{
+		"END done":           {circuit.RelayEnd, reasonDone, io.EOF},
+		"END reset":          {circuit.RelayEnd, reasonReset, io.ErrUnexpectedEOF},
+		"unexpected command": {circuit.RelayConnected, 0, nonsense},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, fc := openCircuit(t)
+			s := begin(t, c)
+			for _, data := range []string{"one ", "", "two ", "three"} {
+				fc.send(exit, circuit.RelayData, s.ID, []byte(data))
+			}
+			fc.send(exit, tc.cmd, s.ID, []byte{tc.reason})
+			fc.sync(t, c)
+
+			if got, err := readUpTo(t, s, 5); string(got) != "one t" || err != nil {
+				t.Fatalf("Read of 5 bytes = %q, %v", got, err)
+			}
+			if got, err := readUpTo(t, s, 1000); string(got) != "wo three" || err != nil {
+				t.Fatalf("Read of what is left = %q, %v", got, err)
+			}
+			for range 2 {
+				got, err := readUpTo(t, s, 1000)
+				if len(got) != 0 || err == nil || tc.want != nonsense && !errors.Is(err, tc.want) {
+					t.Errorf("Read at the end = %q, %v; want %v", got, err, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// A SENDME tells the relay that the data before the cell it is for has been dealt with.
+// So Read must not take that cell before its caller comes back for more, or the relay
+// would send more to a reader that is stuck.
+func TestReadSendsNoSendMeEarly(t *testing.T) {
+	for _, size := range []int{circuit.MaxRelayDataLen, 1 << 20} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			c, fc := openCircuit(t)
+			s := begin(t, c)
+			var digests [][]byte
+			for range 220 {
+				fc.send(exit, circuit.RelayData, s.ID, make([]byte, circuit.MaxRelayDataLen))
+				digests = append(digests, fc.digest(exit))
+			}
+			sendMes := 0
+			for cells := 0; cells < 220; {
+				fc.sync(t, c)
+				data, err := readUpTo(t, s, size)
+				if err != nil {
+					t.Fatalf("Read: %v", err)
+				}
+				fc.sync(t, c)
+				for len(fc.msgs) > 0 {
+					m := <-fc.msgs
+					if m.cmd != circuit.RelaySendMe || m.streamID != s.ID {
+						continue
+					}
+					sendMes++
+					if !bytes.Equal(m.data[3:], digests[50*sendMes-1]) {
+						t.Errorf("SENDME %d does not have the digest of cell %d", sendMes, 50*sendMes)
+					}
+				}
+				if want := (cells + 1) / 50; sendMes != want {
+					t.Errorf("%d SENDMEs after a Read that began at cell %d, want %d", sendMes, cells+1, want)
+				}
+				cells += len(data) / circuit.MaxRelayDataLen
+			}
+		})
+	}
+}
+
+// Cells that can be sent at once go to the link in one write, as far as the windows
+// allow, and take exactly their own number from both.
+func TestWriteSendsCellsTogether(t *testing.T) {
+	const full = circuit.MaxRelayDataLen
+	for name, tc := range map[string]struct {
+		size                        int
+		streamWindow, circuitWindow int // before the write
+		want                        []int
+	}{
+		"one byte":              {1, 500, 1000, []int{1}},
+		"one cell":              {full, 500, 1000, []int{1}},
+		"two cells":             {full + 1, 500, 1000, []int{2}},
+		"several records":       {20*full + 1, 500, 1000, []int{8, 8, 5}},
+		"stream window is low":  {3 * full, 3, 1000, []int{3}},
+		"circuit window is low": {3 * full, 500, 3, []int{3}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := newFakeNet(t)
+			c, fc := n.buildCircuit(t, exit+1)
+			c.StartReadLoop()
+			s := begin(t, c)
+			if err := write(s, 500-tc.streamWindow); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			for range 500 - tc.streamWindow {
+				fc.next(t, circuit.RelayData)
+			}
+			c.SetCircuitWindowForTest(tc.circuitWindow)
+
+			n.toRelay.mu.Lock()
+			n.toRelay.writes = nil
+			n.toRelay.mu.Unlock()
+			// Some cases have one more cell, which the windows have no room for.
+			data, low := make([]byte, tc.size), min(tc.streamWindow, tc.circuitWindow) == 3
+			if low {
+				data = append(data, 1)
+			}
+			done := make(chan error, 1)
+			go func() { _, err := s.Write(data); done <- err }()
+			cells := 0
+			for sent := 0; sent < tc.size; cells++ {
+				sent += len(fc.next(t, circuit.RelayData).data)
+			}
+			if low {
+				_ = s.Close()
+			}
+			if err := within(t, "Write", func() error { return <-done }); (err != nil) != low {
+				t.Errorf("Write: %v", err)
+			}
+			n.toRelay.mu.Lock()
+			writes := n.toRelay.writes[:len(tc.want)] // END may follow
+			n.toRelay.mu.Unlock()
+			if !slices.Equal(writes, tc.want) {
+				t.Errorf("writes of %v cells, want %v", writes, tc.want)
+			}
+			if s.StreamWindow() != tc.streamWindow-cells || c.CircuitWindow() != tc.circuitWindow-cells {
+				t.Errorf("windows are %d and %d after %d cells", s.StreamWindow(), c.CircuitWindow(), cells)
+			}
+		})
+	}
+}
+
+// However many uploads wait for a slow link, somebody else's cell only waits for the
+// write that is in progress, on the same circuit and on another.
+func TestUploadsDoNotDelayOthers(t *testing.T) {
+	for name, same := range map[string]bool{"same circuit": true, "another circuit": false} {
+		t.Run(name, func(t *testing.T) {
+			n := newFakeNet(t)
+			var uploads []*stream.Stream
+			for range 2 {
+				c, _ := n.buildCircuit(t, exit+1)
+				c.StartReadLoop()
+				for range 10 {
+					uploads = append(uploads, begin(t, c))
+				}
+			}
+			c, fc := n.buildCircuit(t, exit+1)
+			c.StartReadLoop()
+			if same {
+				c = uploads[0].Circuit
+				fc = n.circs[c.ID]
+			}
+			small := begin(t, c)
+
+			n.toRelay.mu.Lock()
+			before := 0
+			for _, cells := range n.toRelay.writes {
+				before += cells
+			}
+			var writing sync.WaitGroup
+			for _, s := range uploads {
+				writing.Go(func() { _ = write(s, 40) })
+			}
+			time.Sleep(50 * time.Millisecond) // until they all wait
+			writing.Go(func() { _, _ = small.Write([]byte("x")) })
+			time.Sleep(50 * time.Millisecond)
+			n.toRelay.mu.Unlock()
+
+			m := fc.next(t, circuit.RelayData)
+			for m.streamID != small.ID {
+				m = fc.next(t, circuit.RelayData)
+			}
+			// The write of 8 cells that is in progress, and a few more that may get in
+			// first on a slow machine. It would be 160 if all uploads could wait for the link.
+			if ahead := m.place - before - 1; ahead > 40 {
+				t.Errorf("%d cells of the uploads were sent first", ahead)
+			}
+			writing.Wait()
+		})
+	}
+}
+
+// uploadSizes are the sizes of the writes of TestConcurrentWritesStayInOrder.
+var uploadSizes = []int{1, 498, 499, 5000, 20000}
+
+const (
+	uploadRounds = 8
+	uploadCells  = uploadRounds * (1 + 1 + 2 + 11 + 41) // for each stream
+	echoes       = uploadCells / 4
+)
+
+// echo is the relay's side of a circuit with uploads. It checks the data, acknowledges
+// it, and answers every fourth cell with one of its own. It returns when all streams have
+// ended or the circuit is destroyed.
+func echo(t *testing.T, fc *fakeCirc, streams int) {
+	type sentCells struct {
+		digests [][]byte
+		sendMes int
+	}
+	sent := map[uint16]*sentCells{0: {}} // on each stream, and on the circuit
+	received := map[uint16]int{}         // cells, likewise
+	data := map[uint16]int{}             // bytes
+	for streams > 0 {
+		var m relayMsg
+		select {
+		case m = <-fc.msgs:
+		case <-fc.destroyed:
+			return
+		case <-time.After(20 * time.Second):
+			t.Error("the client has stopped sending")
+			return
+		}
+		id := m.streamID
+		switch m.cmd {
+		case circuit.RelayData:
+			for _, b := range m.data {
+				if b != byte(data[id]%251) {
+					t.Errorf("stream %d: wrong data at byte %d", id, data[id])
+					return
+				}
+				data[id]++
+			}
+			received[0]++
+			if received[id]++; received[id]%50 == 0 {
+				fc.send(exit, circuit.RelaySendMe, id, nil)
+			}
+			if received[0]%100 == 0 {
+				fc.send(exit, circuit.RelaySendMe, 0, m.sendMe())
+			}
+			if received[id]%4 != 0 {
+				continue
+			}
+			fc.send(exit, circuit.RelayData, id, []byte("echo"))
+			if sent[id] == nil {
+				sent[id] = &sentCells{}
+			}
+			for _, s := range []*sentCells{sent[id], sent[0]} {
+				s.digests = append(s.digests, fc.digest(exit))
+			}
+		case circuit.RelaySendMe:
+			s, every := sent[id], 50
+			if id == 0 {
+				every = 100
+			}
+			s.sendMes++
+			if cell := s.sendMes * every; cell > len(s.digests) || !bytes.Equal(m.data[3:], s.digests[cell-1]) {
+				t.Errorf("stream %d: SENDME %d is not for cell %d of %d", id, s.sendMes, cell, len(s.digests))
+			}
+		case circuit.RelayEnd:
+			if got := sent[id].sendMes; received[id] != uploadCells || got != echoes/50 {
+				t.Errorf("stream %d: %d cells and %d SENDMEs, want %d and %d", id, received[id], got, uploadCells, echoes/50)
+			}
+			streams--
+		}
+	}
+	if got, want := sent[0].sendMes, len(sent[0].digests)/100; got != want {
+		t.Errorf("%d circuit SENDMEs, want %d", got, want)
+	}
+}
+
+// Large and small writes on the streams of several circuits, the SENDMEs for what
+// arrives meanwhile, and the end of one of the circuits must not get in each other's way.
+// The digest of each cell covers all cells before it, so the relays notice any that are
+// not sent in the order in which they were encrypted.
+func TestConcurrentWritesStayInOrder(t *testing.T) {
+	const circuits, streams = 3, 4
+	n := newFakeNet(t)
+	var clients, relays sync.WaitGroup
+	for i := range circuits {
+		c, fc := n.buildCircuit(t, exit+1)
+		c.StartReadLoop()
+		destroyed := i == circuits-1
+		var open []*stream.Stream
+		for range streams {
+			open = append(open, begin(t, c))
+		}
+		relays.Go(func() { echo(t, fc, streams) })
+		var transfers sync.WaitGroup
+		for j, s := range open {
+			transfers.Go(func() {
+				var pattern []byte
+				for k := range uploadRounds * 26000 {
+					pattern = append(pattern, byte(k%251))
+				}
+				for k := range uploadRounds * len(uploadSizes) {
+					size := uploadSizes[k%len(uploadSizes)]
+					if _, err := s.Write(pattern[:size]); err != nil {
+						if !destroyed {
+							t.Errorf("Write: %v", err)
+						}
+						return
+					}
+					pattern = pattern[size:]
+					if destroyed && j == 0 && k == 9 {
+						_ = c.Destroy()
+					}
+				}
+			})
+			transfers.Go(func() {
+				got := make([]byte, 4*echoes)
+				if _, err := io.ReadFull(s, got); !destroyed && (err != nil || !bytes.Equal(got, bytes.Repeat([]byte("echo"), echoes))) {
+					t.Errorf("Read: %v, or the wrong data", err)
+				}
+			})
+		}
+		clients.Go(func() {
+			transfers.Wait()
+			for _, s := range open {
+				_ = s.Close()
+			}
+		})
+	}
+	clients.Wait()
+	relays.Wait()
+}

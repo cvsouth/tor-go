@@ -1,6 +1,7 @@
 package directory
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha1"
@@ -79,11 +80,17 @@ func (d *fakeDirectory) ReadCell() (cell.Cell, error) {
 	}
 }
 
-// Write receives one cell from the client.
+// Write receives cells from the client.
 func (d *fakeDirectory) Write(b []byte) (int, error) {
-	c := append(cell.Cell(nil), b...)
+	for c := range slices.Chunk(bytes.Clone(b), cell.FixedCellLen) {
+		d.receive(c)
+	}
+	return len(b), nil
+}
+
+func (d *fakeDirectory) receive(c cell.Cell) {
 	if c.Command() != cell.CmdRelay {
-		return len(b), nil
+		return
 	}
 	p := c.Payload()
 	d.kf.XORKeyStream(p, p)
@@ -109,7 +116,6 @@ func (d *fakeDirectory) Write(b []byte) (int, error) {
 			d.send(circuit.RelayEnd, streamID, []byte{6}) // REASON_DONE
 		})
 	}
-	return len(b), nil
 }
 
 func (d *fakeDirectory) send(cmd uint8, streamID uint16, data []byte) {

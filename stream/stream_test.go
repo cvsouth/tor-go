@@ -544,7 +544,7 @@ func TestStreamLevelSendMeStillPerStream(t *testing.T) {
 	}
 
 	// Read all 50 cells
-	buf := make([]byte, 100)
+	buf := make([]byte, 1) // one cell's data
 	for i := 0; i < 50; i++ {
 		_, err := s.Read(buf)
 		if err != nil {
@@ -844,7 +844,7 @@ func TestReadDrainsBufferedCellsBeforeDone(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 
 	// Both cells should be readable despite circuit death
-	buf := make([]byte, 100)
+	buf := make([]byte, len("cell-1"))
 	n, err := s.Read(buf)
 	if err != nil {
 		t.Fatalf("Read 1: %v", err)
@@ -1623,6 +1623,18 @@ func TestWriteRestoresBothWindowsOnSendRelayFailure(t *testing.T) {
 	cw := circ.CircuitWindow()
 	if cw != initialCircWindow-1 {
 		t.Fatalf("circuitWindow after successful write = %d, want %d", cw, initialCircWindow-1)
+	}
+
+	circ.Hops = nil // so that nothing can be encrypted
+	n, err := s.Write(make([]byte, 3*circuit.MaxRelayDataLen))
+	if n != 0 || err == nil {
+		t.Fatalf("Write without hops = %d, %v", n, err)
+	}
+	if got := s.StreamWindow(); got != sw {
+		t.Errorf("streamWindow after failed write = %d, want %d", got, sw)
+	}
+	if got := circ.CircuitWindow(); got != cw {
+		t.Errorf("circuitWindow after failed write = %d, want %d", got, cw)
 	}
 }
 

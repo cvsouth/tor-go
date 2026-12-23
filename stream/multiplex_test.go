@@ -2,6 +2,7 @@ package stream
 
 import (
 	"fmt"
+	"io"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -416,7 +417,7 @@ func TestMultipleStreamsEachReceive50CellsTriggeringSendMe(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			s := entries[idx].s
-			buf := make([]byte, 100)
+			buf := make([]byte, 1) // one cell's data
 			for cellIdx := 0; cellIdx < streamSendMeWindow; cellIdx++ {
 				_, err := s.Read(buf)
 				if err != nil {
@@ -496,11 +497,11 @@ func TestRapidOpenCloseDuringActiveIO(t *testing.T) {
 	// Read from active stream
 	buf := make([]byte, 100)
 	for i := 0; i < totalCells; i++ {
-		n, readErr := activeStream.Read(buf)
+		expected := fmt.Sprintf("cell-%d", i)
+		n, readErr := io.ReadFull(activeStream, buf[:len(expected)])
 		if readErr != nil {
 			t.Fatalf("Read %d: %v", i, readErr)
 		}
-		expected := fmt.Sprintf("cell-%d", i)
 		if string(buf[:n]) != expected {
 			t.Fatalf("cell %d: got %q, want %q", i, buf[:n], expected)
 		}
@@ -685,12 +686,12 @@ func TestConcurrent10Streams100Cells(t *testing.T) {
 			sid := uint16(idx + 1)
 			buf := make([]byte, 100)
 			for cellIdx := 0; cellIdx < cellsPerStream; cellIdx++ {
-				n, err := s.Read(buf)
+				expected := fmt.Sprintf("s%d-c%d", sid, cellIdx)
+				n, err := io.ReadFull(s, buf[:len(expected)])
 				if err != nil {
 					t.Errorf("stream %d cell %d: Read error: %v", sid, cellIdx, err)
 					return
 				}
-				expected := fmt.Sprintf("s%d-c%d", sid, cellIdx)
 				if string(buf[:n]) != expected {
 					t.Errorf("stream %d cell %d: got %q, want %q", sid, cellIdx, buf[:n], expected)
 					return
@@ -783,12 +784,12 @@ func TestStreamOpenCloseChurn(t *testing.T) {
 			s := longStreams[idx]
 			buf := make([]byte, 100)
 			for cellIdx := 0; cellIdx < cellsPerLongLived; cellIdx++ {
-				n, err := s.Read(buf)
+				expected := fmt.Sprintf("ll-%d-%d", uint16(idx+1), cellIdx)
+				n, err := io.ReadFull(s, buf[:len(expected)])
 				if err != nil {
 					t.Errorf("long-lived stream %d read %d: %v", idx+1, cellIdx, err)
 					return
 				}
-				expected := fmt.Sprintf("ll-%d-%d", uint16(idx+1), cellIdx)
 				if string(buf[:n]) != expected {
 					t.Errorf("long-lived stream %d cell %d: got %q, want %q", idx+1, cellIdx, buf[:n], expected)
 					return
@@ -959,11 +960,11 @@ func TestReadLoopBackpressure(t *testing.T) {
 	// Now drain all the cells via Stream.Read and verify none were dropped
 	buf := make([]byte, 100)
 	for i := 0; i < initStreamWindow; i++ {
-		n, readErr := s.Read(buf)
+		expected := fmt.Sprintf("cell-%d", i)
+		n, readErr := io.ReadFull(s, buf[:len(expected)])
 		if readErr != nil {
 			t.Fatalf("Read %d: %v", i, readErr)
 		}
-		expected := fmt.Sprintf("cell-%d", i)
 		if string(buf[:n]) != expected {
 			t.Fatalf("cell %d: got %q, want %q", i, buf[:n], expected)
 		}
@@ -1108,7 +1109,7 @@ func TestReadLoopHandlesPaddingCells(t *testing.T) {
 	buf := make([]byte, 100)
 	expected := []string{"first", "second", "third"}
 	for i, exp := range expected {
-		n, readErr := s.Read(buf)
+		n, readErr := io.ReadFull(s, buf[:len(exp)])
 		if readErr != nil {
 			t.Fatalf("Read %d: %v", i, readErr)
 		}
