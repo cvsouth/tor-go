@@ -1,6 +1,6 @@
 module github.com/cvsouth/tor-go
 
-go 1.26.9
+go 1.26.12
 
 require (
 	filippo.io/edwards25519 v1.2.0
