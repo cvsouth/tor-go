@@ -49,6 +49,7 @@ type Relay struct {
 	Family       []string // Relays it claims as family, as "$" and an upper-case hex identity
 	FamilyIDs    []string // Families it has proved to belong to
 	ExitPolicy   string   // Port summary such as "accept 80,443"; empty until known
+	IPv6Policy   string   // The same for IPv6 addresses; empty if it allows none, or until known
 }
 
 // SameFamily reports whether two relays are in the same family, meaning that one
@@ -74,7 +75,17 @@ func (r *Relay) AllowsPort(port uint16) bool {
 		// All that is known is the Exit flag, which takes both web ports.
 		return r.Flags.Exit && (port == 80 || port == 443)
 	}
-	action, ports, _ := strings.Cut(r.ExitPolicy, " ")
+	return policyAllows(r.ExitPolicy, port)
+}
+
+// AllowsIPv6Port is AllowsPort for destinations with IPv6 addresses. It is false if the
+// policy is not known, as in C Tor. See circuit.Circuit.ExitAllowsIPv6.
+func (r *Relay) AllowsIPv6Port(port uint16) bool {
+	return policyAllows(r.IPv6Policy, port)
+}
+
+func policyAllows(policy string, port uint16) bool {
+	action, ports, _ := strings.Cut(policy, " ")
 	listed, ok := portListContains(ports, port)
 	return ok && (action == "accept" && listed || action == "reject" && !listed)
 }

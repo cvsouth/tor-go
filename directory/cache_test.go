@@ -221,6 +221,7 @@ func TestCacheMicrodescriptorPathData(t *testing.T) {
 	relay := Relay{
 		MicrodescDigest: "abc", HasNtorKey: true, HasEd25519: true, Ed25519ID: [32]byte{1},
 		Family: []string{"$AA"}, FamilyIDs: []string{"ed25519:x"}, ExitPolicy: "accept 80,443",
+		IPv6Policy: "accept 443",
 	}
 	if err := cache.SaveMicrodescriptors([]Relay{relay}); err != nil {
 		t.Fatalf("SaveMicrodescriptors: %v", err)
@@ -236,13 +237,19 @@ func TestCacheMicrodescriptorPathData(t *testing.T) {
 	}
 }
 
-// TestCacheIgnoresOldMicrodescriptorFormat uses a file as written before families
-// and exit policies were cached. Using it would leave them unknown until the
-// relays publish new microdescriptors.
+// TestCacheIgnoresOldMicrodescriptorFormat uses files as written before families and
+// exit policies were cached, and before those for IPv6 were. Using one would leave them
+// unknown until the relays publish new microdescriptors.
 func TestCacheIgnoresOldMicrodescriptorFormat(t *testing.T) {
-	cache := &Cache{Dir: t.TempDir()}
 	key := strings.Repeat("1,", 31) + "1"
-	old := `{"relays":{"abc":{"ntor_onion_key":[` + key + `],"ed25519_id":[` + key + `],"has_ntor_key":true,"has_ed25519":true}}}`
+	relays := `"relays":{"abc":{"ntor_onion_key":[` + key + `],"ed25519_id":[` + key + `],"has_ntor_key":true,"has_ed25519":true}}}`
+	testCacheIgnores(t, `{`+relays)
+	testCacheIgnores(t, `{"version":2,`+relays)
+}
+
+func testCacheIgnores(t *testing.T, old string) {
+	t.Helper()
+	cache := &Cache{Dir: t.TempDir()}
 	if err := os.WriteFile(filepath.Join(cache.Dir, "microdescriptors.json"), []byte(old), 0600); err != nil {
 		t.Fatal(err)
 	}

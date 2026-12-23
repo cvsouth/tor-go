@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/cvsouth/tor-go/circpool"
@@ -13,15 +14,13 @@ import (
 )
 
 const (
-	// maxAttempts is how many circuits a connection is tried on.
+	// maxAttempts is how many circuits a connection is tried on if the attempts fail.
+	// Those that get no answer do not count. As in C Tor, only time limits them.
 	maxAttempts = 3
-	// retryWindow limits the time spent on attempts, not counting the wait for
-	// circuits, after which no new one is started.
-	retryWindow = 45 * time.Second
-	// circuitWindow is for how long after the request it can wait for a circuit. C Tor
-	// gives up after two minutes (SocksTimeout). So does the connection with the
-	// application, and an attempt can take half a minute of that.
-	circuitWindow = 85 * time.Second
+	// requestWindow is how long a request can take in all. C Tor gives up after two
+	// minutes (SocksTimeout). So does the connection with the application, which still
+	// has to get the reply.
+	requestWindow = 115 * time.Second
 	// otherExitWait is how long it waits for another circuit if an exit has already
 	// said that it cannot make the connection. The next one may say the same.
 	otherExitWait = 30 * time.Second
@@ -46,8 +45,13 @@ var errAppGone = errors.New("the application has closed the connection")
 // openStream opens a stream to target. If it fails, it also returns the SOCKS reply.
 func (s *Server) openStream(ctx context.Context, req circpool.Request, target string) (*stream.Stream, byte, error) {
 	var torStream *stream.Stream
-	reply, err := s.tryCircuits(ctx, req, func(circ *circuit.Circuit) (err error) {
-		torStream, err = stream.Begin(circ, target)
+	reply, err := s.tryCircuits(ctx, req, func(ctx context.Context, circ *circuit.Circuit) (err error) {
+		if strings.HasPrefix(req.Host, "[") && circ.ExitAllowsIPv6 != nil && !circ.ExitAllowsIPv6(req.Port) {
+			// The pool chooses exits by their policy for IPv4. C Tor never asks one
+			// that does not allow IPv6 for an IPv6 address.
+			return &stream.EndError{Reason: endReasonExitPolicy}
+		}
+		torStream, err = stream.BeginContext(ctx, circ, target)
 		return err
 	})
 	if err != nil {
@@ -58,21 +62,16 @@ func (s *Server) openStream(ctx context.Context, req circpool.Request, target st
 
 // tryCircuits calls ask with a circuit for req. If the circuit turns out not to be up to
 // it, tryCircuits tries others, until ctx is done. It returns the SOCKS reply.
-func (s *Server) tryCircuits(ctx context.Context, req circpool.Request, ask func(*circuit.Circuit) error) (byte, error) {
+func (s *Server) tryCircuits(ctx context.Context, req circpool.Request, ask func(context.Context, *circuit.Circuit) error) (byte, error) {
 	start := time.Now()
-	var asking time.Duration // time spent on attempts
+	unanswered := 0 // attempts that got no answer
 	var lastErr error
 	var unresolved []*circuit.Circuit // those whose exits could not resolve the name
 	resolvable := false               // whether another exit could
-	defer func() {
-		for _, circ := range unresolved {
-			if s.Assigner != nil {
-				s.Assigner.Unresolved(req, circ, resolvable)
-			}
-		}
-	}()
-	for len(req.Avoid) < maxAttempts {
-		wait := circuitWait(start, asking, lastErr)
+	defer func() { s.unresolved(req, unresolved, resolvable) }()
+	for len(req.Avoid)-unanswered < maxAttempts {
+		answerTime := s.answerTime(unanswered)
+		wait := circuitWait(start, answerTime, lastErr)
 		if wait <= 0 {
 			break
 		}
@@ -94,13 +93,17 @@ func (s *Server) tryCircuits(ctx context.Context, req circpool.Request, ask func
 			break
 		}
 
-		began := time.Now()
-		err = ask(circ)
-		asking += time.Since(began)
+		err = askWithin(ctx, answerTime, circ, ask)
 		if err == nil {
 			resolvable = true
 			s.opened(req, circ)
 			return replySuccess, nil
+		}
+		if ctx.Err() != nil {
+			return replyFailure, errAppGone // which is not the circuit's fault
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			unanswered++
 		}
 		req.Avoid = append(req.Avoid, circ)
 		lastErr = err
@@ -117,13 +120,31 @@ func (s *Server) tryCircuits(ctx context.Context, req circpool.Request, ask func
 	return failureReply(lastErr), lastErr
 }
 
-// circuitWait returns how long to wait for the circuit of the next attempt, 0 or less if
-// it is too late for one. lastErr is why the last attempt failed, if there was one.
-func circuitWait(start time.Time, asking time.Duration, lastErr error) time.Duration {
-	if asking >= retryWindow {
-		return 0
+// askWithin calls ask with a context that is done after the given time.
+func askWithin(ctx context.Context, timeout time.Duration, circ *circuit.Circuit, ask func(context.Context, *circuit.Circuit) error) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return ask(ctx, circ)
+}
+
+// answerTime returns how long the next attempt waits for the exit's answer, after some
+// that got none. These are the times of C Tor (compute_retry_timeout). An exit that has
+// not answered by then is often one that will not.
+func (s *Server) answerTime(unanswered int) time.Duration {
+	switch {
+	case s.Assigner == nil:
+		return 30 * time.Second // GetCirc may have no other circuit to offer
+	case unanswered < 2:
+		return 10 * time.Second
 	}
-	wait := circuitWindow - time.Since(start)
+	return 15 * time.Second
+}
+
+// circuitWait returns how long to wait for the circuit of the next attempt, which can
+// take answerTime, 0 or less if it is too late for one. lastErr is why the last attempt
+// failed, if there was one.
+func circuitWait(start time.Time, answerTime time.Duration, lastErr error) time.Duration {
+	wait := requestWindow - answerTime - time.Since(start)
 	if _, answered := endReason(lastErr); answered {
 		wait = min(wait, otherExitWait)
 	}
@@ -196,6 +217,17 @@ func (s *Server) opened(req circpool.Request, circ *circuit.Circuit) {
 	}
 	for _, failed := range req.Avoid {
 		s.refused(req, failed)
+	}
+}
+
+// unresolved tells the assigner that the exits of some circuits could not resolve the
+// name of the destination, and whether another exit could.
+func (s *Server) unresolved(req circpool.Request, circuits []*circuit.Circuit, resolvable bool) {
+	if s.Assigner == nil {
+		return
+	}
+	for _, circ := range circuits {
+		s.Assigner.Unresolved(req, circ, resolvable)
 	}
 }
 
