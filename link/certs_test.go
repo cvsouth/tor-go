@@ -133,6 +133,52 @@ func TestValidateCertsChain(t *testing.T) {
 	}
 }
 
+// TestValidateCertsStrictness checks the CERTS cell rules of tor-spec and
+// cert-spec that go beyond signatures and expiry.
+func TestValidateCertsStrictness(t *testing.T) {
+	_, identityPriv, _ := ed25519.GenerateKey(rand.Reader)
+	signingPub, signingPriv, _ := ed25519.GenerateKey(rand.Reader)
+	tlsHash := sha256.Sum256([]byte("fake-tls-certificate-der-data-for-testing"))
+
+	withVersion := func(version byte, cert []byte, priv ed25519.PrivateKey) []byte {
+		cert[0] = version
+		copy(cert[len(cert)-64:], ed25519.Sign(priv, cert[:len(cert)-64]))
+		return cert
+	}
+	cert4 := func(version, certType byte) certEntry {
+		return certEntry{4, withVersion(version, buildTestTorCert(certType, 0x01, [32]byte(signingPub), identityPriv), identityPriv)}
+	}
+	cert5 := func(version, certType, keyType byte) certEntry {
+		return certEntry{5, withVersion(version, buildTestTorCertNoExtension(certType, keyType, tlsHash, signingPriv), signingPriv)}
+	}
+	rsa := certEntry{2, []byte("skipped")}
+
+	tests := []struct {
+		name  string
+		certs []certEntry
+		ok    bool
+	}{
+		{"well-formed", []certEntry{rsa, cert4(1, 4), cert5(1, 5, 0x03)}, true},
+		{"type 5 with old key type 01", []certEntry{cert4(1, 4), cert5(1, 5, 0x01)}, true},
+		{"type 5 with key type 02", []certEntry{cert4(1, 4), cert5(1, 5, 0x02)}, false},
+		{"type 4 with unknown version", []certEntry{cert4(2, 4), cert5(1, 5, 0x03)}, false},
+		{"type 5 with unknown version", []certEntry{cert4(1, 4), cert5(2, 5, 0x03)}, false},
+		{"other cert type in type 4 entry", []certEntry{cert4(1, 0x0C), cert5(1, 5, 0x03)}, false},
+		{"other cert type in type 5 entry", []certEntry{cert4(1, 4), cert5(1, 6, 0x03)}, false},
+		{"duplicate type 4", []certEntry{cert4(1, 4), cert5(1, 5, 0x03), cert4(1, 4)}, false},
+		{"duplicate type 5", []certEntry{cert4(1, 4), cert5(1, 5, 0x03), cert5(1, 5, 0x03)}, false},
+		{"duplicate skipped type", []certEntry{rsa, cert4(1, 4), cert5(1, 5, 0x03), rsa}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := validateCerts(buildCertsPayload(tt.certs), tlsHash[:], newTestLogger())
+			if (err == nil) != tt.ok {
+				t.Fatalf("validateCerts: err = %v, want accepted = %v", err, tt.ok)
+			}
+		})
+	}
+}
+
 func equal(a, b []byte) bool {
 	if len(a) != len(b) {
 		return false

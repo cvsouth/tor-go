@@ -8,6 +8,12 @@ on:
 # Declare default permissions as read only for security
 permissions: read-all
 
+# One release at a time, so that two runs cannot pick the same version number
+# and an older commit cannot be released after a newer one.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   release:
     name: Release
@@ -176,6 +182,7 @@ jobs:
 
           # Create release with GitHub CLI and auto-generated release notes
           gh release create ${{ steps.version.outputs.tag_name }} \
+            --target "$GITHUB_SHA" \
             --title "${{ steps.version.outputs.next_version }}" \
             --generate-notes \
             ./release/tor-client-linux-amd64 \

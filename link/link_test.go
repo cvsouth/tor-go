@@ -3,8 +3,11 @@ package link
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
 	"io"
+	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -478,5 +481,109 @@ func TestCircuitIDAllocationUniqueOnSameLink(t *testing.T) {
 		if !l.ClaimCircID(id) {
 			t.Fatalf("ClaimCircID(%08x) failed after release", id)
 		}
+	}
+}
+
+// TestCircIDClaimsAreExclusiveUnderConcurrency has several goroutines compete
+// for the same IDs. Exactly one may win each.
+func TestCircIDClaimsAreExclusiveUnderConcurrency(t *testing.T) {
+	const goroutines, ids = 8, 500
+	l := &Link{}
+	var wins atomic.Int32
+	var wg sync.WaitGroup
+	for range goroutines {
+		wg.Go(func() {
+			for i := range uint32(ids) {
+				if l.ClaimCircID(0x80000000 + i) {
+					wins.Add(1)
+				}
+				l.ReleaseCircID(0x90000000 + i) // unrelated ID
+			}
+		})
+	}
+	wg.Wait()
+	if n := wins.Load(); n != ids {
+		t.Fatalf("%d successful claims for %d IDs", n, ids)
+	}
+}
+
+// TestCellsQueuedAtLinkDeathAreDelivered verifies that cells which arrived just
+// before the link closed are all returned before ReadCell reports the error.
+func TestCellsQueuedAtLinkDeathAreDelivered(t *testing.T) {
+	const cells = 20 // fits in the circuit's queue
+	for range 20 {
+		l, pw := pipeLink(t)
+		cr, err := l.RegisterCircuit(0x80000001)
+		if err != nil {
+			t.Fatalf("RegisterCircuit: %v", err)
+		}
+		l.StartReadLoop()
+		for i := range cells {
+			c := cell.NewFixedCell(0x80000001, cell.CmdRelay)
+			c.Payload()[0] = byte(i)
+			writeCells(pw, c)
+		}
+		_ = pw.Close()
+		<-cr.Done
+
+		for i := range cells {
+			c, err := cr.ReadCell()
+			if err != nil {
+				t.Fatalf("cell %d of %d lost: %v", i, cells, err)
+			}
+			if c.Payload()[0] != byte(i) {
+				t.Fatalf("cell %d: payload[0] = %d", i, c.Payload()[0])
+			}
+		}
+		if _, err := cr.ReadCell(); err == nil {
+			t.Fatal("expected error once the queue is empty")
+		}
+	}
+}
+
+// TestUnregisteredCircuitDeliversNoQueuedCells verifies that cells left over
+// when the circuit itself was closed are not returned.
+func TestUnregisteredCircuitDeliversNoQueuedCells(t *testing.T) {
+	l := &Link{done: make(chan struct{})}
+	cr, err := l.RegisterCircuit(0x80000001)
+	if err != nil {
+		t.Fatalf("RegisterCircuit: %v", err)
+	}
+	for range cap(cr.Cells) {
+		cr.Cells <- cell.NewFixedCell(0x80000001, cell.CmdRelay)
+	}
+	l.UnregisterCircuit(0x80000001)
+	if _, err := cr.ReadCell(); err == nil {
+		t.Fatal("ReadCell returned a cell for an unregistered circuit")
+	}
+}
+
+// TestCloseStopsReadLoopWaitingOnFullQueue verifies that Close ends a read loop
+// that is waiting for space in a circuit's queue nobody reads.
+func TestCloseStopsReadLoopWaitingOnFullQueue(t *testing.T) {
+	l, pw := pipeLink(t)
+	defer func() { _ = pw.Close() }()
+	local, remote := net.Pipe()
+	defer func() { _ = remote.Close() }()
+	l.conn = tls.Client(local, &tls.Config{MinVersion: tls.VersionTLS12})
+
+	cr, err := l.RegisterCircuit(0x80000001)
+	if err != nil {
+		t.Fatalf("RegisterCircuit: %v", err)
+	}
+	l.StartReadLoop()
+	// The pipe is unbuffered, so once the last write returns the read loop holds
+	// a cell that does not fit in the queue.
+	for range cap(cr.Cells) + 1 {
+		writeCells(pw, cell.NewFixedCell(0x80000001, cell.CmdRelay))
+	}
+
+	if err := l.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case <-cr.Done: // closed when the read loop exits
+	case <-time.After(5 * time.Second):
+		t.Fatal("read loop still running after Close")
 	}
 }
