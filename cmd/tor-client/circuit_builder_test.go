@@ -89,6 +89,42 @@ func TestPoolBuilderCircuitCarriesStreams(t *testing.T) {
 	}
 }
 
+// TestPoolBuilderChoosesExitByPort checks that circuits for a port end at an exit
+// that allows it, and the others at one that allows the web ports.
+func TestPoolBuilderChoosesExitByPort(t *testing.T) {
+	pb := &poolBuilder{cb: newLoopbackRelay(t).circuitBuilder()}
+	consensus := *pb.cb.consensus
+	web := consensus.Relays[2]
+	web.ExitPolicy = "accept 80,443"
+	ssh := web
+	ssh.Identity, ssh.ExitPolicy = [20]byte{9}, "accept 22"
+	consensus.Relays = append(slices.Clone(consensus.Relays[:2]), web, ssh)
+	pb.cb.setConsensus(&consensus)
+
+	for range 10 { // the choice is random
+		for port, allowed := range map[uint16][]uint16{0: {80, 443}, 443: {80, 443}, 22: {22}} {
+			circ, closer, allows, err := pb.BuildExit(port)
+			if err != nil {
+				t.Fatalf("BuildExit(%d): %v", port, err)
+			}
+			_ = circ.Destroy()
+			_ = closer.Close()
+			for _, p := range []uint16{22, 80, 443} {
+				if allows(p) != slices.Contains(allowed, p) {
+					t.Fatalf("circuit for port %d: allows(%d) = %v", port, p, allows(p))
+				}
+			}
+		}
+	}
+
+	if !pb.HasExit(22) || pb.HasExit(25) {
+		t.Errorf("HasExit(22) = %v, HasExit(25) = %v; want true and false", pb.HasExit(22), pb.HasExit(25))
+	}
+	if _, _, _, err := pb.BuildExit(25); err == nil {
+		t.Error("built a circuit for a port that no exit allows")
+	}
+}
+
 // loopbackRelay is a relay on 127.0.0.1. It speaks the link protocol and plays
 // every hop of the circuits built through it: it never contacts another relay.
 type loopbackRelay struct {

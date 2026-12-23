@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/cvsouth/tor-go/circpool"
@@ -26,6 +25,7 @@ const (
 const (
 	endReasonMisc          = 1
 	endReasonResolveFailed = 2
+	endReasonRefused       = 3 // the exception: an answer of the destination, so the exit works
 	endReasonExitPolicy    = 4
 	endReasonTimeout       = 7
 	endReasonNoRoute       = 8
@@ -38,9 +38,21 @@ const (
 func (s *Server) openStream(req circpool.Request, target string) (*stream.Stream, byte, error) {
 	start := time.Now()
 	var lastErr error
+	var unresolved []*circuit.Circuit // those whose exits could not resolve the name
+	resolvable := false               // whether another exit could
+	defer func() {
+		for _, circ := range unresolved {
+			if s.Assigner != nil {
+				s.Assigner.Unresolved(req, circ, resolvable)
+			}
+		}
+	}()
 	for len(req.Avoid) < maxAttempts && time.Since(start) < retryWindow {
 		circ, err := s.getCircuit(req)
 		if err != nil {
+			if errors.Is(err, circpool.ErrNoExit) {
+				return nil, 0x02, err // Connection not allowed
+			}
 			if lastErr == nil {
 				return nil, 0x01, fmt.Errorf("get circuit: %w", err) // General failure
 			}
@@ -53,14 +65,18 @@ func (s *Server) openStream(req circpool.Request, target string) (*stream.Stream
 
 		torStream, err := stream.Begin(circ, target)
 		if err == nil {
-			// So it was not the destination's fault that the others failed.
-			for _, failed := range req.Avoid {
-				s.refused(req, failed)
-			}
+			resolvable = true
+			s.opened(req, circ)
 			return torStream, 0x00, nil
 		}
 		req.Avoid = append(req.Avoid, circ)
 		lastErr = err
+		switch reason, _ := endReason(err); reason {
+		case endReasonResolveFailed:
+			unresolved = append(unresolved, circ)
+		case endReasonRefused:
+			resolvable = true
+		}
 		if !s.shouldRetry(req, circ, err) {
 			break
 		}
@@ -100,6 +116,17 @@ func (s *Server) shouldRetry(req circpool.Request, circ *circuit.Circuit, err er
 	return false // the destination's own answer, such as "connection refused"
 }
 
+// opened tells the assigner that a stream was opened on circ, after those in
+// req.Avoid had failed. So that was not the destination's fault.
+func (s *Server) opened(req circpool.Request, circ *circuit.Circuit) {
+	if s.Assigner != nil {
+		s.Assigner.Opened(circ)
+	}
+	for _, failed := range req.Avoid {
+		s.refused(req, failed)
+	}
+}
+
 // refused tells the assigner that the exit of circ is no good for the destination.
 func (s *Server) refused(req circpool.Request, circ *circuit.Circuit) {
 	if s.Assigner != nil {
@@ -108,14 +135,11 @@ func (s *Server) refused(req circpool.Request, circ *circuit.Circuit) {
 }
 
 // endReason returns the reason from the RELAY_END message that made stream.Begin
-// fail with err. The error only has it in its text.
+// fail with err, if there was one.
 func endReason(err error) (reason uint8, ok bool) {
-	_, text, found := strings.Cut(err.Error(), "RELAY_END reason=")
-	if !found {
+	var end *stream.EndError
+	if !errors.As(err, &end) {
 		return 0, false
 	}
-	if _, err := fmt.Sscanf(text, "%d", &reason); err != nil {
-		return 0, false
-	}
-	return reason, true
+	return end.Reason, true
 }

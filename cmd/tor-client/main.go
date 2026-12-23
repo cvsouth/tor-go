@@ -464,19 +464,46 @@ func relayInfoFromConsensus(relay *directory.Relay) *descriptor.RelayInfo {
 	}
 }
 
-// poolBuilder wraps circuitBuilder to implement circpool.CircuitBuilder.
-// It builds circuits with a random exit (target=nil).
+// poolBuilder wraps circuitBuilder to implement circpool.ExitBuilder.
+// It builds circuits with a random exit that allows the port.
 type poolBuilder struct {
 	cb *circuitBuilder
 }
 
 func (pb *poolBuilder) Build() (*circuit.Circuit, io.Closer, error) {
-	built, err := pb.cb.BuildCircuit(nil)
+	circ, link, _, err := pb.BuildExit(0)
+	return circ, link, err
+}
+
+func (pb *poolBuilder) BuildExit(port uint16) (*circuit.Circuit, io.Closer, func(uint16) bool, error) {
+	exits := make(map[*descriptor.RelayInfo]*directory.Relay) // one for each attempt
+	built, err := pb.cb.buildCircuit(buildAttempts, func() (*descriptor.RelayInfo, error) {
+		exit, err := selectExit(pb.cb.currentConsensus(), port)
+		if err != nil {
+			return nil, fmt.Errorf("select exit: %w", err)
+		}
+		info := relayInfoFromConsensus(exit)
+		exits[info] = exit
+		return info, nil
+	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	built.Circuit.StartReadLoop()
-	return built.Circuit, built.LinkCloser, nil
+	return built.Circuit, built.LinkCloser, exits[built.LastHop].AllowsPort, nil
+}
+
+func (pb *poolBuilder) HasExit(port uint16) bool {
+	_, err := selectExit(pb.cb.currentConsensus(), port)
+	return err == nil
+}
+
+// selectExit selects an exit that allows the port, or the web ports if it is 0.
+func selectExit(consensus *directory.Consensus, port uint16) (*directory.Relay, error) {
+	if port == 0 {
+		return pathselect.SelectExit(consensus)
+	}
+	return pathselect.SelectExitForPort(consensus, port)
 }
 
 // circuitBuilder implements onion.CircuitBuilder. It leaves starting the read
@@ -520,13 +547,21 @@ const (
 const defaultSlowAttempt = 3 * time.Second
 
 func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
+	circuits := buildAttempts
+	if target != nil {
+		circuits = buildFailures
+	}
+	return cb.buildCircuit(circuits, func() (*descriptor.RelayInfo, error) { return target, nil })
+}
+
+// buildCircuit is BuildCircuit with a limit on the circuits that guards create, and
+// with a target that is chosen anew for each attempt. chooseTarget is not called
+// concurrently. The LastHop of the circuit is one of the targets it returned.
+func (cb *circuitBuilder) buildCircuit(circuits int, chooseTarget func() (*descriptor.RelayInfo, error)) (*onion.BuiltCircuit, error) {
 	if c := cb.currentConsensus(); !c.ReasonablyLive() {
 		return nil, fmt.Errorf("not building circuits: %w", checkClock(c))
 	}
-	attempts := circuitAttempts{next: true, left: buildAttempts}
-	if target != nil {
-		attempts.left = buildFailures
-	}
+	attempts := circuitAttempts{next: true, left: circuits}
 
 	created := make(chan struct{})
 	results := make(chan attemptResult)
@@ -538,6 +573,10 @@ func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.Bui
 	defer slow.Stop()
 	for {
 		if attempts.start() {
+			target, err := chooseTarget()
+			if err != nil {
+				return nil, err
+			}
 			go cb.attempt(target, created, results, done)
 		}
 		select {
