@@ -149,20 +149,16 @@ func TestCreateRegistersWithLink(t *testing.T) {
 		writeErr <- nil
 	}()
 
-	// Read via the CircuitReceiver's channel (as Create does with linkRecv.Cells).
-	select {
-	case c := <-cr.Cells:
-		if c.Command() != cell.CmdCreated2 {
-			t.Fatalf("got command %d, want CREATED2 (%d)", c.Command(), cell.CmdCreated2)
-		}
-		hlen := binary.BigEndian.Uint16(c.Payload()[0:2])
-		if hlen != 64 {
-			t.Fatalf("HLEN = %d, want 64", hlen)
-		}
-	case <-cr.Done:
-		t.Fatal("circuit receiver closed before CREATED2 arrived")
-	case <-time.After(2 * time.Second):
-		t.Fatal("timeout waiting for CREATED2 via link read loop")
+	// Read via the CircuitReceiver, as Create does. The link may already be closed.
+	c, err := readCellBefore(cr, time.Now().Add(2*time.Second))
+	if err != nil {
+		t.Fatalf("waiting for CREATED2 via link read loop: %v", err)
+	}
+	if c.Command() != cell.CmdCreated2 {
+		t.Fatalf("got command %d, want CREATED2 (%d)", c.Command(), cell.CmdCreated2)
+	}
+	if hlen := binary.BigEndian.Uint16(c.Payload()[0:2]); hlen != 64 {
+		t.Fatalf("HLEN = %d, want 64", hlen)
 	}
 
 	if err := <-writeErr; err != nil {

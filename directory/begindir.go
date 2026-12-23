@@ -58,11 +58,13 @@ func fetchViaBeginDir(circ *circuit.Circuit, urlPath string, maxResponseBytes in
 
 	// urlPath is used verbatim — callers are trusted to provide valid URL paths (no encoding is applied).
 	httpReq := fmt.Sprintf("GET %s HTTP/1.0\r\nHost: tor\r\nAccept-Encoding: identity\r\n\r\n", urlPath)
-	if _, err := s.Write([]byte(httpReq)); err != nil {
-		return nil, fmt.Errorf("write HTTP request: %w", err)
+	var body []byte
+	if _, err = s.Write([]byte(httpReq)); err == nil || errors.Is(err, io.ErrClosedPipe) {
+		// Even if the stream is already over, a response or the reason is waiting to be read.
+		body, err = readHTTPResponse(bufio.NewReader(r), urlPath, maxResponseBytes)
+	} else {
+		err = fmt.Errorf("write HTTP request: %w", err)
 	}
-
-	body, err := readHTTPResponse(bufio.NewReader(r), urlPath, maxResponseBytes)
 	if r.expired.Load() {
 		// A stream closed by the timer can read as a normal end of the response.
 		return nil, fmt.Errorf("%w: %s", errFetchTimeout, urlPath)

@@ -243,6 +243,7 @@ func TestCircuitDeathDuringConcurrentIO(t *testing.T) {
 	}
 }
 
+// One stream that nobody reads must not hold up the others on the circuit.
 func TestReadLoopBackpressure(t *testing.T) {
 	const circID = uint32(0x80000001)
 	circ, kbEncrypt, dbRelay := testDispatchCircuit(circID)
@@ -256,35 +257,24 @@ func TestReadLoopBackpressure(t *testing.T) {
 
 	circ.StartReadLoop()
 
-	// Register a second stream before filling to use as sync marker
+	// Register a second stream before filling the first
 	sr2, err := circ.RegisterStream(2)
 	if err != nil {
 		t.Fatalf("RegisterStream(2): %v", err)
 	}
 
-	// Fill the 64-capacity channel by sending 64 cells
-	for i := 0; i < 64; i++ {
+	// Send as many cells as the relay may send without a stream SENDME
+	const streamWindow = 500
+	for i := 0; i < streamWindow; i++ {
 		c := buildRelayCellFromRelay(circID, RelayData, 1, []byte(fmt.Sprintf("cell-%d", i)), nil, 0, kbEncrypt, dbRelay)
 		reader.ch <- c
 	}
 
-	// Send a cell for stream 2 - it will only be dispatched after all 64
-	// stream-1 cells have been processed by the read loop (sequential dispatch).
-	// The read loop may block trying to send to stream 1's full channel,
-	// so we drain stream 1 first from a goroutine.
+	// Send a cell for stream 2. It is dispatched after all the stream-1 cells.
 	c2 := buildRelayCellFromRelay(circID, RelayData, 2, []byte("stream2"), nil, 0, kbEncrypt, dbRelay)
 	reader.ch <- c2
 
-	// Drain stream 1 to unblock the read loop (it may be blocked on full channel)
-	for i := 0; i < 64; i++ {
-		select {
-		case <-sr.Cells:
-		case <-time.After(2 * time.Second):
-			t.Fatalf("timeout draining stream 1 at cell %d", i)
-		}
-	}
-
-	// Now stream 2 should get its cell - proves read loop wasn't permanently blocked
+	// Stream 2 should get its cell although nobody has read stream 1
 	select {
 	case rc := <-sr2.Cells:
 		if string(rc.Data) != "stream2" {
@@ -292,6 +282,15 @@ func TestReadLoopBackpressure(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timeout waiting for stream 2 cell")
+	}
+
+	// Nothing was dropped for stream 1
+	for i := 0; i < streamWindow; i++ {
+		select {
+		case <-sr.Cells:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timeout draining stream 1 at cell %d", i)
+		}
 	}
 
 	// Clean up

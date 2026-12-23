@@ -99,6 +99,22 @@ func TestParseConsensus(t *testing.T) {
 	})
 }
 
+func TestParseConsensusV2DirAndParams(t *testing.T) {
+	text := strings.Replace(testConsensus, "Valid HSDir", "V2Dir Valid HSDir", 1)
+	text = strings.Replace(text, "\nr ", "\nparams cc_alg=2 bad=x min_paths_for_circs_pct=80 negative=-1\nr ", 1)
+	c, err := ParseConsensus(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Relays[0].Flags.V2Dir || !c.Relays[1].Flags.V2Dir {
+		t.Errorf("V2Dir = %v, %v; want only the second relay to have it", c.Relays[0].Flags.V2Dir, c.Relays[1].Flags.V2Dir)
+	}
+	want := map[string]int64{"cc_alg": 2, "min_paths_for_circs_pct": 80, "negative": -1}
+	if !reflect.DeepEqual(c.Params, want) {
+		t.Errorf("Params = %v, want %v", c.Params, want)
+	}
+}
+
 func checkRelay0(t *testing.T, r1 Relay) {
 	t.Helper()
 	if r1.Nickname != "TestRelay1" {
@@ -212,7 +228,7 @@ func buildSignedConsensus(t *testing.T, numSigners int) (string, []KeyCert) {
 }
 
 // signConsensus signs the given preamble (everything before the signatures).
-func signConsensus(t *testing.T, preamble string, numSigners int) (string, []KeyCert) {
+func signConsensus(t testing.TB, preamble string, numSigners int) (string, []KeyCert) {
 	t.Helper()
 
 	// Collect authority fingerprints
@@ -299,6 +315,22 @@ func TestValidateSignaturesCryptoWrongSig(t *testing.T) {
 	// Now we have at most 4 valid sigs
 	if err := ValidateSignatures(text, certs); err == nil {
 		t.Fatal("expected error with corrupted signature")
+	}
+}
+
+// TestValidateSignaturesOneKeyFiveNames checks that an authority cannot sign for the
+// others: its valid signature counts once, whatever names it is repeated under.
+func TestValidateSignaturesOneKeyFiveNames(t *testing.T) {
+	const item = "directory-signature "
+	text, certs := buildSignedConsensus(t, 5)
+	blocks := strings.Split(text, item)
+	forged := blocks[0]
+	for _, cert := range certs {
+		forged += item + strings.Replace(blocks[1], certs[0].IdentityFingerprint, cert.IdentityFingerprint, 1)
+	}
+	err := ValidateSignatures(forged, certs)
+	if err == nil || !strings.Contains(err.Error(), "has 1 valid") {
+		t.Fatalf("got %v, want an error that counts 1 valid signature", err)
 	}
 }
 

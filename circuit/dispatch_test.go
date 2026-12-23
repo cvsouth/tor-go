@@ -132,8 +132,8 @@ func TestRegisterStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RegisterStream: %v", err)
 	}
-	if cap(sr.Cells) != 64 {
-		t.Fatalf("channel capacity = %d, want 64", cap(sr.Cells))
+	if cap(sr.Cells) < 500 {
+		t.Fatalf("channel capacity = %d, want room for a full stream window (500)", cap(sr.Cells))
 	}
 
 	circ.streamsMu.RLock()
@@ -301,6 +301,7 @@ func TestReadLoopDiscardsUnknownStreamCells(t *testing.T) {
 func TestReadLoopHandlesCircuitLevelCells(t *testing.T) {
 	const circID = uint32(0x80000001)
 	circ, kbEncrypt, dbRelay := testDispatchCircuit(circID)
+	circ.circWindow = initCircWindow - circSendMeWindow // as if 100 DATA cells were sent
 
 	// Circuit-level cell (streamID=0, SENDME)
 	circuitCell := buildRelayCellFromRelay(circID, RelaySendMe, 0, nil, nil, 0, kbEncrypt, dbRelay)
@@ -565,6 +566,7 @@ func TestCircuitLevelSendMeFromReadLoop(t *testing.T) {
 func TestCircuitLevelSendMeWindowIncrement(t *testing.T) {
 	const circID = uint32(0x80000001)
 	circ, kbEncrypt, dbRelay := testDispatchCircuit(circID)
+	circ.circWindow = initCircWindow - circSendMeWindow // as if 100 DATA cells were sent
 
 	// Send a circuit-level SENDME (streamID=0) to the circuit
 	sendmeCell := buildRelayCellFromRelay(circID, RelaySendMe, 0, nil, nil, 0, kbEncrypt, dbRelay)
@@ -586,8 +588,8 @@ func TestCircuitLevelSendMeWindowIncrement(t *testing.T) {
 	circ.streamsMu.RLock()
 	w := circ.circWindow
 	circ.streamsMu.RUnlock()
-	if w != initCircWindow+circSendMeWindow {
-		t.Fatalf("circWindow = %d, want %d", w, initCircWindow+circSendMeWindow)
+	if w != initCircWindow {
+		t.Fatalf("circWindow = %d, want %d", w, initCircWindow)
 	}
 }
 
@@ -758,9 +760,9 @@ func TestReadLoopDropsCellForFullStream(t *testing.T) {
 	const circID = uint32(0x80000001)
 	circ, kbEncrypt, dbRelay := testDispatchCircuit(circID)
 
-	// Build enough relay cells to fill the 64-capacity channel, plus one more
+	// Build enough relay cells to fill the channel, plus one more
 	var cells []cell.Cell
-	for i := 0; i < 66; i++ {
+	for i := 0; i < streamQueueLen+1; i++ {
 		c := buildRelayCellFromRelay(circID, RelayData, 10, []byte("x"), nil, 0, kbEncrypt, dbRelay)
 		cells = append(cells, c)
 	}
