@@ -96,9 +96,9 @@ func TestPoolBuilderChoosesExitByPort(t *testing.T) {
 	pb := &poolBuilder{cb: newLoopbackRelay(t).circuitBuilder()}
 	consensus := *pb.cb.consensus
 	web := consensus.Relays[2]
-	web.ExitPolicy = "accept 80,443"
+	web.ExitPolicy, web.IPv6Policy = "accept 80,443", "accept 443"
 	ssh := web
-	ssh.Identity, ssh.ExitPolicy = [20]byte{9}, "accept 22"
+	ssh.Identity, ssh.ExitPolicy, ssh.IPv6Policy = [20]byte{9}, "accept 22", ""
 	consensus.Relays = append(slices.Clone(consensus.Relays[:2]), web, ssh)
 	pb.cb.setConsensus(&consensus)
 
@@ -113,6 +113,9 @@ func TestPoolBuilderChoosesExitByPort(t *testing.T) {
 			for _, p := range []uint16{22, 80, 443} {
 				if allows(p) != slices.Contains(allowed, p) {
 					t.Fatalf("circuit for port %d: allows(%d) = %v", port, p, allows(p))
+				}
+				if v6 := circ.ExitAllowsIPv6(p); v6 != (allows(443) && p == 443) {
+					t.Fatalf("circuit for port %d: ExitAllowsIPv6(%d) = %v", port, p, v6)
 				}
 			}
 		}

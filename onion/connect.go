@@ -41,6 +41,7 @@ const (
 	// waits 3 times the circuit build timeout that it has learned, plus 1 second.
 	rendezvous2Timeout = 20 * time.Second
 	descriptorTimeout  = 30 * time.Second
+	beginTimeout       = 30 * time.Second // see beginStream
 )
 
 // Limits on one connection. The service writes the list of introduction points,

@@ -86,9 +86,13 @@ func TestApplyMicrodescriptor(t *testing.T) {
 		Family:     []string{"$" + strings.Repeat("A", 40), "$" + strings.Repeat("B", 40)},
 		FamilyIDs:  []string{"ed25519:first", "other:second"},
 		ExitPolicy: "accept 80,443",
+		IPv6Policy: "accept 22",
 	}
 	if !reflect.DeepEqual(relay, want) {
 		t.Errorf("got  %+v\nwant %+v", relay, want)
+	}
+	if relay.AllowsIPv6Port(80) || !relay.AllowsIPv6Port(22) || relay.AllowsPort(22) {
+		t.Error("the policies for IPv4 and IPv6 were mixed up")
 	}
 
 	// A relay that allows no ports has no "p" line.

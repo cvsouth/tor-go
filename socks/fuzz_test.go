@@ -84,7 +84,7 @@ func FuzzHandleConn(f *testing.F) {
 		}
 		requested := string(address[2 : 2+int(address[1])])
 		if onionHost != "" {
-			if !strings.HasPrefix(requested, onionHost) {
+			if !strings.HasPrefix(strings.ToLower(requested), onionHost) {
 				t.Fatalf("asked for onion service %q, request was for %q", onionHost, requested)
 			}
 			return

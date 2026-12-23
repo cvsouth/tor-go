@@ -99,7 +99,7 @@ type fakeNetwork struct {
 	// connect says what exit number n does with a connection to target: a
 	// RELAY_END reason, 0 to accept it, or one of the constants below.
 	connect func(n int, target string) int
-	// resolve returns the body of exit number n's answer to RESOLVE.
+	// resolve returns the body of exit number n's answer to RESOLVE, nil for none.
 	resolve func(n int, name string) []byte
 	// respond, if not nil, replaces the usual response to "GET\n".
 	respond func(e *fakeExit, streamID uint16)
@@ -116,7 +116,10 @@ const (
 	destroyCircuit = -1
 	sendNonsense   = -2 // answer something that is neither yes nor no
 	noAnswer       = -3
+	answerLate     = -4 // accept it, but only after lateAnswer
 )
+
+const lateAnswer = 12 * time.Second
 
 func newFakeNetwork(connect func(n int, target string) int) *fakeNetwork {
 	return &fakeNetwork{connect: connect, ended: make(chan struct{}, 100)}
@@ -147,6 +150,8 @@ func (n *fakeNetwork) receive(e *fakeExit, cmd uint8, streamID uint16, data []by
 		case destroyCircuit:
 			e.Close()
 		case noAnswer:
+		case answerLate:
+			time.AfterFunc(lateAnswer, func() { e.send(circuit.RelayConnected, streamID, nil) })
 		case sendNonsense:
 			e.send(circuit.RelaySendMe, streamID, nil)
 		default:
@@ -155,7 +160,9 @@ func (n *fakeNetwork) receive(e *fakeExit, cmd uint8, streamID uint16, data []by
 	case circuit.RelayResolve:
 		name := string(data[:bytes.IndexByte(data, 0)])
 		n.begins = append(n.begins, begin{e.number, name})
-		e.send(circuit.RelayResolved, streamID, n.resolve(e.number, name))
+		if answer := n.resolve(e.number, name); answer != nil {
+			e.send(circuit.RelayResolved, streamID, answer)
+		}
 	case circuit.RelayData:
 		n.received = append(n.received, data...)
 		if !bytes.HasSuffix(n.received, []byte("GET\n")) {

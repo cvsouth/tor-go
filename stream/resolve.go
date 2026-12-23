@@ -1,11 +1,11 @@
 package stream
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
-	"time"
 
 	"github.com/cvsouth/tor-go/circuit"
 )
@@ -28,6 +28,13 @@ const (
 //
 // The relay can answer what it likes, also with addresses of a local network.
 func Resolve(circ *circuit.Circuit, name string) ([]netip.Addr, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), beginTimeout)
+	defer cancel()
+	return ResolveContext(ctx, circ, name)
+}
+
+// ResolveContext is to Resolve what BeginContext is to Begin.
+func ResolveContext(ctx context.Context, circ *circuit.Circuit, name string) ([]netip.Addr, error) {
 	if strings.ContainsRune(name, 0) {
 		return nil, errors.New("name contains a NUL")
 	}
@@ -40,9 +47,7 @@ func Resolve(circ *circuit.Circuit, name string) ([]netip.Addr, error) {
 	}
 	defer func() { _ = s.Close() }()
 
-	timer := time.NewTimer(beginTimeout)
-	defer timer.Stop()
-	rc, err := s.nextCell(timer.C, circ.LinkSilent())
+	rc, err := s.nextCell(ctx, circ.LinkSilent())
 	if err != nil {
 		return nil, fmt.Errorf("waiting for RESOLVED: %w", err)
 	}

@@ -3,10 +3,13 @@
 package stream
 
 import (
+	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,7 +39,30 @@ type EndError struct {
 }
 
 func (e *EndError) Error() string {
-	return fmt.Sprintf("stream ended early: RELAY_END reason=%d", e.Reason)
+	name := "unknown"
+	if int(e.Reason) < len(endReasonNames) {
+		name = endReasonNames[e.Reason]
+	}
+	return fmt.Sprintf("stream ended early: RELAY_END reason=%d (%s)", e.Reason, name)
+}
+
+// endReasonNames has the names of the reasons in RELAY_END (tor-spec §6.3).
+var endReasonNames = [...]string{
+	0:  "none",
+	1:  "MISC",
+	2:  "RESOLVEFAILED",
+	3:  "CONNECTREFUSED",
+	4:  "EXITPOLICY",
+	5:  "DESTROY",
+	6:  "DONE",
+	7:  "TIMEOUT",
+	8:  "NOROUTE",
+	9:  "HIBERNATING",
+	10: "INTERNAL",
+	11: "RESOURCELIMIT",
+	12: "CONNRESET",
+	13: "TORPROTOCOL",
+	14: "NOTDIRECTORY",
 }
 
 func (e *EndError) Unwrap() error { return io.ErrUnexpectedEOF }
@@ -72,17 +98,49 @@ type Stream struct {
 // The circuit's last relay learns the target. Begin refuses .onion names, which no
 // relay must learn: use onion.ConnectOnionService for those. Other targets go to the
 // relay as they are, also names and addresses of a local network.
+//
+// The relay may use an IPv6 address of a host name if circ.ExitAllowsIPv6 allows it.
 func Begin(circ *circuit.Circuit, target string) (*Stream, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), beginTimeout)
+	defer cancel()
+	return BeginContext(ctx, circ, target)
+}
+
+// BeginContext is Begin, but waits for the answer until ctx is done, instead of for 30
+// seconds. The error wraps ctx.Err() then. Once the stream is open, ctx has no effect.
+func BeginContext(ctx context.Context, circ *circuit.Circuit, target string) (*Stream, error) {
 	if strings.ContainsRune(target, 0) { // the relay would only read up to it
 		return nil, fmt.Errorf("target contains a NUL")
 	}
 	if namesOnionService(target) {
 		return nil, fmt.Errorf("target is a .onion name, which an exit relay must not learn")
 	}
-	// RELAY_BEGIN payload: "host:port\0" + flags(4 bytes, all zero)
-	payload := make([]byte, len(target)+1+4)
-	copy(payload, target)
-	return beginCommon(circ, circuit.RelayBegin, payload)
+	// "host:port\0", then the flags in 4 bytes if any is set
+	payload := append([]byte(target), 0)
+	if flags := beginFlags(circ, target); flags != 0 {
+		payload = binary.BigEndian.AppendUint32(payload, flags)
+	}
+	return beginCommon(ctx, circ, circuit.RelayBegin, payload)
+}
+
+// flagIPv6OK is the flag in RELAY_BEGIN that lets an exit connect to an IPv6 address if
+// the target is a host name. Without it, names that have no other address do not work.
+const flagIPv6OK = 1
+
+// beginFlags returns the flags for RELAY_BEGIN. Every exit sees them, so they are what
+// C Tor sends with its default settings, also if the target is an address.
+func beginFlags(circ *circuit.Circuit, target string) uint32 {
+	colon := strings.LastIndexByte(target, ':')
+	if colon == 0 {
+		return 0 // an onion service, which only gets the port
+	}
+	if circ != nil && circ.ExitAllowsIPv6 != nil {
+		port, err := strconv.ParseUint(target[colon+1:], 10, 16)
+		if err != nil || !circ.ExitAllowsIPv6(uint16(port)) {
+			return 0
+		}
+	}
+	return flagIPv6OK
 }
 
 // namesOnionService reports whether there is a .onion name in target. An exit may stop
@@ -101,16 +159,18 @@ func namesOnionService(target string) bool {
 // BeginDir opens a new directory stream through the circuit.
 // It sends RELAY_BEGIN_DIR (with no payload) and waits for RELAY_CONNECTED.
 func BeginDir(circ *circuit.Circuit) (*Stream, error) {
-	return beginCommon(circ, circuit.RelayBeginDir, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), beginTimeout)
+	defer cancel()
+	return beginCommon(ctx, circ, circuit.RelayBeginDir, nil)
 }
 
-// beginCommon contains the shared logic for Begin and BeginDir.
-func beginCommon(circ *circuit.Circuit, cmd uint8, payload []byte) (*Stream, error) {
+// beginCommon contains the shared logic for BeginContext and BeginDir.
+func beginCommon(ctx context.Context, circ *circuit.Circuit, cmd uint8, payload []byte) (*Stream, error) {
 	s, err := request(circ, cmd, payload)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.waitConnected(); err != nil {
+	if err := s.waitConnected(ctx); err != nil {
 		// Unless the relay has ended the stream itself, this tells it to: it may
 		// still be connecting, and would keep the stream open for nobody.
 		_ = s.Close()
@@ -144,11 +204,8 @@ func request(circ *circuit.Circuit, cmd uint8, payload []byte) (*Stream, error) 
 }
 
 // waitConnected waits for RELAY_CONNECTED (or RELAY_END on failure).
-func (s *Stream) waitConnected() error {
-	timer := time.NewTimer(beginTimeout)
-	defer timer.Stop()
-
-	rc, err := s.nextCell(timer.C, s.Circuit.LinkSilent())
+func (s *Stream) waitConnected(ctx context.Context) error {
+	rc, err := s.nextCell(ctx, s.Circuit.LinkSilent())
 	if err != nil {
 		return fmt.Errorf("waiting for CONNECTED: %w", err)
 	}
@@ -171,10 +228,10 @@ func endReason(rc circuit.RelayCell) uint8 {
 	return rc.Data[0]
 }
 
-// nextCell waits for the stream's next cell, but no longer than until something
-// arrives on timeout or silent is closed. Both can be nil.
-func (s *Stream) nextCell(timeout <-chan time.Time, silent <-chan struct{}) (circuit.RelayCell, error) {
-	rc, err := s.receive(timeout, silent)
+// nextCell waits for the stream's next cell, but no longer than until ctx is done or
+// silent, which can be nil, is closed.
+func (s *Stream) nextCell(ctx context.Context, silent <-chan struct{}) (circuit.RelayCell, error) {
+	rc, err := s.receive(ctx, silent)
 	if err == nil && (rc.Cmd == circuit.RelayEnd || rc.Cmd == circuit.RelayResolved) {
 		// The read loop closes Done right after it queues one of these. Wait for that,
 		// so that the stream counts as ended from here on and Close sends nothing.
@@ -185,7 +242,7 @@ func (s *Stream) nextCell(timeout <-chan time.Time, silent <-chan struct{}) (cir
 
 // receive takes a cell from the queue. Cells that are already queued come first, so
 // that nothing the relay sent before the stream or circuit ended is lost.
-func (s *Stream) receive(timeout <-chan time.Time, silent <-chan struct{}) (circuit.RelayCell, error) {
+func (s *Stream) receive(ctx context.Context, silent <-chan struct{}) (circuit.RelayCell, error) {
 	select {
 	case rc := <-s.recv.Cells:
 		return rc, nil
@@ -206,8 +263,8 @@ func (s *Stream) receive(timeout <-chan time.Time, silent <-chan struct{}) (circ
 		return circuit.RelayCell{}, fmt.Errorf("circuit closed before the stream ended: %w", io.ErrUnexpectedEOF)
 	case <-s.doneCh:
 		return circuit.RelayCell{}, fmt.Errorf("stream closed during read: %w", net.ErrClosed)
-	case <-timeout:
-		return circuit.RelayCell{}, fmt.Errorf("timeout")
+	case <-ctx.Done():
+		return circuit.RelayCell{}, fmt.Errorf("no answer: %w", ctx.Err())
 	case <-silent:
 		return circuit.RelayCell{}, fmt.Errorf("nothing arrives from the guard")
 	}
@@ -373,7 +430,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 	}
 
 	for {
-		rc, err := s.nextCell(nil, nil)
+		rc, err := s.nextCell(context.Background(), nil)
 		if err != nil {
 			return 0, err
 		}
