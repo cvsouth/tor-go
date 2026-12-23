@@ -405,10 +405,11 @@ func (s *Stream) ended() error {
 // writeErr returns the reason why nothing can be written to the stream any more, or
 // err if there is none.
 func (s *Stream) writeErr(err error) error {
-	if s.closed.Load() {
+	ended := s.ended()
+	if s.closed.Load() { // Asked last, as Close sets it before it ends the stream
 		return errStreamClosed
 	}
-	if ended := s.ended(); ended != nil {
+	if ended != nil {
 		return ended
 	}
 	return err

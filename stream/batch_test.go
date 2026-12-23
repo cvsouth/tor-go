@@ -225,73 +225,93 @@ const (
 	echoes       = uploadCells / 4
 )
 
-// echo is the relay's side of a circuit with uploads. It checks the data, acknowledges
-// it, and answers every fourth cell with one of its own. It returns when all streams have
-// ended or the circuit is destroyed.
-func echo(t *testing.T, fc *fakeCirc, streams int) {
-	type sentCells struct {
-		digests [][]byte
-		sendMes int
+// echoRelay is the relay's side of a circuit with uploads. It checks the data, acknowledges
+// it, and answers every fourth cell with one of its own.
+type echoRelay struct {
+	t     *testing.T
+	fc    *fakeCirc
+	flows map[uint16]*echoFlow // by stream; 0 is the whole circuit
+	open  int                  // streams that have not ended
+}
+
+type echoFlow struct {
+	cells, bytes int      // received
+	sent         [][]byte // digests of the DATA cells sent
+	sendMes      int      // received
+}
+
+func (r *echoRelay) flow(id uint16) *echoFlow {
+	if r.flows[id] == nil {
+		r.flows[id] = &echoFlow{}
 	}
-	sent := map[uint16]*sentCells{0: {}} // on each stream, and on the circuit
-	received := map[uint16]int{}         // cells, likewise
-	data := map[uint16]int{}             // bytes
-	for streams > 0 {
-		var m relayMsg
+	return r.flows[id]
+}
+
+// run returns when all streams have ended or the circuit is destroyed.
+func (r *echoRelay) run() {
+	for r.open > 0 {
 		select {
-		case m = <-fc.msgs:
-		case <-fc.destroyed:
+		case m := <-r.fc.msgs:
+			switch m.cmd {
+			case circuit.RelayData:
+				r.data(m)
+			case circuit.RelaySendMe:
+				r.sendMe(m)
+			case circuit.RelayEnd:
+				r.end(m.streamID)
+			}
+		case <-r.fc.destroyed:
 			return
 		case <-time.After(20 * time.Second):
-			t.Error("the client has stopped sending")
+			r.t.Error("the client has stopped sending")
 			return
 		}
-		id := m.streamID
-		switch m.cmd {
-		case circuit.RelayData:
-			for _, b := range m.data {
-				if b != byte(data[id]%251) {
-					t.Errorf("stream %d: wrong data at byte %d", id, data[id])
-					return
-				}
-				data[id]++
-			}
-			received[0]++
-			if received[id]++; received[id]%50 == 0 {
-				fc.send(exit, circuit.RelaySendMe, id, nil)
-			}
-			if received[0]%100 == 0 {
-				fc.send(exit, circuit.RelaySendMe, 0, m.sendMe())
-			}
-			if received[id]%4 != 0 {
-				continue
-			}
-			fc.send(exit, circuit.RelayData, id, []byte("echo"))
-			if sent[id] == nil {
-				sent[id] = &sentCells{}
-			}
-			for _, s := range []*sentCells{sent[id], sent[0]} {
-				s.digests = append(s.digests, fc.digest(exit))
-			}
-		case circuit.RelaySendMe:
-			s, every := sent[id], 50
-			if id == 0 {
-				every = 100
-			}
-			s.sendMes++
-			if cell := s.sendMes * every; cell > len(s.digests) || !bytes.Equal(m.data[3:], s.digests[cell-1]) {
-				t.Errorf("stream %d: SENDME %d is not for cell %d of %d", id, s.sendMes, cell, len(s.digests))
-			}
-		case circuit.RelayEnd:
-			if got := sent[id].sendMes; received[id] != uploadCells || got != echoes/50 {
-				t.Errorf("stream %d: %d cells and %d SENDMEs, want %d and %d", id, received[id], got, uploadCells, echoes/50)
-			}
-			streams--
+	}
+	if f := r.flow(0); f.sendMes != len(f.sent)/100 {
+		r.t.Errorf("%d circuit SENDMEs for %d cells", f.sendMes, len(f.sent))
+	}
+}
+
+func (r *echoRelay) data(m relayMsg) {
+	f, all := r.flow(m.streamID), r.flow(0)
+	for _, b := range m.data {
+		if b != byte(f.bytes%251) {
+			r.t.Errorf("stream %d: wrong data at byte %d", m.streamID, f.bytes)
+			break
 		}
+		f.bytes++
 	}
-	if got, want := sent[0].sendMes, len(sent[0].digests)/100; got != want {
-		t.Errorf("%d circuit SENDMEs, want %d", got, want)
+	f.cells++
+	all.cells++
+	if f.cells%50 == 0 {
+		r.fc.send(exit, circuit.RelaySendMe, m.streamID, nil)
 	}
+	if all.cells%100 == 0 {
+		r.fc.send(exit, circuit.RelaySendMe, 0, m.sendMe())
+	}
+	if f.cells%4 == 0 {
+		r.fc.send(exit, circuit.RelayData, m.streamID, []byte("echo"))
+		digest := r.fc.digest(exit)
+		f.sent, all.sent = append(f.sent, digest), append(all.sent, digest)
+	}
+}
+
+func (r *echoRelay) sendMe(m relayMsg) {
+	f, every := r.flow(m.streamID), 50
+	if m.streamID == 0 {
+		every = 100
+	}
+	f.sendMes++
+	if n := f.sendMes * every; n > len(f.sent) || !bytes.Equal(m.data[3:], f.sent[n-1]) {
+		r.t.Errorf("stream %d: SENDME %d is not for cell %d of %d", m.streamID, f.sendMes, n, len(f.sent))
+	}
+}
+
+func (r *echoRelay) end(id uint16) {
+	if f := r.flow(id); f.cells != uploadCells || f.sendMes != echoes/50 {
+		r.t.Errorf("stream %d: %d cells and %d SENDMEs, want %d and %d", id, f.cells, f.sendMes, uploadCells, echoes/50)
+	}
+	r.open--
 }
 
 // Large and small writes on the streams of several circuits, the SENDMEs for what
@@ -310,7 +330,8 @@ func TestConcurrentWritesStayInOrder(t *testing.T) {
 		for range streams {
 			open = append(open, begin(t, c))
 		}
-		relays.Go(func() { echo(t, fc, streams) })
+		relay := &echoRelay{t: t, fc: fc, flows: map[uint16]*echoFlow{}, open: streams}
+		relays.Go(relay.run)
 		var transfers sync.WaitGroup
 		for j, s := range open {
 			transfers.Go(func() {

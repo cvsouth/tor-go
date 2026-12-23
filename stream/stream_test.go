@@ -704,6 +704,44 @@ func TestStreamReadStreamSendMe(t *testing.T) {
 	}
 }
 
+// TestCloseDoesNotLookLikeTheRelay closes streams while Write asks why it cannot go on.
+// There are many more goroutines than processors, so most of them are interrupted
+// somewhere in the question when their stream is closed.
+func TestCloseDoesNotLookLikeTheRelay(t *testing.T) {
+	circ, _, _ := testStreamCircuit(0x80000001, newChannelCellReader())
+	nothing := errors.New("nothing has ended")
+	var streams []*Stream
+	answers := make(chan error, 200)
+	for id := range uint16(cap(answers)) {
+		recv, err := circ.RegisterStream(id + 1)
+		if err != nil {
+			t.Fatalf("RegisterStream: %v", err)
+		}
+		s := &Stream{ID: id + 1, Circuit: circ, recv: recv, doneCh: make(chan struct{})}
+		streams = append(streams, s)
+		go func() {
+			err := nothing
+			for errors.Is(err, nothing) {
+				err = s.writeErr(nothing)
+			}
+			answers <- err
+		}()
+	}
+	time.Sleep(50 * time.Millisecond)
+	for _, s := range streams {
+		_ = s.Close()
+	}
+	wrong := 0
+	for range streams {
+		if err := <-answers; !errors.Is(err, net.ErrClosed) {
+			wrong++
+		}
+	}
+	if wrong > 0 {
+		t.Errorf("Write blames the relay for %d of %d streams that we closed", wrong, len(streams))
+	}
+}
+
 func TestConcurrentClose(t *testing.T) {
 	// Verify Close is safe to call from multiple goroutines concurrently.
 	const circID = uint32(0x80000001)
