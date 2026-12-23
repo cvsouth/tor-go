@@ -396,9 +396,10 @@ func TestGuardsFollowNewConsensus(t *testing.T) {
 				n.connect(&exit)
 				time.Sleep(time.Minute)
 			}
-			for n.guards.find(first).retryDelay < 10*time.Minute {
-				n.connect(&exit)
+			// End with a failed attempt, so that the next one is not due yet.
+			for id := second; id != first || n.guards.find(first).retryDelay < 10*time.Minute; {
 				time.Sleep(time.Minute)
+				id, _ = n.connect(&exit)
 			}
 			n.works = func([20]byte) bool { return true }
 			n.mustUse(second)
