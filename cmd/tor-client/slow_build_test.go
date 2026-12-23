@@ -134,7 +134,7 @@ func TestFailedAttemptsAreLimited(t *testing.T) {
 	cb := relay.circuitBuilder()
 	cb.slowAttempt = 200 * time.Millisecond
 	failures := make(failureLog, 100)
-	cb.logger = slog.New(slog.NewTextHandler(failures, nil))
+	cb.logger = slog.New(slog.NewTextHandler(failures, &slog.HandlerOptions{Level: slog.LevelDebug})) // repeated ones are no warnings
 	relay.onCell = func(_ int32, c cell.Cell) bool {
 		if c.Command() != cell.CmdRelayEarly {
 			return false

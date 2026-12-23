@@ -612,6 +612,39 @@ func TestGuardsMissingMicrodescriptors(t *testing.T) {
 	})
 }
 
+// TestGuardsSaveFailures verifies that a state file that cannot be written is reported
+// at once and then once a minute, not each time a circuit is built, and that the
+// client goes on trying to write it.
+func TestGuardsSaveFailures(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newGuardNet(t, 300)
+		var log strings.Builder
+		n.guards.Logger = slog.New(slog.NewTextHandler(&log, nil))
+		path := filepath.Join(n.guards.Dir, "guards.json")
+		first, _ := n.connect(&exit)
+		// A directory in place of the file cannot be replaced with a file.
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		n.guards.unsaved = true
+		for range 10 * 60 {
+			n.mustUse(first)
+			time.Sleep(time.Second)
+		}
+		if got := strings.Count(log.String(), "cannot save entry guards"); got != 10 {
+			t.Errorf("%d warnings in 10 minutes, want one a minute:\n%s", got, log.String())
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		n.mustUse(first)
+		checkPrivateFile(t, path)
+	})
+}
+
 // checkPrivateFile checks that only the owner may use the file. Windows has no
 // such file modes.
 func checkPrivateFile(t *testing.T, path string) {
