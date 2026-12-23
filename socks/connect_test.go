@@ -641,6 +641,30 @@ func TestNamesThatDoNotExistMoveNobody(t *testing.T) {
 	}
 }
 
+// TestIPv6AddressNeedsExitThatAllowsIt checks that an exit whose policy refuses IPv6
+// addresses is not asked for one, but still used for names.
+func TestIPv6AddressNeedsExitThatAllowsIt(t *testing.T) {
+	n := newFakeNetwork(acceptAll)
+	built := 0
+	s := &Server{Logger: slog.New(slog.DiscardHandler), GetCirc: func(string) (*circuit.Circuit, error) {
+		circ, _, err := n.Build()
+		built++
+		allowed := built%2 == 0
+		circ.ExitAllowsIPv6 = func(port uint16) bool { return port == 443 && allowed }
+		return circ, err
+	}}
+	for host, want := range map[string]int{"[2001:db8::1]": 2, "a.example": 1, "192.0.2.1": 1} {
+		built = 0
+		target := host + ":443"
+		if _, _, err := s.openStream(context.Background(), circpool.Request{Host: host, Port: 443}, target); err != nil {
+			t.Errorf("%s: %v", host, err)
+		}
+		if exits := n.exits(target); len(exits) != 1 || built != want {
+			t.Errorf("%s: %d exits were asked and %d circuits used, want 1 and %d", host, len(exits), built, want)
+		}
+	}
+}
+
 func TestRetryWithoutAssigner(t *testing.T) {
 	n := newFakeNetwork(func(exit int, _ string) int {
 		if exit == 1 {

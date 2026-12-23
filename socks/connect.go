@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/cvsouth/tor-go/circpool"
@@ -45,6 +46,11 @@ var errAppGone = errors.New("the application has closed the connection")
 func (s *Server) openStream(ctx context.Context, req circpool.Request, target string) (*stream.Stream, byte, error) {
 	var torStream *stream.Stream
 	reply, err := s.tryCircuits(ctx, req, func(ctx context.Context, circ *circuit.Circuit) (err error) {
+		if strings.HasPrefix(req.Host, "[") && circ.ExitAllowsIPv6 != nil && !circ.ExitAllowsIPv6(req.Port) {
+			// The pool chooses exits by their policy for IPv4. C Tor never asks one
+			// that does not allow IPv6 for an IPv6 address.
+			return &stream.EndError{Reason: endReasonExitPolicy}
+		}
 		torStream, err = stream.BeginContext(ctx, circ, target)
 		return err
 	})

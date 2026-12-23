@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -123,24 +124,34 @@ func BeginContext(ctx context.Context, circ *circuit.Circuit, target string) (*S
 	return beginCommon(ctx, circ, circuit.RelayBegin, payload)
 }
 
-// flagIPv6OK is the flag in RELAY_BEGIN that lets an exit connect to an IPv6 address if
-// the target is a host name. Without it, names that have no other address do not work.
-const flagIPv6OK = 1
+// Flags in RELAY_BEGIN (tor-spec, "Opening streams").
+const (
+	// flagIPv6OK lets the exit use an IPv6 address if the target is a host name.
+	// Without it, names that have no other address do not work.
+	flagIPv6OK    = 1
+	flagIPv4NotOK = 2
+)
 
-// beginFlags returns the flags for RELAY_BEGIN. Every exit sees them, so they are what
-// C Tor sends with its default settings, also if the target is an address.
+// beginFlags returns the flags for RELAY_BEGIN. Every exit sees them, so they are the
+// ones that C Tor sends with its default settings.
 func beginFlags(circ *circuit.Circuit, target string) uint32 {
 	colon := strings.LastIndexByte(target, ':')
-	if colon == 0 {
+	if colon <= 0 {
 		return 0 // an onion service, which only gets the port
 	}
-	if circ != nil && circ.ExitAllowsIPv6 != nil {
-		port, err := strconv.ParseUint(target[colon+1:], 10, 16)
-		if err != nil || !circ.ExitAllowsIPv6(uint16(port)) {
-			return 0
-		}
+	addr, err := netip.ParseAddr(strings.Trim(target[:colon], "[]"))
+	if err == nil && addr.Is4() {
+		return 0
 	}
-	return flagIPv6OK
+	var flags uint32
+	if err == nil {
+		flags = flagIPv4NotOK
+	}
+	port, err := strconv.ParseUint(target[colon+1:], 10, 16)
+	if err == nil && (circ == nil || circ.ExitAllowsIPv6 == nil || circ.ExitAllowsIPv6(uint16(port))) {
+		flags |= flagIPv6OK
+	}
+	return flags
 }
 
 // namesOnionService reports whether there is a .onion name in target. An exit may stop

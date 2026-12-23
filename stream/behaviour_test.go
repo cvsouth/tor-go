@@ -468,9 +468,9 @@ func TestBeginMessage(t *testing.T) {
 	}{
 		{"example.com:443", only443, "\x00\x00\x00\x01"},
 		{"example.com:80", only443, ""},
-		{"192.0.2.1:443", only443, "\x00\x00\x00\x01"},
-		{"[2001:db8::1]:443", only443, "\x00\x00\x00\x01"},
-		{"[2001:db8::1]:80", only443, ""},
+		{"192.0.2.1:443", only443, ""},
+		{"[2001:db8::1]:443", only443, "\x00\x00\x00\x03"},
+		{"[2001:db8::1]:80", only443, "\x00\x00\x00\x02"},
 		{"example.com:80", nil, "\x00\x00\x00\x01"}, // as most exits have it
 		{"example.com:65616", func(uint16) bool { return true }, ""},
 		{":80", nil, ""}, // an onion service
