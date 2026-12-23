@@ -148,7 +148,7 @@ func directoryCaches(cb *circuitBuilder, n int) []dirServer {
 			return nil
 		}
 		servers = append(servers, dirServer{name: "cache " + relay.Nickname, oneRequest: true, connect: func() (*circuit.Circuit, io.Closer, error) {
-			built, err := cb.buildOrdinaryCircuit(buildFailures, func(*directory.Consensus) (*directory.Relay, error) {
+			built, _, err := cb.buildOrdinaryCircuit(buildFailures, func(*directory.Consensus) (*directory.Relay, error) {
 				return relay, nil
 			})
 			if err != nil {

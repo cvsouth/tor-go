@@ -464,19 +464,39 @@ func relayInfoFromConsensus(relay *directory.Relay) *descriptor.RelayInfo {
 	}
 }
 
-// poolBuilder wraps circuitBuilder to implement circpool.CircuitBuilder.
-// It builds circuits with a random exit (target=nil).
+// poolBuilder wraps circuitBuilder to implement circpool.ExitBuilder.
+// It builds circuits with a random exit that allows the port.
 type poolBuilder struct {
 	cb *circuitBuilder
 }
 
 func (pb *poolBuilder) Build() (*circuit.Circuit, io.Closer, error) {
-	built, err := pb.cb.buildOrdinaryCircuit(buildAttempts, pathselect.SelectExit)
+	circ, link, _, err := pb.BuildExit(0)
+	return circ, link, err
+}
+
+func (pb *poolBuilder) BuildExit(port uint16) (*circuit.Circuit, io.Closer, func(uint16) bool, error) {
+	built, exit, err := pb.cb.buildOrdinaryCircuit(buildAttempts, func(consensus *directory.Consensus) (*directory.Relay, error) {
+		return selectExit(consensus, port)
+	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	built.Circuit.StartReadLoop()
-	return built.Circuit, built.LinkCloser, nil
+	return built.Circuit, built.LinkCloser, exit.AllowsPort, nil
+}
+
+func (pb *poolBuilder) HasExit(port uint16) bool {
+	_, err := selectExit(pb.cb.currentConsensus(), port)
+	return err == nil
+}
+
+// selectExit selects an exit that allows the port, or the web ports if it is 0.
+func selectExit(consensus *directory.Consensus, port uint16) (*directory.Relay, error) {
+	if port == 0 {
+		return pathselect.SelectExit(consensus)
+	}
+	return pathselect.SelectExitForPort(consensus, port)
 }
 
 // circuitBuilder implements onion.CircuitBuilder. It leaves starting the read
@@ -550,13 +570,25 @@ func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.Bui
 var toTarget = circuitAttempts{left: targetAttempts, beginFailures: buildFailures - 1}
 
 // buildOrdinaryCircuit builds a three-hop circuit that has nothing to do with onion
-// services. chooseLastHop is called for each attempt.
+// services. chooseLastHop is called for each attempt. lastHop is what it returned for
+// the one that succeeded.
 func (cb *circuitBuilder) buildOrdinaryCircuit(
 	circuits int, chooseLastHop func(*directory.Consensus) (*directory.Relay, error),
-) (*onion.BuiltCircuit, error) {
-	return cb.build(circuitAttempts{left: circuits}, func() (*unfinishedCircuit, error) {
-		return cb.beginCircuit(cb.selectOrdinaryPath(chooseLastHop))
+) (built *onion.BuiltCircuit, lastHop *directory.Relay, err error) {
+	var lastHops sync.Map // An attempt may still add to it when build returns
+	built, err = cb.build(circuitAttempts{left: circuits}, func() (*unfinishedCircuit, error) {
+		path, err := cb.selectOrdinaryPath(chooseLastHop)
+		c, err := cb.beginCircuit(path, err)
+		if err == nil {
+			lastHops.Store(c.BuiltCircuit, path[len(path)-1])
+		}
+		return c, err
 	})
+	if err != nil {
+		return nil, nil, err
+	}
+	last, _ := lastHops.Load(built)
+	return built, last.(*directory.Relay), nil
 }
 
 // unfinishedCircuit is a circuit that is still to be extended to the given relays.

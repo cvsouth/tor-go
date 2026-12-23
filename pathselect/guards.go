@@ -177,7 +177,7 @@ func (s *Guards) Failed(identity [20]byte, began time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g := s.find(identity)
-	if g == nil || began.Before(g.failedAt) {
+	if g == nil || !began.After(g.failedAt) { // They can be equal, as some clocks tick coarsely
 		return
 	}
 	now := time.Now()

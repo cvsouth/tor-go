@@ -252,6 +252,29 @@ func TestLinksReplaceDeadLink(t *testing.T) {
 	})
 }
 
+// TestShareCreateFailedAtOnce has everything happen at the same time, as it can with
+// a clock that ticks coarsely, like that of Windows.
+func TestShareCreateFailedAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newLinkNet(t)
+		a, b := n.get(testRelay), n.get(testRelay)
+		a.Created()
+		if b.CreateFailed() {
+			t.Error("failure counts against a relay that creates other circuits")
+		}
+		c := n.get(testRelay)
+		if c.Link != a.Link {
+			t.Fatal("link was replaced although it works")
+		}
+
+		// The relay has created no circuit since this one began.
+		_ = c.CreateFailed()
+		if d := n.get(testRelay); d.Link == a.Link {
+			t.Error("circuit was put on a link that no longer works")
+		}
+	})
+}
+
 func TestShareCreateFailed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newLinkNet(t)

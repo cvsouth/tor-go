@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -145,7 +146,7 @@ func TestFailedAttemptsAreLimited(t *testing.T) {
 		cb.setConsensus(&live)
 		return true
 	}
-	go func() { _, _ = cb.buildOrdinaryCircuit(buildAttempts, pathselect.SelectExit) }()
+	go func() { _, _, _ = cb.buildOrdinaryCircuit(buildAttempts, pathselect.SelectExit) }()
 
 	for range buildFailures {
 		waitFor(t, "the attempts next to the slow one to fail", failures)
@@ -181,6 +182,55 @@ func TestSlowAttemptsAreLimited(t *testing.T) {
 			t.Errorf("more than %d attempts", buildAttempts)
 		case <-time.After(5 * cb.slowAttempt):
 		}
+	}
+}
+
+// TestCircuitHasPolicyOfItsExit checks that each attempt chooses an exit, and that the
+// circuit comes with the policy of its own exit, whichever attempt was the first to
+// succeed.
+func TestCircuitHasPolicyOfItsExit(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		answered bool   // whether the first attempt succeeds, before the others
+		allowed  uint16 // by the exit that the circuit should have
+		refused  uint16
+	}{
+		{"first attempt succeeds", true, 22, 993},
+		{"first attempt gets no answer", false, 993, 22},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			relay := newLoopbackRelay(t)
+			cb := relay.circuitBuilder()
+			cb.slowAttempt = 50 * time.Millisecond
+			withPolicy := func(policy string) *directory.Consensus {
+				c := *cb.currentConsensus()
+				c.Relays = slices.Clone(c.Relays)
+				c.Relays[2].ExitPolicy = policy
+				return &c
+			}
+			first, later := withPolicy("accept 22,80,443"), withPolicy("accept 80,443,993")
+			cb.setConsensus(first)
+			var firstID uint32
+			relay.onCell = func(_ int32, c cell.Cell) bool {
+				if c.Command() != cell.CmdRelayEarly {
+					return false
+				}
+				if firstID == 0 {
+					firstID = c.CircID()
+					cb.setConsensus(later)
+					time.Sleep(10 * cb.slowAttempt) // time for the others to start
+				}
+				return c.CircID() == firstID && !tt.answered
+			}
+			_, link, allows, err := (&poolBuilder{cb: cb}).BuildExit(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = link.Close() }()
+			if !allows(tt.allowed) || allows(tt.refused) {
+				t.Error("the circuit has the policy of another exit")
+			}
+		})
 	}
 }
 
