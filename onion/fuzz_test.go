@@ -2,7 +2,9 @@ package onion
 
 import (
 	"encoding/base64"
+	"os"
 	"testing"
+	"time"
 )
 
 func FuzzParseLinkSpecifiers(f *testing.F) {
@@ -69,6 +71,11 @@ func FuzzParseDescriptorOuter(f *testing.F) {
 		"-----END MESSAGE-----\n" +
 		"signature AAAA\n")
 
+	// A genuine descriptor
+	if raw, err := os.ReadFile("testdata/hsdesc1.txt"); err == nil {
+		f.Add(string(raw))
+	}
+
 	// Empty
 	f.Add("")
 
@@ -76,6 +83,6 @@ func FuzzParseDescriptorOuter(f *testing.F) {
 	f.Add("descriptor-lifetime 999\nrevision-counter 42\n")
 
 	f.Fuzz(func(t *testing.T, text string) {
-		_, _ = ParseDescriptorOuter(text)
+		_, _ = ParseDescriptorOuter(text, [32]byte{}, time.Now())
 	})
 }

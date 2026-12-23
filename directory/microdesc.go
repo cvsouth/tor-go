@@ -3,8 +3,10 @@ package directory
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/cvsouth/tor-go/circuit"
 )
@@ -37,15 +39,59 @@ func ParseMicrodescriptor(text string) (ntorKey [32]byte, ed25519Key [32]byte, h
 	return
 }
 
-// UpdateRelaysWithMicrodescriptors fetches microdescriptors for the given relays
-// via a BEGIN_DIR stream on the provided circuit and updates their ntor keys
-// and Ed25519 identities.
+// applyMicrodescriptor sets the relay's fields that come from its
+// microdescriptor. It returns false if the microdescriptor has no ntor key.
+func (r *Relay) applyMicrodescriptor(text string) bool {
+	ntorKey, ed25519Key, hasNtor, hasEd := ParseMicrodescriptor(text)
+	if !hasNtor {
+		return false
+	}
+	r.NtorOnionKey, r.HasNtorKey = ntorKey, true
+	if hasEd && !r.Flags.NoEdConsensus {
+		r.Ed25519ID, r.HasEd25519 = ed25519Key, true
+	}
+
+	r.ExitPolicy = "reject 1-65535" // what a missing "p" line means
+	for line := range strings.Lines(text) {
+		keyword, args, _ := strings.Cut(strings.TrimSpace(line), " ")
+		switch keyword {
+		case "family":
+			r.Family = parseFamily(args)
+		case "family-ids":
+			r.FamilyIDs = strings.Fields(args)
+		case "p":
+			r.ExitPolicy = args
+		}
+	}
+	return true
+}
+
+// parseFamily returns the relays in a family list that are named by identity. It
+// drops nicknames, which anyone can use.
+func parseFamily(args string) []string {
+	const length = 1 + 40 // "$" and a hex SHA-1, which "=name" or "~name" may follow
+	var family []string
+	for _, member := range strings.Fields(args) {
+		if len(member) >= length && member[0] == '$' {
+			family = append(family, strings.ToUpper(member[:length]))
+		}
+	}
+	return family
+}
+
+// UpdateRelaysWithMicrodescriptors fetches microdescriptors for those of the
+// given relays that have no ntor key yet, via BEGIN_DIR streams on the provided
+// circuit, and updates their ntor keys and Ed25519 identities.
+//
+// It returns nil if the directory supplied any of them at all. A directory can
+// leave out relays it does not want the client to use, so check PathFraction
+// before building circuits and ask another directory if it is too low.
 func UpdateRelaysWithMicrodescriptors(circ *circuit.Circuit, relays []Relay) error {
 	// Build digest → relay index map
 	digestToIdx := make(map[string]int)
 	var digests []string
 	for i, r := range relays {
-		if r.MicrodescDigest == "" {
+		if r.MicrodescDigest == "" || r.HasNtorKey {
 			continue
 		}
 		digest := r.MicrodescDigest
@@ -57,15 +103,19 @@ func UpdateRelaysWithMicrodescriptors(circ *circuit.Circuit, relays []Relay) err
 		return nil
 	}
 
+	deadline := time.Now().Add(fetchTimeout) // for all the batches together
 	populated := 0
-	for i := 0; i < len(digests); i += 92 {
+	for i := 0; i < len(digests) && time.Now().Before(deadline); i += 92 {
 		end := i + 92
 		if end > len(digests) {
 			end = len(digests)
 		}
 		batch := digests[i:end]
 
-		body, err := FetchViaBeginDir(circ, "/tor/micro/d/"+strings.Join(batch, "-"), 50*1024*1024)
+		body, err := fetchViaBeginDir(circ, "/tor/micro/d/"+strings.Join(batch, "-"), 50*1024*1024, deadline)
+		if errors.Is(err, errFetchTimeout) {
+			break
+		}
 		if err != nil {
 			continue
 		}
@@ -82,18 +132,9 @@ func UpdateRelaysWithMicrodescriptors(circ *circuit.Circuit, relays []Relay) err
 				continue
 			}
 
-			ntorKey, ed25519Key, hasNtor, hasEd := ParseMicrodescriptor(entry)
-			if !hasNtor {
-				continue
+			if relays[idx].applyMicrodescriptor(entry) {
+				populated++
 			}
-
-			relays[idx].NtorOnionKey = ntorKey
-			relays[idx].HasNtorKey = true
-			if hasEd {
-				relays[idx].Ed25519ID = ed25519Key
-				relays[idx].HasEd25519 = true
-			}
-			populated++
 		}
 	}
 
@@ -102,6 +143,91 @@ func UpdateRelaysWithMicrodescriptors(circ *circuit.Circuit, relays []Relay) err
 	}
 
 	return nil
+}
+
+// MinPathFraction is the PathFraction a client needs before it builds circuits
+// (path-spec, "We don't build circuits until we have enough directory info").
+const MinPathFraction = 0.6
+
+// PathFraction returns the fraction of bandwidth-weighted paths through the
+// consensus that can be built from the relays whose ntor keys are known. It is
+// the product of the known fractions of guard, middle and exit bandwidth, each
+// counted over the relays that pathselect considers for that position. A relay
+// that turns out not to qualify, such as a guard whose microdescriptor has no
+// Ed25519 identity, is left out, but until then it counts as one that is missing.
+func PathFraction(c *Consensus) float64 {
+	weight := func(position, class string) float64 {
+		if w, ok := c.BandwidthWeights["W"+position+class]; ok {
+			return float64(w)
+		}
+		return 10000
+	}
+	var guards, middles, exits coverage
+	for i := range c.Relays {
+		r := &c.Relays[i]
+		if !r.Flags.Running || !r.Flags.Valid {
+			continue
+		}
+		class := relayClass(r.Flags)
+		if r.mayBeGuard() {
+			guards.add(r, weight("g", class))
+		}
+		if r.Flags.Fast {
+			middles.add(r, weight("m", class))
+		}
+		if r.Flags.Exit && !r.Flags.BadExit && r.AllowsPort(80) && r.AllowsPort(443) {
+			exits.add(r, weight("e", class))
+		}
+	}
+	return guards.fraction() * middles.fraction() * exits.fraction()
+}
+
+// mayBeGuard reports whether the relay is one that pathselect uses as a guard, or
+// could be once its microdescriptor is known.
+func (r *Relay) mayBeGuard() bool {
+	return r.Flags.Guard && r.Flags.Fast && !r.Flags.NoEdConsensus && (r.HasEd25519 || !r.HasNtorKey)
+}
+
+// relayClass returns the letter that bandwidth-weights use for a relay's flags.
+func relayClass(f RelayFlags) string {
+	switch {
+	case f.Guard && f.Exit:
+		return "d"
+	case f.Guard:
+		return "g"
+	case f.Exit:
+		return "e"
+	default:
+		return "m"
+	}
+}
+
+// coverage counts how much of the bandwidth for one path position belongs to
+// relays whose ntor keys are known.
+type coverage struct {
+	knownBandwidth, bandwidth float64
+	knownRelays, relays       float64
+}
+
+func (v *coverage) add(r *Relay, weight float64) {
+	bandwidth := float64(r.Bandwidth) * weight
+	v.bandwidth += bandwidth
+	v.relays++
+	if r.HasNtorKey {
+		v.knownBandwidth += bandwidth
+		v.knownRelays++
+	}
+}
+
+func (v *coverage) fraction() float64 {
+	switch {
+	case v.bandwidth > 0:
+		return v.knownBandwidth / v.bandwidth
+	case v.relays > 0:
+		return v.knownRelays / v.relays // no bandwidth listed: count relays, as the spec says
+	default:
+		return 0
+	}
 }
 
 func splitMicrodescriptors(body string) []string {

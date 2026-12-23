@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"math/rand"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -25,31 +28,46 @@ import (
 var Version = "dev"
 
 func main() {
-	logger, logFile := setupLogging()
+	debugLog := flag.String("debug-log", "", "write a debug log, which includes relay addresses, to `file`")
+	flag.Parse()
+
+	logger, logFile := setupLogging(*debugLog)
 	defer func() { _ = logFile.Close() }()
 
 	fmt.Printf("=== Daphne Tor Client %s ===\n", Version)
 	fmt.Println()
 
 	cache := &directory.Cache{Dir: directory.DefaultCacheDir()}
-	consensus := bootstrap(cache, logger)
+	consensus, err := bootstrap(cache, logger)
+	if err != nil {
+		fmt.Printf("Bootstrap failed: %v\n", err)
+		os.Exit(1)
+	}
 
 	fmt.Println("\nStarting circuit pool...")
 	cb := &circuitBuilder{consensus: consensus, logger: logger}
+	go refreshConsensus(context.Background(), cb, func() (*directory.Consensus, error) {
+		return fetchConsensus(cache, logger)
+	})
 	pool := circpool.NewPool(&poolBuilder{cb: cb}, circpool.PoolConfig{Size: 3})
 	assigner := circpool.NewAssigner(pool)
 
-	runSOCKSProxy(consensus, pool, assigner, cb, logger)
+	runSOCKSProxy(pool, assigner, cb, logger)
 }
 
-func setupLogging() (*slog.Logger, *os.File) {
-	logFile, err := os.OpenFile("tor-debug.log", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+// setupLogging logs to stdout and, if debugLog is not empty, in more detail to
+// that file. The returned file is nil if there is none.
+func setupLogging(debugLog string) (*slog.Logger, *os.File) {
+	stdoutHandler := slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})
+	if debugLog == "" {
+		return slog.New(stdoutHandler), nil
+	}
+	logFile, err := os.OpenFile(debugLog, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to create log file: %v\n", err)
 		os.Exit(1)
 	}
 	fileHandler := slog.NewJSONHandler(logFile, &slog.HandlerOptions{Level: slog.LevelDebug})
-	stdoutHandler := slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})
 	logger := slog.New(&multiHandler{handlers: []slog.Handler{fileHandler, stdoutHandler}})
 	return logger, logFile
 }
@@ -60,17 +78,45 @@ type bootstrapData struct {
 	keyCerts      []directory.KeyCert
 }
 
-// bootstrap loads consensus and key certs from cache, or fetches them from
-// a directory authority over a single bootstrap circuit. It validates, parses,
-// and populates microdescriptors before returning the final consensus.
-func bootstrap(cache *directory.Cache, logger *slog.Logger) *directory.Consensus {
+// bootstrap returns a validated consensus with enough microdescriptors to build
+// circuits. What the cache does not hold is fetched from the directory
+// authorities, over a single bootstrap circuit to each one that is asked.
+func bootstrap(cache *directory.Cache, logger *slog.Logger) (*directory.Consensus, error) {
+	consensus := consensusFromCache(cache, logger)
+	if consensus == nil {
+		return fetchConsensus(cache, logger)
+	}
+	if err := populateMicrodescriptors(consensus, cache, logger); err != nil {
+		return nil, err
+	}
+	return consensus, nil
+}
+
+// fetchConsensus fetches a consensus from the directory authorities, and those
+// of its microdescriptors that are not in the cache.
+func fetchConsensus(cache *directory.Cache, logger *slog.Logger) (*directory.Consensus, error) {
+	consensus, err := fetchFromAuthorities(bootstrapFromAuthority, cache, logger)
+	if err != nil {
+		return nil, err
+	}
+	if err := populateMicrodescriptors(consensus, cache, logger); err != nil {
+		return nil, err
+	}
+	return consensus, nil
+}
+
+// consensusFromCache returns the cached consensus, or nil if there is none or it
+// does not validate.
+func consensusFromCache(cache *directory.Cache, logger *slog.Logger) *directory.Consensus {
 	data := loadFromCache(cache)
 	if data == nil {
-		data = fetchFromAuthorities(logger)
-		cacheBootstrapData(data, cache, logger)
+		return nil
 	}
-	consensus := validateAndParseConsensus(data.consensusText, data.keyCerts, cache, logger)
-	populateMicrodescriptors(consensus, cache, logger)
+	consensus, err := validateAndParseConsensus(data.consensusText, data.keyCerts, cache, logger)
+	if err != nil {
+		fmt.Printf("  Not using the cached consensus: %v\n", err)
+		return nil
+	}
 	return consensus
 }
 
@@ -86,24 +132,31 @@ func loadFromCache(cache *directory.Cache) *bootstrapData {
 	return &bootstrapData{consensusText: consensusText, keyCerts: keyCerts}
 }
 
-// fetchFromAuthorities tries each directory authority in shuffled order,
-// fetching consensus and key certs over a single bootstrap circuit per attempt.
+// fetchFromAuthorities asks each directory authority in shuffled order, using
+// fetch, until one supplies a consensus and key certs that validate.
 // Shuffling avoids always hitting the same authority first, distributing load
 // and reducing predictability for network observers.
-func fetchFromAuthorities(logger *slog.Logger) *bootstrapData {
+func fetchFromAuthorities(
+	fetch func(*directory.DirAuthority, *slog.Logger) (*bootstrapData, error),
+	cache *directory.Cache, logger *slog.Logger,
+) (*directory.Consensus, error) {
 	fmt.Println("Fetching consensus from directory authorities...")
 	auths := shuffleAuthorities()
 	for i := range auths {
-		data, err := bootstrapFromAuthority(&auths[i], logger)
+		data, err := fetch(&auths[i], logger)
 		if err != nil {
 			logger.Warn("bootstrap from authority failed", "authority", auths[i].Nickname, "error", err)
 			continue
 		}
-		return data
+		consensus, err := validateAndParseConsensus(data.consensusText, data.keyCerts, cache, logger)
+		if err != nil {
+			logger.Warn("authority sent an unusable consensus", "authority", auths[i].Nickname, "error", err)
+			continue
+		}
+		cacheBootstrapData(data, cache, logger)
+		return consensus, nil
 	}
-	fmt.Println("  Failed to fetch consensus from any authority")
-	os.Exit(1)
-	return nil
+	return nil, errors.New("no directory authority supplied a valid consensus")
 }
 
 // shuffleAuthorities returns a shuffled copy of DirAuthorities to distribute
@@ -157,33 +210,36 @@ func cacheBootstrapData(data *bootstrapData, cache *directory.Cache, logger *slo
 	}
 }
 
-func validateAndParseConsensus(text string, keyCerts []directory.KeyCert, cache *directory.Cache, logger *slog.Logger) *directory.Consensus {
+// validateAndParseConsensus checks and parses a consensus, and caches it if it
+// is valid.
+func validateAndParseConsensus(text string, keyCerts []directory.KeyCert, cache *directory.Cache, logger *slog.Logger) (*directory.Consensus, error) {
 	if err := directory.ValidateSignatures(text, keyCerts); err != nil {
-		fmt.Printf("  Signature validation failed: %v\n", err)
-		os.Exit(1)
+		return nil, fmt.Errorf("validate signatures: %w", err)
 	}
 	fmt.Println("  Consensus cryptographically verified (≥5 RSA signatures)")
 
 	consensus, err := directory.ParseConsensus(text)
 	if err != nil {
-		fmt.Printf("  Parse failed: %v\n", err)
-		os.Exit(1)
+		return nil, fmt.Errorf("parse consensus: %w", err)
 	}
 	fmt.Printf("  Parsed: %d relays, valid until %s\n", len(consensus.Relays), consensus.ValidUntil.Format(time.RFC3339))
 
 	if err := directory.ValidateFreshness(consensus); err != nil {
-		fmt.Printf("  Consensus validation failed: %v\n", err)
-		os.Exit(1)
+		return nil, fmt.Errorf("validate freshness: %w", err)
 	}
 	if err := cache.SaveConsensus(text, consensus.FreshUntil, consensus.ValidUntil); err != nil {
 		logger.Warn("failed to cache consensus", "error", err)
 	}
-	return consensus
+	return consensus, nil
 }
 
-func populateMicrodescriptors(consensus *directory.Consensus, cache *directory.Cache, logger *slog.Logger) {
+// populateMicrodescriptors reduces the consensus to its useful relays and fills
+// in their microdescriptors from the cache and the authorities. It returns an
+// error if too few are available to build circuits safely.
+func populateMicrodescriptors(consensus *directory.Consensus, cache *directory.Cache, logger *slog.Logger) error {
 	fmt.Println("Fetching microdescriptors...")
 	usefulRelays := filterUsefulRelays(consensus.Relays)
+	consensus.Relays = usefulRelays
 	fmt.Printf("  %d relays with useful flags\n", len(usefulRelays))
 
 	cachedCount := cache.LoadMicrodescriptors(usefulRelays)
@@ -191,7 +247,7 @@ func populateMicrodescriptors(consensus *directory.Consensus, cache *directory.C
 		fmt.Printf("  Loaded %d relays from microdescriptor cache\n", cachedCount)
 	}
 
-	fetchMissingMicrodescriptors(usefulRelays, logger)
+	err := fetchMissingMicrodescriptors(fetchMicrodescFromAuthority, consensus, logger)
 
 	ntorCount := countNtorKeys(usefulRelays)
 	fmt.Printf("  %d relays with ntor keys\n", ntorCount)
@@ -199,7 +255,7 @@ func populateMicrodescriptors(consensus *directory.Consensus, cache *directory.C
 	if err := cache.SaveMicrodescriptors(usefulRelays); err != nil {
 		logger.Warn("failed to cache microdescriptors", "error", err)
 	}
-	consensus.Relays = usefulRelays
+	return err
 }
 
 // filterUsefulRelays returns relays with Running+Valid and at least one useful flag.
@@ -213,21 +269,34 @@ func filterUsefulRelays(relays []directory.Relay) []directory.Relay {
 	return useful
 }
 
-func fetchMissingMicrodescriptors(relays []directory.Relay, logger *slog.Logger) {
-	needFetch := countMissingNtorKeys(relays)
-	if needFetch == 0 {
-		return
-	}
-	fmt.Printf("  Fetching microdescriptors for %d relays...\n", needFetch)
-	auths := shuffleAuthorities()
-	for i := range auths {
-		if err := fetchMicrodescFromAuthority(&auths[i], relays, logger); err != nil {
-			logger.Warn("microdesc fetch from authority failed", "authority", auths[i].Nickname, "error", err)
-			continue
+// fetchMissingMicrodescriptors asks directory authorities in shuffled order,
+// using fetch, for the microdescriptors the consensus still lacks. One authority
+// is enough if it leaves the client able to build most paths. Otherwise the next
+// is asked, so that no single authority can choose which relays the client uses.
+func fetchMissingMicrodescriptors(
+	fetch func(*directory.DirAuthority, []directory.Relay, *slog.Logger) error,
+	consensus *directory.Consensus, logger *slog.Logger,
+) error {
+	needFetch := countMissingNtorKeys(consensus.Relays)
+	if needFetch > 0 {
+		fmt.Printf("  Fetching microdescriptors for %d relays...\n", needFetch)
+		auths := shuffleAuthorities()
+		for i := range auths {
+			if err := fetch(&auths[i], consensus.Relays, logger); err != nil {
+				logger.Warn("microdesc fetch from authority failed", "authority", auths[i].Nickname, "error", err)
+				continue
+			}
+			if directory.PathFraction(consensus) >= directory.MinPathFraction {
+				return nil
+			}
+			logger.Warn("authority sent too few microdescriptors", "authority", auths[i].Nickname,
+				"still_missing", countMissingNtorKeys(consensus.Relays))
 		}
-		return
 	}
-	fmt.Println("  Failed to fetch microdescriptors from any authority")
+	if fraction := directory.PathFraction(consensus); fraction < directory.MinPathFraction {
+		return fmt.Errorf("have the microdescriptors for %.0f%% of paths, need %.0f%%", fraction*100, directory.MinPathFraction*100)
+	}
+	return nil
 }
 
 // countMissingNtorKeys returns the number of relays without an ntor key.
@@ -266,7 +335,7 @@ func countNtorKeys(relays []directory.Relay) int {
 	return count
 }
 
-func runSOCKSProxy(consensus *directory.Consensus, pool *circpool.Pool, assigner *circpool.Assigner, cb *circuitBuilder, logger *slog.Logger) {
+func runSOCKSProxy(pool *circpool.Pool, assigner *circpool.Assigner, cb *circuitBuilder, logger *slog.Logger) {
 	socksAddr := "127.0.0.1:9050"
 	fmt.Printf("\nStarting SOCKS5 proxy on %s...\n", socksAddr)
 
@@ -277,7 +346,7 @@ func runSOCKSProxy(consensus *directory.Consensus, pool *circpool.Pool, assigner
 			return assigner.AssignCircuit(target)
 		},
 		OnionHandler: func(onionAddr string, port uint16) (io.ReadWriteCloser, error) {
-			return onion.ConnectOnionService(onionAddr, port, consensus, cb, logger)
+			return onion.ConnectOnionService(onionAddr, port, cb.currentConsensus(), cb, logger)
 		},
 	}
 
@@ -317,16 +386,34 @@ func (pb *poolBuilder) Build() (*circuit.Circuit, io.Closer, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	built.Circuit.StartReadLoop()
 	return built.Circuit, built.LinkCloser, nil
 }
 
-// circuitBuilder implements onion.CircuitBuilder.
+// circuitBuilder implements onion.CircuitBuilder. It leaves starting the read
+// loop to the caller, as that interface requires.
 type circuitBuilder struct {
-	consensus *directory.Consensus
-	logger    *slog.Logger
+	consensusMu sync.RWMutex
+	consensus   *directory.Consensus // replaced by refreshConsensus, so read it with currentConsensus
+	logger      *slog.Logger
+}
+
+func (cb *circuitBuilder) currentConsensus() *directory.Consensus {
+	cb.consensusMu.RLock()
+	defer cb.consensusMu.RUnlock()
+	return cb.consensus
+}
+
+func (cb *circuitBuilder) setConsensus(consensus *directory.Consensus) {
+	cb.consensusMu.Lock()
+	defer cb.consensusMu.Unlock()
+	cb.consensus = consensus
 }
 
 func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
+	if validUntil := cb.currentConsensus().ValidUntil; time.Since(validUntil) > maxConsensusExpired {
+		return nil, fmt.Errorf("not building circuits from a consensus that expired at %s", validUntil.Format(time.RFC3339))
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		built, err := cb.tryBuildCircuit(target)
 		if err != nil {
@@ -339,41 +426,14 @@ func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.Bui
 }
 
 func (cb *circuitBuilder) tryBuildCircuit(target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
-	// Select path. If target is provided, use it as the last hop.
-	var lastHopRelay *directory.Relay
-	var guard, middle *directory.Relay
-
-	if target != nil {
-		// Find a relay in the consensus matching the target, or create a synthetic one.
-		// For intro/rend points, we extend to them using their RelayInfo directly.
-		// We still need guard and middle from path selection.
-		// Use a dummy exit for path selection constraints, then replace it.
-		exit, err := pathselect.SelectExit(cb.consensus)
-		if err != nil {
-			return nil, fmt.Errorf("select exit for path: %w", err)
-		}
-		g, err := pathselect.SelectGuard(cb.consensus, exit)
-		if err != nil {
-			return nil, fmt.Errorf("select guard: %w", err)
-		}
-		m, err := pathselect.SelectMiddle(cb.consensus, g, exit)
-		if err != nil {
-			return nil, fmt.Errorf("select middle: %w", err)
-		}
-		guard = g
-		middle = m
-	} else {
-		path, err := pathselect.SelectPath(cb.consensus)
-		if err != nil {
-			return nil, fmt.Errorf("select path: %w", err)
-		}
-		guard = &path.Guard
-		middle = &path.Middle
-		lastHopRelay = &path.Exit
+	path, err := selectPath(cb.currentConsensus(), target)
+	if err != nil {
+		return nil, fmt.Errorf("select path: %w", err)
 	}
+	guard, middle := &path.Guard, &path.Middle
 
-	// Connect to guard.
-	l, err := link.Handshake(fmt.Sprintf("%s:%d", guard.Address, guard.ORPort), cb.logger)
+	// Connect to guard, and make sure that it is the guard.
+	l, err := link.HandshakeWithPinning(fmt.Sprintf("%s:%d", guard.Address, guard.ORPort), guard.Ed25519ID[:], cb.logger)
 	if err != nil {
 		return nil, fmt.Errorf("guard handshake: %w", err)
 	}
@@ -399,14 +459,13 @@ func (cb *circuitBuilder) tryBuildCircuit(target *descriptor.RelayInfo) (*onion.
 	if target != nil {
 		lastHopInfo = target
 	} else {
-		lastHopInfo = relayInfoFromConsensus(lastHopRelay)
+		lastHopInfo = relayInfoFromConsensus(&path.Exit)
 	}
 	if err := c.Extend(lastHopInfo, cb.logger); err != nil {
 		_ = l.Close()
 		return nil, fmt.Errorf("extend to last hop: %w", err)
 	}
 
-	c.StartReadLoop()
 	cb.logger.Info("onion circuit built", "circID", fmt.Sprintf("0x%08x", c.ID))
 
 	return &onion.BuiltCircuit{
@@ -414,6 +473,34 @@ func (cb *circuitBuilder) tryBuildCircuit(target *descriptor.RelayInfo) (*onion.
 		LinkCloser: l,
 		LastHop:    lastHopInfo,
 	}, nil
+}
+
+// selectPath selects a path that ends at the target, or at a random exit if the
+// target is nil.
+func selectPath(consensus *directory.Consensus, target *descriptor.RelayInfo) (*pathselect.Path, error) {
+	if target == nil {
+		return pathselect.SelectPath(consensus)
+	}
+
+	// Introduction points come from the onion service, so the consensus may not
+	// list the target. What the service says about it is all we have then.
+	lastHop := &directory.Relay{Identity: target.NodeID, Address: target.Address}
+	for i := range consensus.Relays {
+		if consensus.Relays[i].Identity == target.NodeID {
+			lastHop = &consensus.Relays[i]
+			break
+		}
+	}
+
+	guard, err := pathselect.SelectGuard(consensus, lastHop)
+	if err != nil {
+		return nil, fmt.Errorf("select guard: %w", err)
+	}
+	middle, err := pathselect.SelectMiddle(consensus, guard, lastHop)
+	if err != nil {
+		return nil, fmt.Errorf("select middle: %w", err)
+	}
+	return &pathselect.Path{Guard: *guard, Middle: *middle, Exit: *lastHop}, nil
 }
 
 // multiHandler fans out slog records to multiple handlers.

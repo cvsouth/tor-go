@@ -353,6 +353,8 @@ func parseFlags(relay *Relay, line string) {
 			relay.Flags.Guard = true
 		case "HSDir":
 			relay.Flags.HSDir = true
+		case "NoEdConsensus":
+			relay.Flags.NoEdConsensus = true
 		case "Running":
 			relay.Flags.Running = true
 		case "Stable":
