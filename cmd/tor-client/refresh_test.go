@@ -1,0 +1,158 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/cvsouth/tor-go/directory"
+)
+
+// hourlyConsensus returns a consensus with the usual lifetimes: fresh for an
+// hour and valid for three.
+func hourlyConsensus(validAfter time.Time) *directory.Consensus {
+	return &directory.Consensus{
+		ValidAfter: validAfter,
+		FreshUntil: validAfter.Add(time.Hour),
+		ValidUntil: validAfter.Add(3 * time.Hour),
+	}
+}
+
+// latestConsensus returns the consensus that authorities serve at the moment.
+func latestConsensus() *directory.Consensus {
+	return hourlyConsensus(time.Now().Truncate(time.Hour))
+}
+
+// refuses reports whether the builder refuses to build circuits because of the
+// age of its consensus. The test consensuses have no relays, so if it does not
+// refuse, it fails later on.
+func refuses(cb *circuitBuilder) bool {
+	_, err := cb.BuildCircuit(nil)
+	return strings.Contains(err.Error(), "expired")
+}
+
+// inRefreshTest runs test with a fake clock and a circuit builder that has the
+// latest consensus and is kept up to date with fetch.
+func inRefreshTest(t *testing.T, fetch func() (*directory.Consensus, error), test func(t *testing.T, cb *circuitBuilder)) {
+	synctest.Test(t, func(t *testing.T) {
+		cb := &circuitBuilder{consensus: latestConsensus(), logger: testLogger()}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			refreshConsensus(ctx, cb, fetch)
+		}()
+		test(t, cb)
+		cancel()
+		<-done
+	})
+}
+
+// TestRefreshTime uses the example in dir-spec: a consensus valid from 1:00,
+// fresh until 2:00 and expiring at 4:00 is replaced between 2:45 and 3:50.
+func TestRefreshTime(t *testing.T) {
+	day := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	consensus := hourlyConsensus(day.Add(1 * time.Hour))
+	earliest := day.Add(2*time.Hour + 45*time.Minute)
+	latest := day.Add(3*time.Hour + 50*time.Minute + 38*time.Second) // 7/8 of 75 minutes is 65:37.5
+	first, last := latest, earliest
+	for range 2000 {
+		got := refreshTime(consensus)
+		if got.Before(earliest) || got.After(latest) {
+			t.Fatalf("refresh at %s, want %s to %s", got, earliest, latest)
+		}
+		if got.Before(first) {
+			first = got
+		}
+		if got.After(last) {
+			last = got
+		}
+	}
+	if spread := last.Sub(first); spread < time.Hour {
+		t.Fatalf("2000 refresh times are only spread over %s", spread)
+	}
+}
+
+// TestRefreshConsensus verifies that a client left running always has a valid
+// consensus and does not ask for one more often than needed.
+func TestRefreshConsensus(t *testing.T) {
+	const hours = 7 * 24
+	fetches := 0
+	fetch := func() (*directory.Consensus, error) {
+		fetches++
+		return latestConsensus(), nil
+	}
+	inRefreshTest(t, fetch, func(t *testing.T, cb *circuitBuilder) {
+		for range hours * 60 {
+			time.Sleep(time.Minute)
+			if validUntil := cb.currentConsensus().ValidUntil; time.Now().After(validUntil) {
+				t.Fatalf("at %s the client uses a consensus that expired at %s", time.Now(), validUntil)
+			}
+		}
+		if refuses(cb) {
+			t.Fatal("refuses to build circuits")
+		}
+	})
+	// Each consensus is replaced 1:45 to 2:51 after it became valid.
+	if fetches < hours/3 || fetches > hours {
+		t.Fatalf("fetched %d consensuses in %d hours", fetches, hours)
+	}
+}
+
+// TestRefreshConsensusFailures verifies that a client that cannot refresh keeps
+// its consensus until it is too old, backs off, and recovers.
+func TestRefreshConsensusFailures(t *testing.T) {
+	start := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC) // of the clock in a synctest bubble
+	failures := map[string]func() (*directory.Consensus, error){
+		"unreachable":   func() (*directory.Consensus, error) { return nil, errors.New("unreachable") },
+		"old consensus": func() (*directory.Consensus, error) { return hourlyConsensus(start), nil },
+	}
+	for name, fail := range failures {
+		t.Run(name, func(t *testing.T) {
+			var attempts []time.Time
+			var fixed atomic.Bool
+			fetch := func() (*directory.Consensus, error) {
+				attempts = append(attempts, time.Now())
+				if fixed.Load() {
+					return latestConsensus(), nil
+				}
+				return fail()
+			}
+			inRefreshTest(t, fetch, func(t *testing.T, cb *circuitBuilder) {
+				first := cb.currentConsensus()
+
+				time.Sleep(time.Until(first.ValidUntil.Add(maxConsensusExpired)))
+				if cb.currentConsensus() != first {
+					t.Fatal("the consensus was replaced")
+				}
+				if refuses(cb) {
+					t.Fatal("refuses a consensus that expired 24 hours ago")
+				}
+				time.Sleep(time.Second)
+				if !refuses(cb) {
+					t.Fatal("builds circuits from a consensus that expired more than 24 hours ago")
+				}
+
+				fixed.Store(true)
+				time.Sleep(maxRefreshRetry)
+				if refuses(cb) {
+					t.Error("still refuses to build circuits after a refresh")
+				}
+			})
+
+			for i, attempt := range attempts[1:] {
+				if wait := attempt.Sub(attempts[i]); wait < minRefreshRetry || wait > maxRefreshRetry {
+					t.Errorf("attempt %d came %s after the one before", i+2, wait)
+				}
+			}
+			// They go on for about 24 hours. Without a growing wait there would be over 1000.
+			if n := len(attempts); n < 24 || n > 200 {
+				t.Errorf("%d attempts", n)
+			}
+		})
+	}
+}
