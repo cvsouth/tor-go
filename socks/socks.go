@@ -1,8 +1,9 @@
 // Package socks implements a SOCKS5 proxy that sends connections through Tor. The
 // example is a complete program that uses one.
 //
-// The only command is CONNECT. There is no authentication: with an Assigner, usernames
-// and passwords choose which connections may share a circuit.
+// The commands are CONNECT and RESOLVE, Tor's extension that looks up a name. There is
+// no authentication: with an Assigner, usernames and passwords choose which connections
+// may share a circuit.
 package socks
 
 import (
