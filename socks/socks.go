@@ -178,8 +178,8 @@ func relay(conn net.Conn, remote io.ReadWriteCloser) {
 	fromRemote := &stickyReader{r: remote}
 	_, _ = io.Copy(conn, fromRemote)
 	// If that stopped because the application is gone, an upload may still be
-	// on its way. Keep reading, because Stream.Write needs the SENDMEs that
-	// only Read takes in, until the goroutine above has sent it all.
+	// on its way. Keep reading, and so keep the stream open, until the goroutine
+	// above has sent it all.
 	_, _ = io.Copy(io.Discard, fromRemote)
 	closeRemote()
 
