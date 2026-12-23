@@ -105,3 +105,11 @@ func TestVersionsCellSpecialFormat(t *testing.T) {
 		t.Fatalf("versions mismatch: %v", versions)
 	}
 }
+
+func TestReadVersionsCellRejectsOddLength(t *testing.T) {
+	c := append(NewVersionsCell([]uint16{4, 5}), 0)
+	c[4]++ // payload length 5
+	if _, err := NewReader(bufio.NewReader(bytes.NewReader(c))).ReadVersionsCell(); err == nil {
+		t.Fatal("expected error for VERSIONS cell with an odd payload length")
+	}
+}
