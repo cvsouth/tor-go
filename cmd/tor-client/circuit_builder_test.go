@@ -24,6 +24,7 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -104,6 +105,11 @@ type loopbackRelay struct {
 	// manyRequests makes it take more than one directory request on a circuit, as
 	// authorities do and directory caches do not.
 	manyRequests bool
+
+	conns atomic.Int32 // connections accepted so far
+	// onCell, if set, is called for each cell before it is handled, with the number
+	// of its connection. It can block, and returns whether to ignore the cell.
+	onCell func(conn int32, c cell.Cell) bool
 }
 
 func newLoopbackRelay(t *testing.T) *loopbackRelay {
@@ -205,8 +211,9 @@ func (r *loopbackRelay) circuitBuilder() *circuitBuilder {
 	}}}
 }
 
-// serve handles one connection carrying one circuit until the client closes it.
+// serve handles one connection until the client closes it.
 func (r *loopbackRelay) serve(tcp net.Conn) error {
+	connNum := r.conns.Add(1)
 	conn := tls.Server(tcp, &tls.Config{Certificates: []tls.Certificate{r.tlsCert}, MinVersion: tls.VersionTLS12})
 	in, out := cell.NewReader(bufio.NewReader(conn)), cell.NewWriter(conn)
 	if _, err := in.ReadVersionsCell(); err != nil {
@@ -225,22 +232,31 @@ func (r *loopbackRelay) serve(tcp net.Conn) error {
 		}
 	}
 
-	var hops []relayHop
+	circuits := make(map[uint32][]relayHop)
 	for {
 		c, err := in.ReadCell()
 		if err != nil {
 			return nil // the client closed the link
 		}
+		if r.onCell != nil && r.onCell(connNum, c) {
+			continue
+		}
+		id := c.CircID()
 		switch c.Command() {
-		case cell.CmdNetInfo, cell.CmdDestroy:
+		case cell.CmdNetInfo:
+		case cell.CmdDestroy:
+			delete(circuits, id)
 		case cell.CmdCreate2:
 			reply, hop := r.ntorReply(c.Payload()[4:88])
-			created := cell.NewFixedCell(c.CircID(), cell.CmdCreated2)
+			created := cell.NewFixedCell(id, cell.CmdCreated2)
 			copy(created.Payload(), reply)
-			hops = append(hops, hop)
+			circuits[id] = append(circuits[id], hop)
 			_ = out.WriteCell(created)
 		case cell.CmdRelay, cell.CmdRelayEarly:
-			reply, hop, err := r.answer(hops, c)
+			if circuits[id] == nil {
+				continue // sent before the client's DESTROY, or just after
+			}
+			reply, hop, err := r.answer(circuits[id], c)
 			if err != nil {
 				return err
 			}
@@ -248,7 +264,7 @@ func (r *loopbackRelay) serve(tcp net.Conn) error {
 				_ = out.WriteCell(reply)
 			}
 			if hop != nil {
-				hops = append(hops, *hop)
+				circuits[id] = append(circuits[id], *hop)
 			}
 		default:
 			return fmt.Errorf("unexpected cell command %d", c.Command())

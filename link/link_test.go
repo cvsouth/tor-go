@@ -50,8 +50,8 @@ func TestLinkRegisterCircuit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RegisterCircuit: %v", err)
 	}
-	if cap(cr.Cells) != 32 {
-		t.Fatalf("channel capacity = %d, want 32", cap(cr.Cells))
+	if cap(cr.Cells) != circuitQueueLen {
+		t.Fatalf("channel capacity = %d, want %d", cap(cr.Cells), circuitQueueLen)
 	}
 
 	l.circuitsMu.RLock()
@@ -558,13 +558,12 @@ func TestUnregisteredCircuitDeliversNoQueuedCells(t *testing.T) {
 	}
 }
 
-// TestCloseStopsReadLoopWaitingOnFullQueue verifies that Close ends a read loop
-// that is waiting for space in a circuit's queue nobody reads.
-func TestCloseStopsReadLoopWaitingOnFullQueue(t *testing.T) {
-	l, pw := pipeLink(t)
-	defer func() { _ = pw.Close() }()
+// TestCloseStopsReadLoopWithFullQueue verifies that Close ends the read loop, and
+// with it the circuits, also if nobody reads a circuit's queue and it is full.
+func TestCloseStopsReadLoopWithFullQueue(t *testing.T) {
 	local, remote := net.Pipe()
 	defer func() { _ = remote.Close() }()
+	l := NewTestLink(cell.NewReader(bufio.NewReader(local)), cell.NewWriter(io.Discard))
 	l.conn = tls.Client(local, &tls.Config{MinVersion: tls.VersionTLS12})
 
 	cr, err := l.RegisterCircuit(0x80000001)
@@ -572,10 +571,15 @@ func TestCloseStopsReadLoopWaitingOnFullQueue(t *testing.T) {
 		t.Fatalf("RegisterCircuit: %v", err)
 	}
 	l.StartReadLoop()
-	// The pipe is unbuffered, so once the last write returns the read loop holds
-	// a cell that does not fit in the queue.
-	for range cap(cr.Cells) + 1 {
-		writeCells(pw, cell.NewFixedCell(0x80000001, cell.CmdRelay))
+	for range cap(cr.Cells) {
+		if _, err := remote.Write(cell.NewFixedCell(0x80000001, cell.CmdRelay)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+	select {
+	case <-cr.Done:
+		t.Fatal("circuit was closed before the link")
+	default:
 	}
 
 	if err := l.Close(); err != nil {
