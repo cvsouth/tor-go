@@ -296,6 +296,12 @@ func (s *Server) readConnect(conn net.Conn) (string, error) {
 	}
 	port := binary.BigEndian.Uint16(portBuf[:])
 
+	host, err := checkHost(host)
+	if err != nil {
+		sendReply(conn, 0x01) // General failure, as C Tor answers
+		return "", err
+	}
+
 	return fmt.Sprintf("%s:%d", host, port), nil
 }
 
