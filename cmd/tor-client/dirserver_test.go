@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/cvsouth/tor-go/circuit"
 	"github.com/cvsouth/tor-go/directory"
 )
 
@@ -188,6 +190,66 @@ func TestFetchMissingMicrodescriptorsFromCaches(t *testing.T) {
 			}
 			if !slices.Equal(asked, tc.want) {
 				t.Fatalf("asked %v, want %v", asked, tc.want)
+			}
+		})
+	}
+}
+
+// TestFetchDocumentsReusesKeyCerts verifies that key certs are only fetched if the
+// ones at hand do not verify the consensus, and on a circuit of their own only if
+// the server requires that.
+func TestFetchDocumentsReusesKeyCerts(t *testing.T) {
+	const consensusPath, certsPath = "/tor/status-vote/current/consensus-microdesc", "/tor/keys/all"
+	for _, tc := range []struct {
+		name       string
+		verifies   bool
+		oneRequest bool
+		requests   []string
+		circuits   int
+	}{
+		{"cache, certs verify", true, true, []string{consensusPath}, 1},
+		{"cache, certs do not verify", false, true, []string{consensusPath, certsPath}, 2},
+		{"authority, certs verify", true, false, []string{consensusPath}, 1},
+		{"authority, certs do not verify", false, false, []string{consensusPath, certsPath}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			relay := newLoopbackRelay(t)
+			relay.manyRequests = !tc.oneRequest
+			var mu sync.Mutex
+			var requests []string
+			relay.serveDir = func(path string) string {
+				mu.Lock()
+				defer mu.Unlock()
+				requests = append(requests, path)
+				return "the consensus"
+			}
+			cb := relay.circuitBuilder()
+			circuits := 0
+			server := dirServer{oneRequest: tc.oneRequest, connect: func() (*circuit.Circuit, io.Closer, error) {
+				circuits++
+				return (&poolBuilder{cb: cb}).Build()
+			}}
+			held := []directory.KeyCert{{IdentityFingerprint: "held"}}
+			data, err := fetchDocuments(server, held, func(text string, certs []directory.KeyCert) error {
+				if text != "the consensus" || len(certs) != 1 || certs[0].IdentityFingerprint != "held" {
+					t.Errorf("verifies %q with %v", text, certs)
+				}
+				if !tc.verifies {
+					return errors.New("not verified")
+				}
+				return nil
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(requests, tc.requests) || circuits != tc.circuits {
+				t.Errorf("asked for %q on %d circuits, want %q on %d", requests, circuits, tc.requests, tc.circuits)
+			}
+			// What the server sends for key certs is not one, so fetching them fails.
+			if tc.verifies != (err == nil) {
+				t.Fatalf("error = %v", err)
+			}
+			if err == nil && (data.consensusText != "the consensus" || len(data.keyCerts) != 1) {
+				t.Errorf("got %+v", data)
 			}
 		})
 	}

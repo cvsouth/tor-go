@@ -116,7 +116,11 @@ func setFirstConsensus(cb *circuitBuilder, consensus *directory.Consensus) {
 // fetchConsensus fetches a consensus that is newer than the one the circuit
 // builder has, if any, and those of its microdescriptors that are not cached.
 func fetchConsensus(cb *circuitBuilder, cache *directory.Cache) (*directory.Consensus, error) {
-	consensus, err := fetchNewerConsensus(consensusServers(cb), fetchDocuments, verifyConsensus, cb.currentConsensus(), cache, cb.logger)
+	fetch := func(server dirServer) (*bootstrapData, error) {
+		keyCerts, _ := cache.LoadKeyCerts() // new ones are fetched if there are none
+		return fetchDocuments(server, keyCerts, directory.ValidateSignatures)
+	}
+	consensus, err := fetchNewerConsensus(consensusServers(cb), fetch, verifyConsensus, cb.currentConsensus(), cache, cb.logger)
 	if err != nil {
 		return nil, err
 	}

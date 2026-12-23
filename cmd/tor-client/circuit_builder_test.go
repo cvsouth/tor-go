@@ -101,6 +101,9 @@ type loopbackRelay struct {
 
 	// serveDir answers a directory request. If it is nil, the relay echoes data.
 	serveDir func(path string) string
+	// manyRequests makes it take more than one directory request on a circuit, as
+	// authorities do and directory caches do not.
+	manyRequests bool
 }
 
 func newLoopbackRelay(t *testing.T) *loopbackRelay {
@@ -282,7 +285,7 @@ func (r *loopbackRelay) answer(hops []relayHop, c cell.Cell) (cell.Cell, *relayH
 		replyCmd = circuit.RelayConnected
 	case circuit.RelayBeginDir:
 		replyCmd = circuit.RelayConnected
-		if last.usedDir {
+		if last.usedDir && !r.manyRequests {
 			return nil, nil, fmt.Errorf("second directory request on a circuit, which directory caches refuse")
 		}
 		last.usedDir = true
@@ -294,6 +297,7 @@ func (r *loopbackRelay) answer(hops []relayHop, c cell.Cell) (cell.Cell, *relayH
 				return nil, nil, nil
 			}
 			body := r.serveDir(strings.Fields(last.request)[1])
+			last.request = ""
 			replyData = fmt.Appendf(nil, "HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
 		}
 	case circuit.RelayEnd:

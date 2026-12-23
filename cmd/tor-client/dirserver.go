@@ -25,34 +25,14 @@ type dirServer struct {
 	oneRequest bool
 }
 
-// request makes the requests in turn, on as few circuits as the server allows,
-// and stops at the first that fails.
-func (s dirServer) request(requests ...func(*circuit.Circuit) error) error {
-	for len(requests) > 0 {
-		n := len(requests)
-		if s.oneRequest {
-			n = 1
-		}
-		if err := s.requestOnOneCircuit(requests[:n]); err != nil {
-			return err
-		}
-		requests = requests[n:]
-	}
-	return nil
-}
-
-func (s dirServer) requestOnOneCircuit(requests []func(*circuit.Circuit) error) error {
+// request runs f with a circuit to the server.
+func (s dirServer) request(f func(*circuit.Circuit) error) error {
 	circ, l, err := s.connect()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = circ.Destroy(); _ = l.Close() }()
-	for _, request := range requests {
-		if err := request(circ); err != nil {
-			return err
-		}
-	}
-	return nil
+	return f(circ)
 }
 
 // directoryAuthorities returns all directory authorities in random order, to be
@@ -124,22 +104,36 @@ func consensusServers(cb *circuitBuilder) []dirServer {
 	return servers
 }
 
-// fetchDocuments fetches a consensus and the key certs to verify it with.
-func fetchDocuments(server dirServer) (*bootstrapData, error) {
-	data := &bootstrapData{}
-	err := server.request(func(circ *circuit.Circuit) (err error) {
-		if data.consensusText, err = directory.FetchConsensus(circ); err != nil {
-			return fmt.Errorf("fetch consensus: %w", err)
-		}
-		fmt.Printf("  Fetched consensus from directory %s (%d bytes)\n", server.name, len(data.consensusText))
-		return nil
-	}, func(circ *circuit.Circuit) (err error) {
+// fetchDocuments fetches a consensus. It returns it with the given key certs,
+// which come from the cache, or with new ones if verify fails with those.
+func fetchDocuments(
+	server dirServer, keyCerts []directory.KeyCert, verify func(string, []directory.KeyCert) error,
+) (*bootstrapData, error) {
+	data := &bootstrapData{keyCerts: keyCerts}
+	fetchCerts := func(circ *circuit.Circuit) (err error) {
 		if data.keyCerts, err = directory.FetchKeyCerts(circ); err != nil {
 			return fmt.Errorf("fetch key certs: %w", err)
 		}
 		fmt.Printf("  Fetched %d authority key certificates\n", len(data.keyCerts))
 		return nil
+	}
+
+	needCerts := false
+	err := server.request(func(circ *circuit.Circuit) (err error) {
+		if data.consensusText, err = directory.FetchConsensus(circ); err != nil {
+			return fmt.Errorf("fetch consensus: %w", err)
+		}
+		fmt.Printf("  Fetched consensus from directory %s (%d bytes)\n", server.name, len(data.consensusText))
+		needCerts = verify(data.consensusText, data.keyCerts) != nil
+		if needCerts && !server.oneRequest {
+			needCerts = false
+			return fetchCerts(circ)
+		}
+		return nil
 	})
+	if err == nil && needCerts {
+		err = server.request(fetchCerts)
+	}
 	if err != nil {
 		return nil, err
 	}
