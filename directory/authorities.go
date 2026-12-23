@@ -5,10 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"strings"
-	"time"
 
 	"github.com/cvsouth/tor-go/descriptor"
 )
@@ -76,32 +73,9 @@ const maxDescriptorBytes = 256 * 1024
 // BootstrapCircuit completes only with the holder of that onion key's private
 // half, which authenticates everything then fetched over the circuit.
 func FetchAuthorityDescriptor(auth *DirAuthority) (*descriptor.RelayInfo, error) {
-	client := &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			DisableCompression: true,
-		},
-		// Directory authorities never redirect; reject redirects to prevent
-		// SSRF via a MITM on the plaintext HTTP connection.
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-
-	url := fmt.Sprintf("http://%s:%d/tor/server/authority", auth.Address, auth.DirPort)
-	resp, err := client.Get(url)
+	body, err := fetchDirect(auth.DirAddr(), "/tor/server/authority", maxDescriptorBytes)
 	if err != nil {
 		return nil, fmt.Errorf("fetch descriptor from %s: %w", auth.Nickname, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fetch descriptor from %s: HTTP %d", auth.Nickname, resp.StatusCode)
-	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDescriptorBytes))
-	if err != nil {
-		return nil, fmt.Errorf("read descriptor from %s: %w", auth.Nickname, err)
 	}
 
 	info, ed25519ID, err := parseAuthorityDescriptor(string(body), auth.Fingerprint)
