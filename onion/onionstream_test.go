@@ -1,0 +1,83 @@
+package onion
+
+import (
+	"errors"
+	"io"
+	"testing"
+	"time"
+
+	"github.com/cvsouth/tor-go/cell"
+	"github.com/cvsouth/tor-go/circuit"
+)
+
+// An Arti service ends a stream with reason MISC after a normal close, so on an
+// onion stream that is the end of the data, as DONE is. Anything else is an error.
+// The exit and directory streams, where MISC is an error too, are tested in the
+// stream package.
+func TestOnionStreamEnd(t *testing.T) {
+	end := func(reason ...byte) func(p *simPeer, id uint16) {
+		return func(p *simPeer, id uint16) { p.send(circuit.RelayEnd, id, reason) }
+	}
+	for name, tc := range map[string]struct {
+		finish   func(p *simPeer, id uint16)
+		complete bool
+	}{
+		"DONE":      {end(6), true},
+		"MISC":      {end(1), true},
+		"CONNRESET": {end(12), false},
+		"DESTROY": {func(p *simPeer, _ uint16) {
+			select {
+			case p.toClient <- cell.NewFixedCell(p.id, cell.CmdDestroy):
+			case <-p.done:
+			}
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc, network, consensus := simulate(t)
+			const cells = 120
+			network.respond = func(p *simPeer, m simMessage) {
+				for range cells {
+					p.send(circuit.RelayData, m.streamID, make([]byte, 100))
+				}
+				tc.finish(p, m.streamID)
+			}
+			conn, err := ConnectOnionService(svc.addr, 80, consensus, network, simLogger)
+			if err != nil {
+				t.Fatalf("ConnectOnionService: %v", err)
+			}
+			defer func() { _ = conn.Close() }()
+			if _, err := conn.Write([]byte("request")); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+
+			type result struct {
+				data []byte
+				err  error
+			}
+			done := make(chan result, 1)
+			go func() {
+				data, err := io.ReadAll(conn)
+				done <- result{data, err}
+			}()
+			var r result
+			select {
+			case r = <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Read is still blocked")
+			}
+			if len(r.data) != cells*100 {
+				t.Errorf("read %d bytes, want %d", len(r.data), cells*100)
+			}
+			if tc.complete && r.err != nil {
+				t.Errorf("ReadAll: %v", r.err)
+			}
+			if !tc.complete && !errors.Is(r.err, io.ErrUnexpectedEOF) {
+				t.Errorf("ReadAll = %v, want io.ErrUnexpectedEOF", r.err)
+			}
+			_, again := conn.Read(make([]byte, 1))
+			if tc.complete != (again == io.EOF) || again == nil {
+				t.Errorf("Read after the end = %v", again)
+			}
+		})
+	}
+}

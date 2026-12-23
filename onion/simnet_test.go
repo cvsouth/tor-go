@@ -273,6 +273,9 @@ type simNet struct {
 	// introduce returns what becomes of the nth introduction (from 1). If nil,
 	// all are delivered.
 	introduce func(n int) simDelivery
+	// respond, if not nil, is what the service does with each DATA message
+	// instead of echoing it.
+	respond func(p *simPeer, m simMessage)
 	// build, if not nil, runs before each circuit is built. An error from it
 	// fails the build.
 	build func(addr string) error
@@ -493,7 +496,11 @@ func (n *simNet) serveRendezvous(p *simPeer) error {
 			n.mu.Unlock()
 			p.send(circuit.RelayConnected, m.streamID, nil)
 		case circuit.RelayData:
-			p.send(circuit.RelayData, m.streamID, m.data)
+			if n.respond != nil {
+				n.respond(p, m)
+			} else {
+				p.send(circuit.RelayData, m.streamID, m.data)
+			}
 		}
 	}
 	return nil
