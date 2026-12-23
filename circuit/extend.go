@@ -120,7 +120,7 @@ func (c *Circuit) Extend(relayInfo *descriptor.RelayInfo, logger *slog.Logger) e
 func (c *Circuit) receiveExtended2() ([64]byte, error) {
 	var serverData [64]byte
 
-	_, relayCmd, _, data, _, err := c.receiveRelayBefore(time.Now().Add(extendTimeout))
+	_, relayCmd, _, data, err := c.receiveSetupRelay(time.Now().Add(extendTimeout))
 	if err != nil {
 		return serverData, fmt.Errorf("receive: %w", err)
 	}

@@ -2,6 +2,7 @@ package onion
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ed25519"
@@ -198,7 +199,7 @@ func (s *simService) introText() string {
 	text := "create2-formats 2\n"
 	for _, in := range s.intros {
 		specs := append([]byte{2, 0, 6}, net.ParseIP(in.ip).To4()...)
-		specs = append(append(specs, 0x23, 0x29, 2, 20), make([]byte, 20)...)
+		specs = append(append(specs, 0x23, 0x29, 2, 20), bytes.Repeat([]byte{7}, 20)...)
 		text += "introduction-point " + b64(specs) + "\nonion-key ntor " + b64(in.onionKey[:]) + "\n"
 		cert.certType, cert.key = 0x09, in.authKey
 		text += "auth-key\n" + simPEM(cert) + "enc-key ntor " + b64(in.encPub) + "\n"
@@ -265,16 +266,36 @@ func acceptIntroduce(in simIntro, clientPK []byte) simRendezvous {
 type simNet struct {
 	t   *testing.T
 	svc *simService
-	// hsdir returns what the nth HSDir asked (from 1) serves; "" is a 404. If
-	// nil, every HSDir serves the service's descriptor.
+	// hsdir returns what the nth HSDir asked (from 1) serves; "" is a 404 and
+	// simStall no reply at all. If nil, every HSDir serves the service's
+	// descriptor.
 	hsdir func(n int) string
+	// introduce returns what becomes of the nth introduction (from 1). If nil,
+	// all are delivered.
+	introduce func(n int) simDelivery
+	// build, if not nil, runs before each circuit is built. An error from it
+	// fails the build.
+	build func(addr string) error
 
 	mu     sync.Mutex
 	built  []string // address of each circuit's target, "" for a rendezvous point
+	peers  []*simPeer
 	hsdirs int
 	rends  map[[20]byte]chan simRendezvous
+	intros [][]byte // decrypted introductions, in order
 	begins [][]byte // BEGIN messages the service received
 }
+
+const simStall = "stall"
+
+// simDelivery is what becomes of an introduction.
+type simDelivery int
+
+const (
+	simDelivered simDelivery = iota
+	simRefused               // the introduction point replies with a failure
+	simLost                  // the service's circuit to the rendezvous point fails
+)
 
 // builtTo returns how many circuits were built to addr.
 func (n *simNet) builtTo(addr string) int {
@@ -289,27 +310,50 @@ func (n *simNet) builtTo(addr string) int {
 	return count
 }
 
+// openCircuits returns how many circuits the client has not closed.
+func (n *simNet) openCircuits() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	open := 0
+	for _, p := range n.peers {
+		select {
+		case <-p.done:
+		default:
+			open++
+		}
+	}
+	return open
+}
+
 func (n *simNet) BuildCircuit(target *descriptor.RelayInfo) (*BuiltCircuit, error) {
+	addr, last := "", &descriptor.RelayInfo{Address: "10.9.9.9", ORPort: 9001, NodeID: [20]byte{9}, NtorOnionKey: [32]byte{9}, Ed25519ID: [32]byte{99}}
+	if target != nil {
+		addr, last = target.Address, target
+	}
+	n.mu.Lock()
+	n.built = append(n.built, addr)
+	id := uint32(len(n.built)) | 0x80000000
+	n.mu.Unlock()
+	if n.build != nil {
+		if err := n.build(addr); err != nil {
+			return nil, err
+		}
+	}
+
 	keys := make([]byte, 72)
 	_, _ = rand.Read(keys)
 	hop := func() simHop {
 		return simHop{simCTR(keys[:16]), simCTR(keys[16:32]), simSHA1(keys[32:52]), simSHA1(keys[52:])}
 	}
 
-	n.mu.Lock()
-	addr, last := "", &descriptor.RelayInfo{Address: "10.9.9.9", ORPort: 9001, NodeID: [20]byte{9}, NtorOnionKey: [32]byte{9}}
-	if target != nil {
-		addr, last = target.Address, target
-	}
-	n.built = append(n.built, addr)
-	id := uint32(len(n.built)) | 0x80000000
-	n.mu.Unlock()
-
 	pr, pw := io.Pipe()
 	p := &simPeer{
 		t: n.t, id: id, pr: pr, r: cell.NewReader(bufio.NewReader(pr)),
 		toClient: make(chan cell.Cell, 256), done: make(chan struct{}), hops: []simHop{hop()},
 	}
+	n.mu.Lock()
+	n.peers = append(n.peers, p)
+	n.mu.Unlock()
 	circ := circuit.NewTestCircuit(id, &link.CircuitReceiver{Cells: p.toClient, Done: p.done})
 	circ.Link = &link.Link{Writer: cell.NewWriter(pw)}
 	h := hop()
@@ -363,6 +407,10 @@ func (n *simNet) serveHSDir(p *simPeer) {
 	if _, ok := p.recv(); !ok { // the GET request
 		return
 	}
+	if desc == simStall {
+		<-p.done
+		return
+	}
 	go func() { _, _ = io.Copy(io.Discard, p.pr) }()
 	for chunk := range slices.Chunk([]byte(resp), circuit.MaxRelayDataLen) {
 		p.send(circuit.RelayData, begin.streamID, chunk)
@@ -382,11 +430,27 @@ func (n *simNet) serveIntro(p *simPeer, in simIntro) error {
 	if err != nil {
 		return err
 	}
-	p.send(circuit.RelayIntroduceAck, 0, []byte{0, 0, 0})
 
 	n.mu.Lock()
+	// Like C Tor, the service drops an introduction whose cookie it has seen.
+	replay := slices.ContainsFunc(n.intros, func(b []byte) bool { return bytes.Equal(b[:20], plain[:20]) })
+	n.intros = append(n.intros, plain)
+	nth := len(n.intros)
 	rend := n.rends[[20]byte(plain[:20])]
 	n.mu.Unlock()
+
+	outcome := simDelivered
+	if n.introduce != nil {
+		outcome = n.introduce(nth)
+	}
+	if outcome == simRefused {
+		p.send(circuit.RelayIntroduceAck, 0, []byte{0, 1, 0})
+		return nil
+	}
+	p.send(circuit.RelayIntroduceAck, 0, []byte{0, 0, 0})
+	if outcome == simLost || replay {
+		return nil
+	}
 	if rend == nil {
 		return fmt.Errorf("introduction names an unknown rendezvous cookie")
 	}
