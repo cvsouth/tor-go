@@ -513,6 +513,13 @@ func TestClientLogsNoSecrets(t *testing.T) {
 		_ = c.connect(isolation).Close()
 		_ = c.connect(isolation).Close()
 		c.network.destroyCircuits()
+		synctest.Wait()
+		_ = c.connect(isolation).Close()
+		if strings.Contains(log.String(), "level=INFO") {
+			t.Errorf("normal visits are logged above debug level:\n%s", log.String())
+		}
+		c.network.destroyCircuits()
+		synctest.Wait()
 		c.network.introduce = func(int) simDelivery { return simRefused }
 		_, err := c.Connect(c.svc.addr, 80, isolation)
 		if err == nil {
@@ -532,7 +539,8 @@ func TestClientLogsNoSecrets(t *testing.T) {
 				}
 			}
 		}
-		for _, s := range []string{strings.TrimSuffix(c.svc.addr, ".onion"), isolation} {
+		relays := []string{"10.1.0.", "10.2.0.", "10.9.9.9"} // HSDirs, introduction and rendezvous points
+		for _, s := range append(relays, strings.TrimSuffix(c.svc.addr, ".onion"), isolation) {
 			if strings.Contains(text, s) {
 				t.Errorf("the log contains %s", s)
 			}

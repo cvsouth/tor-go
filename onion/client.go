@@ -104,7 +104,7 @@ func (c *Client) Connect(address string, port uint16, isolation string) (io.Read
 		if err != nil {
 			return nil, err
 		}
-		c.logger.Info("opening stream to onion service", "port", port)
+		c.logger.Debug("opening stream to onion service", "port", port)
 		s, err := within(ctx, func() (*stream.Stream, error) {
 			// Per rend-spec-v3 the address is left empty: services look only at the port.
 			return stream.Begin(circ.built.Circuit, fmt.Sprintf(":%d", port))
@@ -299,16 +299,18 @@ func (c *Client) tryRendezvous(ctx context.Context, pubkey [32]byte, known *Conn
 			built.Circuit.StartReadLoop()
 			return built, known, nil
 		}
-		c.logger.Info("fetching the descriptor again")
+		c.logger.Debug("fetching the descriptor again")
 		minRevision = known.Descriptor.RevisionCounter
 	}
 
-	c.logger.Info("resolving onion service")
+	// Logs must not record which services were visited. That rules out the address, and
+	// also the relays: only one service, or a few, use a given introduction point.
+	c.logger.Debug("resolving onion service")
 	desc, err := resolve(pubkey, blindedKey, consensus, minRevision, builder)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve onion service: %w", err)
 	}
-	c.logger.Info("resolved onion service", "intro_points", len(desc.IntroPoints))
+	c.logger.Debug("resolved onion service", "intro_points", len(desc.IntroPoints))
 	built, err := meetOnionService(desc, attempts, builder, c.logger)
 	if err != nil {
 		return nil, nil, err
