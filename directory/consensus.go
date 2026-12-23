@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -255,6 +256,8 @@ func parseConsensusHeader(c *Consensus, line string) error {
 
 func parseRelayLine(relay *Relay, line string) {
 	switch {
+	case strings.HasPrefix(line, "a "):
+		parseIPv6Address(relay, line)
 	case strings.HasPrefix(line, "m "):
 		parseMicrodescLine(relay, line)
 	case strings.HasPrefix(line, "s "):
@@ -289,6 +292,24 @@ func parseRouterOrNil(line string) *Relay {
 		return nil
 	}
 	return relay
+}
+
+// parseIPv6Address parses an "a" line, which gives a further address and port of the
+// relay. There can be any number of them. Per dir-spec, only the first IPv6 address
+// counts. Like C Tor, it skips addresses that it cannot parse.
+func parseIPv6Address(relay *Relay, line string) {
+	parts := strings.Fields(line)
+	if len(parts) < 2 || relay.IPv6.IsValid() {
+		return
+	}
+	addrPort, err := netip.ParseAddrPort(parts[1])
+	if err != nil {
+		return
+	}
+	// "::" means no address.
+	if ip := addrPort.Addr().Unmap(); ip.Is6() && !ip.IsUnspecified() {
+		relay.IPv6 = ip
+	}
 }
 
 func parseMicrodescLine(relay *Relay, line string) {
