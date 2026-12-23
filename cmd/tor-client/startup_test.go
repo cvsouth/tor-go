@@ -367,7 +367,8 @@ func TestInterruptWhileNotReady(t *testing.T) {
 	}
 }
 
-// checkRequestWaits verifies that the proxy accepts a request and does not answer it.
+// checkRequestWaits verifies that the proxy accepts a request and does not answer it. It
+// is for an onion service, as the circuit pool would let other requests wait too.
 func checkRequestWaits(t *testing.T, proxy string) {
 	conn, err := net.Dial("tcp", proxy)
 	if err != nil {
@@ -381,7 +382,8 @@ func checkRequestWaits(t *testing.T, proxy string) {
 	if _, err := io.ReadFull(conn, reply[:]); err != nil || reply != [2]byte{5, 0} {
 		t.Errorf("handshake: got %v, %v", reply, err)
 	}
-	_, _ = conn.Write([]byte{5, 1, 0, 1, 192, 0, 2, 1, 0, 80})
+	const service = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion"
+	_, _ = conn.Write(slices.Concat([]byte{5, 1, 0, 3, byte(len(service))}, []byte(service), []byte{0, 80}))
 	_ = conn.SetDeadline(time.Now().Add(200 * time.Millisecond))
 	if n, err := conn.Read(reply[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Errorf("the request did not wait: got %v, %v", reply[:n], err)

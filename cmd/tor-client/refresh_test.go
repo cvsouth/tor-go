@@ -244,11 +244,12 @@ func TestRefreshConsensusOnRequest(t *testing.T) {
 		name  string
 		err   error
 		every time.Duration // between requests
-		wait  time.Duration // the longest that a request waits for an attempt when it is too old
+		wait  time.Duration // the longest time between attempts when it is too old
+		most  int           // attempts then
 	}{
-		{"asks all the time", errors.New("unreachable"), time.Second, minRefreshRetry + changeCheckInterval},
-		{"asks now and then", errors.New("unreachable"), 7 * time.Minute, changeCheckInterval},
-		{"nothing newer", &clockError{}, time.Second, 0},
+		{"asks all the time", errors.New("unreachable"), time.Second, minRefreshRetry + changeCheckInterval, 23 * 60},
+		{"asks now and then", errors.New("unreachable"), 7 * time.Minute, 7*time.Minute + changeCheckInterval, 2 * 23 * 60 / 7},
+		{"nothing newer", &clockError{}, time.Second, maxRefreshRetry + time.Second, 200},
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			start, requests := time.Now(), newAppRequests()
@@ -277,12 +278,12 @@ func TestRefreshConsensusOnRequest(t *testing.T) {
 					continue
 				}
 				late++
-				if limit := max(tc.wait, tc.every+changeCheckInterval); tc.wait > 0 && wait > limit {
-					t.Errorf("%s: no attempt for %v, want one within %v", tc.name, wait, limit)
+				if wait > tc.wait {
+					t.Errorf("%s: no attempt for %v, want one within %v", tc.name, wait, tc.wait)
 				}
 			}
 			// Without requests there are about 4 in an hour.
-			if early > 200 || tc.wait == 0 && late > 200 {
+			if early > 200 || late > tc.most {
 				t.Errorf("%s: %d attempts in 27 hours, %d in the next 23", tc.name, early, late)
 			}
 		})
