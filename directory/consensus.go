@@ -194,6 +194,7 @@ func ParseConsensus(text string) (*Consensus, error) {
 
 	c := &Consensus{
 		BandwidthWeights: make(map[string]int64),
+		Params:           make(map[string]int64),
 	}
 
 	lines := strings.Split(text, "\n")
@@ -213,7 +214,7 @@ func ParseConsensus(text string) (*Consensus, error) {
 			}
 			currentRelay = parseRouterOrNil(line)
 		case strings.HasPrefix(line, "bandwidth-weights "):
-			parseBandwidthWeights(c, line)
+			parseKeyValues(c.BandwidthWeights, line)
 		case currentRelay != nil:
 			parseRelayLine(currentRelay, line)
 		}
@@ -250,6 +251,8 @@ func parseConsensusHeader(c *Consensus, line string) error {
 		c.SharedRandCurrentValue = parseSharedRand(line)
 	case strings.HasPrefix(line, "shared-rand-previous-value "):
 		c.SharedRandPreviousValue = parseSharedRand(line)
+	case strings.HasPrefix(line, "params "):
+		parseKeyValues(c.Params, line)
 	}
 	return nil
 }
@@ -380,6 +383,8 @@ func parseFlags(relay *Relay, line string) {
 			relay.Flags.Running = true
 		case "Stable":
 			relay.Flags.Stable = true
+		case "V2Dir":
+			relay.Flags.V2Dir = true
 		case "Valid":
 			relay.Flags.Valid = true
 		}
@@ -398,14 +403,15 @@ func parseBandwidth(relay *Relay, line string) {
 	}
 }
 
-func parseBandwidthWeights(c *Consensus, line string) {
+// parseKeyValues adds the values on a "bandwidth-weights" or "params" line to m.
+func parseKeyValues(m map[string]int64, line string) {
 	// Format: bandwidth-weights Wbd=0 Wbe=0 Wbg=4131 Wbm=10000 ...
 	for _, field := range strings.Fields(line)[1:] {
 		parts := strings.SplitN(field, "=", 2)
 		if len(parts) == 2 {
 			val, err := strconv.ParseInt(parts[1], 10, 64)
 			if err == nil {
-				c.BandwidthWeights[parts[0]] = val
+				m[parts[0]] = val
 			}
 		}
 	}
