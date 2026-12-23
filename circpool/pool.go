@@ -150,12 +150,16 @@ func NewPool(builder CircuitBuilder, config PoolConfig) *Pool {
 // Get returns an available circuit, blocking up to GetTimeout if none are
 // ready. Returns an error if the pool is closed or the timeout expires.
 func (p *Pool) Get() (*circuit.Circuit, error) {
-	return p.getBefore(time.Now().Add(p.config.GetTimeout), false)
+	entry, err := p.getBefore(time.Now().Add(p.config.GetTimeout), false)
+	if err != nil {
+		return nil, err
+	}
+	return entry.circ, nil
 }
 
 // getBefore is Get with an explicit deadline. An extra circuit does not count
 // towards Size: the pool builds one more to take its place.
-func (p *Pool) getBefore(deadline time.Time, extra bool) (*circuit.Circuit, error) {
+func (p *Pool) getBefore(deadline time.Time, extra bool) (*poolEntry, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -180,7 +184,7 @@ func (p *Pool) getBefore(deadline time.Time, extra bool) (*circuit.Circuit, erro
 				// Either there is one less in stock now, or this was the one
 				// built for a call that is still waiting for an extra circuit.
 				p.signalFiller()
-				return entry.circ, nil
+				return entry, nil
 			}
 
 			// Unhealthy - destroy outside the lock.

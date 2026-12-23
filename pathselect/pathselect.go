@@ -151,6 +151,39 @@ func SelectMiddle(consensus *directory.Consensus, guard, exit *directory.Relay) 
 	return &selected, nil
 }
 
+// SelectDirCache selects a directory cache with V2Dir+Fast+Running flags, to be used as the last hop
+// of a circuit for directory requests.
+func SelectDirCache(consensus *directory.Consensus) (*directory.Relay, error) {
+	var candidates []*directory.Relay
+	var weights []int64
+
+	weight := middleWeights{
+		wmm: getWeight(consensus, "Wbm", 10000),
+		wmg: getWeight(consensus, "Wbg", 10000),
+		wme: getWeight(consensus, "Wbe", 10000),
+		wmd: getWeight(consensus, "Wbd", 10000),
+	}
+	for i := range consensus.Relays {
+		r := &consensus.Relays[i]
+		if !r.Flags.V2Dir || !r.Flags.Fast || !r.Flags.Running || !r.Flags.Valid || !r.HasNtorKey {
+			continue
+		}
+		candidates = append(candidates, r)
+		weights = append(weights, r.Bandwidth*weight.forRelay(r)/10000)
+	}
+
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("no suitable directory caches found")
+	}
+
+	idx, err := weightedRandom(weights)
+	if err != nil {
+		return nil, err
+	}
+	selected := *candidates[idx]
+	return &selected, nil
+}
+
 type middleWeights struct {
 	wmm, wmg, wme, wmd int64
 }

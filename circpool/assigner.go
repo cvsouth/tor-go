@@ -3,6 +3,7 @@ package circpool
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -11,33 +12,49 @@ import (
 )
 
 const (
-	// attachGrace is how long a caller has to open its stream on a circuit it
-	// was given. A circuit without streams is not closed before that.
-	attachGrace = 10 * time.Second
+	// idleGrace is how long a circuit without streams is kept before it is closed.
+	// The stream it was assigned for may not be open yet. And data that was sent
+	// just before the last stream ended may still be on its way: relays drop what
+	// they have queued for a circuit when it is destroyed.
+	idleGrace = time.Minute
 	// sweepInterval is how often circuits are checked for being due to retire,
 	// or for having become unused.
 	sweepInterval = 15 * time.Second
 
-	// Circuits that are replaced because their exit refused a host are limited to
-	// replaceBurst at once and one per replaceInterval after that. Without a
+	// Circuits that are added because no exit at hand takes a destination are
+	// limited to addBurst at once and one per addInterval after that. Without a
 	// limit, an application that keeps trying a port no exit allows would have
 	// the client build circuits all the time.
-	replaceBurst    = 8
-	replaceInterval = 30 * time.Second
+	addBurst    = 8
+	addInterval = 30 * time.Second
 )
 
 // Request describes a stream that needs a circuit.
 type Request struct {
 	Host string // destination host
-	Port uint16 // destination port; does not influence the choice yet
+	Port uint16 // destination port, 0 if not known; only matters after Refused
 
 	// Isolation, if set, keeps the stream apart from all streams with another
 	// value or none: they never share a circuit. Streams with the same value
-	// share one, whatever their host.
+	// share one, whatever their host, if its exit takes them all.
 	Isolation string
+
+	// Avoid lists circuits that the stream has been tried on already.
+	Avoid []*circuit.Circuit
 }
 
-// key identifies the streams that go on the same circuit.
+// destination is what an exit can refuse.
+type destination struct {
+	host string
+	port uint16
+}
+
+func (r Request) destination() destination {
+	return destination{host: r.Host, port: r.Port}
+}
+
+// key identifies the streams that go on the same circuit, or on the same few if
+// no exit takes them all.
 type key struct {
 	isolation string
 	host      string // empty for isolated clearnet streams
@@ -53,18 +70,43 @@ func (r Request) key() key {
 
 // assignment is a circuit that has been given to streams.
 type assignment struct {
-	circ     *circuit.Circuit
+	*poolEntry
 	isolated bool
+	extra    bool // used on top of the pool's Size
 	onion    bool // used for .onion addresses, not clearnet hosts
 	firstUse time.Time
-	lastUse  time.Time       // last time it was assigned or seen to have streams
-	refused  map[string]bool // hosts that its exit refused
-	unused   chan struct{}   // closed to have watch destroy the circuit
+	lastUse  time.Time            // see observe
+	active   bool                 // assigned or seen to have streams since it was last seen without
+	refused  map[destination]bool // what its exit refused
+	unused   chan struct{}        // closed to have watch destroy the circuit
 }
 
-// idle reports whether the circuit has no streams, and none on their way.
+// takes reports whether the stream can be put on the circuit, as far as its exit
+// is concerned.
+func (u *assignment) takes(req Request) bool {
+	return isCircuitHealthy(u.circ) && !u.refused[req.destination()] && !slices.Contains(req.Avoid, u.circ)
+}
+
+// use notes that a stream is about to be opened on the circuit.
+func (u *assignment) use() {
+	u.lastUse = time.Now()
+	u.active = true
+}
+
+// observe checks the circuit for streams. When it finds the first time that there
+// are none, the last one may have ended just now, so that counts as use too.
+func (u *assignment) observe() {
+	streams := u.circ.StreamCount() > 0
+	if streams || u.active {
+		u.lastUse = time.Now()
+	}
+	u.active = streams
+}
+
+// idle reports whether the circuit has had no streams for the grace period.
 func (u *assignment) idle(grace time.Duration) bool {
-	return u.circ.StreamCount() == 0 && time.Since(u.lastUse) >= grace
+	u.observe()
+	return !u.active && time.Since(u.lastUse) >= grace
 }
 
 // Assigner assigns streams to circuits based on isolation policy.
@@ -74,6 +116,9 @@ func (u *assignment) idle(grace time.Duration) bool {
 // different circuits while the pool has capacity. .onion addresses are never
 // put on a circuit with clearnet hosts.
 //
+// If no exit at hand takes a destination, a circuit is added for it. The others
+// stay in use for what they are used for.
+//
 // A circuit gets no new streams once the pool's MaxAge has passed since its
 // first use, so that a host does not see the same exit for ever. An isolated
 // circuit is one session of an application, which a change of exit could break,
@@ -81,35 +126,40 @@ func (u *assignment) idle(grace time.Duration) bool {
 // destroyed only after its last stream has ended.
 type Assigner struct {
 	pool     *Pool
-	grace    time.Duration // attachGrace, except in tests
+	grace    time.Duration // idleGrace, except in tests
 	mu       sync.Mutex
 	circuits map[*assignment]struct{} // circuits that take new streams
 	retired  map[*assignment]struct{} // circuits that do not, but still have streams
-	mapping  map[key]*assignment      // which of circuits the streams of a key go on
-	waiting  map[key]struct{}         // keys with a pool.getBefore in progress
+	mapping  map[key][]*assignment    // which of circuits the streams of a key go on
+	waiting  map[key]fetch            // keys with a pool.getBefore in progress, and what for
 	changed  chan struct{}            // closed and replaced when any of these changes
 
-	replacements int       // circuits that may be replaced for refusing a host
-	replenished  time.Time // when replacements was last topped up
+	additions   int       // circuits that may be added because no other takes a stream
+	replenished time.Time // when additions was last topped up
+}
+
+// fetch describes a circuit that is wanted from the pool.
+type fetch struct {
+	extra bool // on top of the pool's Size
 }
 
 // NewAssigner creates an Assigner backed by the given pool. It works until the
 // pool is closed.
 func NewAssigner(pool *Pool) *Assigner {
-	return newAssigner(pool, attachGrace, sweepInterval)
+	return newAssigner(pool, idleGrace, sweepInterval)
 }
 
 func newAssigner(pool *Pool, grace, sweepEvery time.Duration) *Assigner {
 	a := &Assigner{
-		pool:         pool,
-		grace:        grace,
-		circuits:     make(map[*assignment]struct{}),
-		retired:      make(map[*assignment]struct{}),
-		mapping:      make(map[key]*assignment),
-		waiting:      make(map[key]struct{}),
-		changed:      make(chan struct{}),
-		replacements: replaceBurst,
-		replenished:  time.Now(),
+		pool:        pool,
+		grace:       grace,
+		circuits:    make(map[*assignment]struct{}),
+		retired:     make(map[*assignment]struct{}),
+		mapping:     make(map[key][]*assignment),
+		waiting:     make(map[key]fetch),
+		changed:     make(chan struct{}),
+		additions:   addBurst,
+		replenished: time.Now(),
 	}
 	go a.sweepEvery(sweepEvery)
 	return a
@@ -130,15 +180,18 @@ func (a *Assigner) Assign(req Request) (*circuit.Circuit, error) {
 	deadline := time.Now().Add(a.pool.config.GetTimeout)
 	for {
 		a.mu.Lock()
-		circ, fetch, err := a.pick(req)
+		u, want, err := a.pick(req)
 		changed := a.changed
 		a.mu.Unlock()
 
-		if circ != nil || err != nil {
-			return circ, err
+		if err != nil {
+			return nil, err
 		}
-		if fetch {
-			return a.fetch(req, deadline)
+		if u != nil {
+			return u.circ, nil
+		}
+		if want != nil {
+			return a.fetch(req, *want, deadline)
 		}
 
 		// Another call is getting a circuit this stream may be able to use.
@@ -152,13 +205,14 @@ func (a *Assigner) Assign(req Request) (*circuit.Circuit, error) {
 	}
 }
 
-// Refused reports that the exit of circ would not connect to req.Host. The host
-// is given another circuit from then on; other hosts are not affected.
+// Refused reports that the exit of circ would not connect to the host and port of
+// req. Streams to that destination are given another circuit from then on; others
+// are not affected.
 func (a *Assigner) Refused(req Request, circ *circuit.Circuit) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if u := a.find(circ); u != nil {
-		u.refused[req.Host] = true
+		u.refused[req.destination()] = true
 	}
 }
 
@@ -173,103 +227,86 @@ func (a *Assigner) Retire(circ *circuit.Circuit) {
 }
 
 // Release notifies the assigner that a circuit is no longer needed for an
-// origin. Once no origin needs the circuit it is destroyed: it must not be
-// given to another origin, which its exit could then link to this one.
+// origin. Once no origin needs the circuit it gets no new streams, and is destroyed
+// when those it has are done. It must not be given to another origin, which its
+// exit could then link to this one.
 func (a *Assigner) Release(origin string) {
 	k := Request{Host: origin}.key()
 	a.mu.Lock()
-	u, ok := a.mapping[k]
+	defer a.mu.Unlock()
+	released := a.mapping[k]
 	delete(a.mapping, k)
-	for _, other := range a.mapping {
-		if other == u {
-			ok = false // still used by another origin
-		}
+	for _, others := range a.mapping {
+		released = slices.DeleteFunc(released, func(u *assignment) bool {
+			return slices.Contains(others, u) // still used by another origin
+		})
 	}
-	if ok {
-		a.forget(u)
-	}
-	a.mu.Unlock()
-
-	if ok {
-		a.pool.discard(u.circ)
+	for _, u := range released {
+		a.retire(u)
 	}
 }
 
-// pick returns the circuit the stream should use now. If there is none it
-// reports whether the caller should fetch one from the pool; if not, the caller
-// should wait for a change and pick again. Caller must hold a.mu.
-func (a *Assigner) pick(req Request) (circ *circuit.Circuit, fetch bool, err error) {
+// pick returns the circuit the stream should use now. If there is none it returns
+// what the caller should fetch from the pool; without that, the caller should
+// wait for a change and pick again. Caller must hold a.mu.
+func (a *Assigner) pick(req Request) (u *assignment, want *fetch, err error) {
 	a.retireExpired()
 
 	k := req.key()
-	u := a.mapping[k]
-	if u != nil && isCircuitHealthy(u.circ) && !u.refused[req.Host] {
-		u.lastUse = time.Now()
-		return u.circ, false, nil
+	for _, u := range a.mapping[k] {
+		if u.takes(req) {
+			u.use()
+			return u, nil, nil
+		}
 	}
 	if _, ok := a.waiting[k]; ok {
-		return nil, false, nil
+		return nil, nil, nil
 	}
-	var shared *assignment
 	if k.isolation != "" {
-		fetch, err = a.makeRoomIsolated(u)
+		// A circuit it has already, but cannot use, makes this one more.
+		want, err = a.makeRoom(len(a.mapping[k]) > 0)
 	} else {
-		delete(a.mapping, k)
-		shared, fetch, err = a.pickShared(req.Host)
+		u, want, err = a.pickShared(req)
 	}
-	if shared != nil {
-		a.mapping[k] = shared
-		shared.lastUse = time.Now()
-		return shared.circ, false, nil
+	if want != nil {
+		a.waiting[k] = *want
 	}
-	if fetch {
-		a.waiting[k] = struct{}{}
-	}
-	return nil, fetch, err
+	return u, want, err
 }
 
-// pickShared chooses a circuit for a host that has none. It returns the circuit
-// of other hosts, or true to fetch one from the pool, or neither if the choice
-// has to wait for a fetch in progress. Caller must hold a.mu.
-func (a *Assigner) pickShared(host string) (u *assignment, fetch bool, err error) {
+// pickShared chooses a circuit for a host that has none it can use. It returns a
+// circuit, or what to fetch from the pool, or neither if the choice has to wait
+// for a fetch in progress. Caller must hold a.mu.
+func (a *Assigner) pickShared(req Request) (u *assignment, want *fetch, err error) {
 	circuits, waiting := a.countShared()
 	if circuits+waiting < a.pool.Size() {
-		return nil, true, nil
+		return nil, &fetch{}, nil
 	}
 
 	// Every pool circuit is spoken for, so getting one would block: share.
-	if u := a.leastUsed(host, false); u != nil {
-		return u, false, nil
+	if u := a.leastUsed(req); u != nil {
+		a.assign(req, u)
+		return u, nil, nil
 	}
-	if waiting > 0 {
-		return nil, false, nil
-	}
-	if u := a.leastUsed(host, true); u != nil {
-		if !a.mayReplace() {
-			return nil, false, errors.New("the exits of all circuits refused this host")
+	for k := range a.waiting {
+		if k.isolation == "" {
+			return nil, nil, nil
 		}
-		a.retire(u)
-		return nil, true, nil
 	}
-	return nil, false, errors.New("no circuits available and no fallback candidates")
+	want, err = a.makeRoom(true)
+	return nil, want, err
 }
 
-// makeRoomIsolated decides whether a circuit may be fetched for an isolated
-// stream. old is the circuit it cannot use, if any. Such a stream must never be
-// put on a circuit with others, so if the limit is reached and no circuit can be
-// closed, the answer is an error. Caller must hold a.mu.
-func (a *Assigner) makeRoomIsolated(old *assignment) (fetch bool, err error) {
-	if old != nil && isCircuitHealthy(old.circ) { // so its exit refused the host
-		if !a.mayReplace() {
-			return false, errors.New("the exits of several circuits refused this host")
-		}
-		a.retire(old)
-	}
-
+// makeRoom decides whether a circuit may be fetched on top of the pool's Size, for
+// a stream that can use none of those there are. If limited is set, it is one of
+// the circuits that addBurst and addInterval are for. If the limit is reached and
+// no circuit can be closed, the answer is an error: an isolated stream must never
+// be put on a circuit with others. Caller must hold a.mu.
+func (a *Assigner) makeRoom(limited bool) (*fetch, error) {
 	extra := len(a.retired)
 	var oldest *assignment
 	for u := range a.circuits {
-		if !u.isolated {
+		if !u.extra {
 			continue
 		}
 		extra++
@@ -277,59 +314,74 @@ func (a *Assigner) makeRoomIsolated(old *assignment) (fetch bool, err error) {
 			oldest = u
 		}
 	}
-	for k := range a.waiting {
-		if k.isolation != "" {
+	for _, f := range a.waiting {
+		if f.extra {
 			extra++
 		}
 	}
-	if extra < a.pool.config.MaxExtra {
-		return true, nil
+	full := extra >= a.pool.config.MaxExtra
+	if full && oldest == nil {
+		return nil, errors.New("too many circuits in use")
 	}
-	if oldest == nil {
-		return false, errors.New("too many isolated circuits in use")
+	if limited && !a.mayAdd() {
+		return nil, errors.New("no circuit has an exit that takes this destination, and too many were added for others lately")
 	}
-	a.retire(oldest)
-	return true, nil
+	if full {
+		a.retire(oldest)
+	}
+	return &fetch{extra: true}, nil
 }
 
 // fetch gets a fresh circuit from the pool for a stream whose key pick has
 // marked as waiting. It must be called without a.mu, because it can block.
-func (a *Assigner) fetch(req Request, deadline time.Time) (*circuit.Circuit, error) {
-	k := req.key()
-	circ, err := a.pool.getBefore(deadline, k.isolation != "")
+func (a *Assigner) fetch(req Request, want fetch, deadline time.Time) (*circuit.Circuit, error) {
+	entry, err := a.pool.getBefore(deadline, want.extra)
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	delete(a.waiting, k)
+	delete(a.waiting, req.key())
 	a.notify()
 
-	now := time.Now()
 	if err == nil {
-		u := &assignment{
-			circ:     circ,
-			isolated: k.isolation != "",
-			onion:    isOnion(req.Host),
-			firstUse: now,
-			lastUse:  now,
-			refused:  make(map[string]bool),
-			unused:   make(chan struct{}),
-		}
-		a.circuits[u] = struct{}{}
-		a.mapping[k] = u
-		go a.watch(u)
-		return circ, nil
+		return a.add(req, entry, want.extra).circ, nil
 	}
 
 	// Pool exhausted - fall back to least-loaded (reuse existing), unless the
 	// stream asked for isolation.
-	if k.isolation == "" {
-		if u := a.leastUsed(req.Host, false); u != nil {
-			u.lastUse = now
-			a.mapping[k] = u
+	if req.Isolation == "" {
+		if u := a.leastUsed(req); u != nil {
+			a.assign(req, u)
 			return u.circ, nil
 		}
 	}
 	return nil, fmt.Errorf("no circuits available: %w", err)
+}
+
+// add takes a circuit from the pool into use for the stream. Caller must hold a.mu.
+func (a *Assigner) add(req Request, entry *poolEntry, extra bool) *assignment {
+	u := &assignment{
+		poolEntry: entry,
+		isolated:  req.Isolation != "",
+		extra:     extra,
+		onion:     isOnion(req.Host),
+		firstUse:  time.Now(),
+		refused:   make(map[destination]bool),
+		unused:    make(chan struct{}),
+	}
+	a.circuits[u] = struct{}{}
+	a.assign(req, u)
+	go a.watch(u)
+	return u
+}
+
+// assign puts the stream, and later ones with its key, on the circuit. Caller must
+// hold a.mu.
+func (a *Assigner) assign(req Request, u *assignment) {
+	u.use()
+	k := req.key()
+	if !slices.Contains(a.mapping[k], u) {
+		a.mapping[k] = append(a.mapping[k], u)
+	}
 }
 
 // notify wakes the calls waiting for a change. Caller must hold a.mu.
@@ -349,41 +401,42 @@ func (a *Assigner) find(circ *circuit.Circuit) *assignment {
 	return nil
 }
 
-// countShared returns how many healthy circuits streams without isolation have,
-// and how many are being fetched for them. Caller must hold a.mu.
+// countShared returns how many of the pool's Size healthy circuits are in use, and
+// how many are being fetched. Caller must hold a.mu.
 func (a *Assigner) countShared() (circuits, waiting int) {
 	for u := range a.circuits {
-		if !u.isolated && isCircuitHealthy(u.circ) {
+		if !u.extra && isCircuitHealthy(u.circ) {
 			circuits++
 		}
 	}
-	for k := range a.waiting {
-		if k.isolation == "" {
+	for _, f := range a.waiting {
+		if !f.extra {
 			waiting++
 		}
 	}
 	return circuits, waiting
 }
 
-// leastUsed returns the circuit with the fewest hosts out of those that host may
-// share or, if refused is set, would share if their exits had not refused it.
-// Isolated circuits are never among them. It also respects onion isolation:
-// onion origins never reuse clearnet circuits and vice versa.
+// leastUsed returns the circuit with the fewest hosts out of those that the stream
+// may share. Isolated circuits are never among them. It also respects onion
+// isolation: onion origins never reuse clearnet circuits and vice versa.
 // Caller must hold a.mu.
-func (a *Assigner) leastUsed(host string, refused bool) *assignment {
+func (a *Assigner) leastUsed(req Request) *assignment {
 	// Count how many hosts share each circuit.
 	usage := make(map[*assignment]int)
-	for _, u := range a.mapping {
-		usage[u]++
+	for _, circuits := range a.mapping {
+		for _, u := range circuits {
+			usage[u]++
+		}
 	}
 
 	var best *assignment
 	for u := range a.circuits {
-		if u.isolated || !isCircuitHealthy(u.circ) || u.refused[host] != refused {
+		if u.isolated || !u.takes(req) {
 			continue
 		}
 		// Enforce onion/clearnet isolation.
-		if u.onion != isOnion(host) {
+		if u.onion != isOnion(req.Host) {
 			continue
 		}
 		if best == nil || usage[u] < usage[best] {
@@ -393,17 +446,17 @@ func (a *Assigner) leastUsed(host string, refused bool) *assignment {
 	return best
 }
 
-// mayReplace reports whether another circuit may be replaced for refusing a host,
-// and counts it. Caller must hold a.mu.
-func (a *Assigner) mayReplace() bool {
-	if n := int(time.Since(a.replenished) / replaceInterval); n > 0 {
-		a.replacements = min(replaceBurst, a.replacements+n)
+// mayAdd reports whether another circuit may be added because no other takes a
+// stream, and counts it. Caller must hold a.mu.
+func (a *Assigner) mayAdd() bool {
+	if n := int(time.Since(a.replenished) / addInterval); n > 0 {
+		a.additions = min(addBurst, a.additions+n)
 		a.replenished = time.Now()
 	}
-	if a.replacements == 0 {
+	if a.additions == 0 {
 		return false
 	}
-	a.replacements--
+	a.additions--
 	return true
 }
 
@@ -436,8 +489,9 @@ func (a *Assigner) retireExpired() {
 
 // forget removes a circuit from the books. Caller must hold a.mu.
 func (a *Assigner) forget(u *assignment) {
-	for k, other := range a.mapping {
-		if other == u {
+	for k, circuits := range a.mapping {
+		circuits = slices.DeleteFunc(circuits, func(other *assignment) bool { return other == u })
+		if a.mapping[k] = circuits; len(circuits) == 0 {
 			delete(a.mapping, k)
 		}
 	}
@@ -483,9 +537,7 @@ func (a *Assigner) sweep() {
 
 	for _, m := range []map[*assignment]struct{}{a.circuits, a.retired} {
 		for u := range m {
-			if u.circ.StreamCount() > 0 {
-				u.lastUse = time.Now()
-			}
+			u.observe()
 		}
 	}
 	a.retireExpired()

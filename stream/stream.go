@@ -3,6 +3,7 @@ package stream
 import (
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -63,6 +64,9 @@ type Stream struct {
 // Begin opens a new stream to the given target (host:port) through the circuit.
 // It sends RELAY_BEGIN and waits for RELAY_CONNECTED.
 func Begin(circ *circuit.Circuit, target string) (*Stream, error) {
+	if strings.ContainsRune(target, 0) { // the relay would only read up to it
+		return nil, fmt.Errorf("target contains a NUL")
+	}
 	// RELAY_BEGIN payload: "host:port\0" + flags(4 bytes, all zero)
 	payload := make([]byte, len(target)+1+4)
 	copy(payload, target)
