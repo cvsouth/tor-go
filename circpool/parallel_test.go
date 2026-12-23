@@ -111,7 +111,7 @@ func TestFailedBuildsAreNotRepeatedAllAtOnce(t *testing.T) {
 			}
 			return 100 * time.Millisecond, nil
 		}}
-		p := NewPool(builder, PoolConfig{Size: 3})
+		p := NewPool(builder, PoolConfig{Size: 3, GetTimeout: 30 * time.Second})
 		defer p.Close()
 
 		if failed, _ := assignMany(p, 20); failed != 20 {
@@ -174,7 +174,7 @@ func TestExtraCallGetsCircuitIfAnotherTookIts(t *testing.T) {
 		p.mu.Unlock()
 
 		start := time.Now()
-		if _, err := p.getBefore(start.Add(20*time.Second), true, 0); err != nil {
+		if _, err := getWithin(p, 20*time.Second, true, 0); err != nil {
 			t.Error(err)
 		}
 		if d := time.Since(start); d > 5*time.Second {

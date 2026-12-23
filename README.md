@@ -70,7 +70,7 @@ chmod +x tor-client-linux-amd64
 The client accepts SOCKS5 connections at `127.0.0.1:9050`, or at another loopback address with `-socks-addr`. Only applications that are set to use this proxy go through Tor. Many of those that have no such setting work with `torsocks`.
 
 - **Names:** Have the application send names to the proxy. With `curl --socks5`, curl looks them up itself, and your DNS server learns which sites you visit. `curl --socks5-hostname` does not do that.
-- **Isolation:** Connections with different SOCKS usernames or passwords never share a circuit. Any values will do, for example `curl --proxy socks5h://alice:1@127.0.0.1:9050`.
+- **Isolation:** Connections with different SOCKS usernames or passwords never share a circuit. Any values will do, for example `curl --proxy socks5h://alice:1@127.0.0.1:9050`. About 10 minutes after the first use of a circuit, new connections move to another one, usually with another exit, even with the same username and password. Connections that are open stay where they are. For onion services, the 10 minutes start again with each new connection.
 - **Files:** The entry guards and the list of relays are kept in `~/.daphne/tor-cache`. Do not delete `guards.json` without need: the more guards a client uses, the more likely one of them is hostile.
 - **Debug log:** `-debug-log` writes one to a file. It names your guard and the other relays used, which can show which onion services you visited, so do not publish it.
 

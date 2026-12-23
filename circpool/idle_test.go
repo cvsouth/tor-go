@@ -1,0 +1,319 @@
+package circpool
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+// works is a script for a scriptedBuilder that needs a second for each circuit.
+func works(int) (time.Duration, error) { return time.Second, nil }
+
+// builds returns how many builds have started.
+func (b *scriptedBuilder) builds() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.started)
+}
+
+// healthy returns how many circuits a request could get at once.
+func healthy(p *Pool) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, entry := range p.ready {
+		if entry.isHealthy(p.config.MaxAge) {
+			n++
+		}
+	}
+	return n
+}
+
+func TestReadyCircuitsAreReplaced(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPool(&scriptedBuilder{script: works}, PoolConfig{Size: 3})
+		defer p.Close()
+		time.Sleep(5 * time.Minute)
+		if n := healthy(p); n != 3 {
+			t.Fatalf("%d circuits are ready, want 3", n)
+		}
+
+		p.mu.Lock()
+		for _, entry := range p.ready {
+			_ = entry.circ.Destroy() // as when the link breaks
+		}
+		p.mu.Unlock()
+		time.Sleep(sweepInterval + 2*time.Second)
+		if n := healthy(p); n != 3 {
+			t.Errorf("%d circuits are ready after they had died, want 3", n)
+		}
+
+		time.Sleep(p.config.MaxAge + sweepInterval + 2*time.Second)
+		if n := healthy(p); n != 3 {
+			t.Errorf("%d circuits are ready after they had expired, want 3", n)
+		}
+	})
+}
+
+func TestUnusedPoolStopsBuilding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		builder := &scriptedBuilder{script: works}
+		p := NewPool(builder, PoolConfig{Size: 3})
+		defer p.Close()
+		for range 2 {
+			time.Sleep(2*readyTime + p.config.MaxAge + sweepInterval)
+			if n := p.ReadyCount(); n != 0 {
+				t.Errorf("%d circuits are open although nobody uses the client", n)
+			}
+			n := builder.builds()
+			time.Sleep(24 * time.Hour)
+			if more := builder.builds() - n; more > 0 {
+				t.Errorf("%d builds in a day in which nobody used the client", more)
+			}
+
+			// Using it again wakes it up.
+			circ, err := p.Get()
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.discard(circ)
+			time.Sleep(5 * time.Second)
+			if n := healthy(p); n != 3 {
+				t.Errorf("%d circuits are ready after the next use, want 3", n)
+			}
+		}
+	})
+}
+
+// TestStreamsOnUsedCircuitsKeepPoolReady checks that a request counts as use of the
+// pool even if there is a circuit for it already.
+func TestStreamsOnUsedCircuitsKeepPoolReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		builder := &scriptedBuilder{script: works}
+		p := NewPool(builder, PoolConfig{Size: 3})
+		defer p.Close()
+		a := NewAssigner(p)
+		p.mu.Lock()
+		p.config.MaxAge = 24 * time.Hour // so that the host keeps its circuit
+		p.mu.Unlock()
+		first := assign(t, a, Request{Host: "a.com"})
+		for range 12 {
+			time.Sleep(readyTime / 2)
+			if assign(t, a, Request{Host: "a.com"}) != first {
+				t.Fatal("the host has got another circuit")
+			}
+		}
+
+		p.mu.Lock()
+		for _, entry := range p.ready {
+			_ = entry.circ.Destroy()
+		}
+		p.mu.Unlock()
+		time.Sleep(sweepInterval + 2*time.Second)
+		if n := healthy(p); n != 2 {
+			t.Errorf("%d circuits are ready, want 2", n)
+		}
+	})
+}
+
+// TestFewBuildsWithoutNetwork checks that a client that is offline does not try to
+// build circuits all the time, and still works soon after the network is back.
+func TestFewBuildsWithoutNetwork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var online atomic.Bool
+		builder := &scriptedBuilder{script: func(int) (time.Duration, error) {
+			if !online.Load() {
+				return 0, errors.New("network is unreachable")
+			}
+			return time.Second, nil
+		}}
+		p := NewPool(builder, PoolConfig{Size: 3, GetTimeout: 30 * time.Second})
+		defer p.Close()
+
+		time.Sleep(readyTime)
+		if n := builder.builds(); n > 45 {
+			t.Errorf("%d builds in half an hour without a network", n)
+		}
+
+		// A request makes it try more often.
+		n := builder.builds()
+		if _, err := p.Get(); err == nil {
+			t.Fatal("got a circuit without a network")
+		}
+		if n = builder.builds() - n; n < 5 || n > 10 {
+			t.Errorf("%d builds in the 30 s that a request waited, want 5 to 10", n)
+		}
+
+		time.Sleep(10 * time.Minute)
+		online.Store(true)
+		start := time.Now()
+		if _, err := p.Get(); err != nil {
+			t.Error(err)
+		}
+		if d := time.Since(start); d > maxRetryWait+2*time.Second {
+			t.Errorf("the first request with a network took %v", d)
+		}
+	})
+}
+
+// TestPoolRecoversAfterOutage checks that failures just after the network is back do not
+// make the pool wait as long as during the outage.
+func TestPoolRecoversAfterOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		online, successes, failures := false, 0, 0
+		builder := &scriptedBuilder{script: func(int) (time.Duration, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case !online:
+				return 0, errors.New("network is unreachable")
+			case successes == 1 && failures < 2: // the other two for the pool
+				failures++
+				return 0, errors.New("a relay does not answer")
+			}
+			successes++
+			return 0, nil
+		}}
+		p := NewPool(builder, PoolConfig{Size: 3})
+		defer p.Close()
+
+		time.Sleep(10 * time.Minute)
+		mu.Lock()
+		online = true
+		mu.Unlock()
+		for range 61 {
+			time.Sleep(time.Second)
+			if p.ReadyCount() > 0 {
+				break
+			}
+		}
+		time.Sleep(5 * time.Second)
+		if n := p.ReadyCount(); n != 3 || failures != 2 {
+			t.Errorf("%d circuits are ready after %d more failures, want 3 after 2", n, failures)
+		}
+	})
+}
+
+func TestWaitEndsWithItsContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		builder := &scriptedBuilder{script: func(int) (time.Duration, error) { return time.Minute, nil }}
+		p := NewPool(builder, PoolConfig{Size: 1})
+		defer p.Close()
+		a := NewAssigner(p)
+
+		for _, req := range []Request{{Host: "a.com"}, {Host: "b.com", Isolation: "alice"}} {
+			// The second call waits for the first to get the circuit.
+			ctx, cancel := context.WithCancel(context.Background())
+			first, second := make(chan error, 1), make(chan error, 1)
+			go func() { _, err := a.AssignContext(ctx, req); first <- err }()
+			synctest.Wait()
+			go func() { _, err := a.Assign(req); second <- err }()
+			time.Sleep(time.Second)
+			cancel()
+			synctest.Wait()
+			select {
+			case err := <-first:
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("%+v: error %v, want that the context was cancelled", req, err)
+				}
+			default:
+				t.Errorf("%+v: still waiting after its context was cancelled", req)
+			}
+			if err := <-second; err != nil {
+				t.Errorf("%+v: the other call failed too: %v", req, err)
+			}
+			if _, err := a.AssignContext(ctx, req); !errors.Is(err, context.Canceled) {
+				t.Errorf("%+v: got a circuit for nothing, error %v", req, err)
+			}
+		}
+	})
+}
+
+// TestRequestOutlastsAStall checks that a request survives that the guard does not
+// answer for more than a minute, as in C Tor.
+func TestRequestOutlastsAStall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		builder := &scriptedBuilder{script: func(int) (time.Duration, error) {
+			return max(65*time.Second-time.Since(start), time.Second), nil
+		}}
+		p := NewPool(builder, PoolConfig{Size: 3})
+		defer p.Close()
+		a := NewAssigner(p)
+		done := make(chan error)
+		for _, req := range []Request{{Host: "a.com"}, {Host: "a.com", Isolation: "alice"}} {
+			go func() { _, err := a.Assign(req); done <- err }()
+		}
+		for range 2 {
+			if err := <-done; err != nil {
+				t.Errorf("after %v: %v", time.Since(start), err)
+			}
+		}
+		if n := builder.builds(); n > 3+2 {
+			t.Errorf("%d builds for a pool of 3 and two requests", n)
+		}
+	})
+}
+
+// TestHostSharesIfNewCircuitsTakeTooLong checks that a request does not wait for a
+// circuit of its own for as long as it would if there were none at all.
+func TestHostSharesIfNewCircuitsTakeTooLong(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		builder := &scriptedBuilder{script: func(n int) (time.Duration, error) {
+			if n == 1 {
+				return time.Second, nil
+			}
+			return time.Hour, nil
+		}}
+		p := NewPool(builder, PoolConfig{Size: 2})
+		a := NewAssigner(p)
+		first := assign(t, a, Request{Host: "a.com"})
+		start := time.Now()
+		if assign(t, a, Request{Host: "b.com"}) != first {
+			t.Error("got a circuit that cannot be ready")
+		}
+		if d := time.Since(start); d > 30*time.Second {
+			t.Errorf("waited %v although there was a circuit", d)
+		}
+
+		// An isolated stream must not share, and the error says what is going on.
+		start = time.Now()
+		_, err := a.Assign(Request{Host: "b.com", Isolation: "alice"})
+		if err == nil || !strings.Contains(err.Error(), "builds in progress: 2") {
+			t.Errorf("error %v, want one that says that circuits are being built", err)
+		}
+		if d := time.Since(start); d != p.config.GetTimeout {
+			t.Errorf("gave up after %v, want %v", d, p.config.GetTimeout)
+		}
+		p.Close()
+	})
+}
+
+// TestExpiredCircuitIsNotShared is about a circuit that expires while a stream waits in
+// vain for one of its own.
+func TestExpiredCircuitIsNotShared(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		builder := &scriptedBuilder{script: func(n int) (time.Duration, error) {
+			if n == 1 {
+				return time.Second, nil // so that it expires between two sweeps
+			}
+			return time.Hour, nil
+		}}
+		p := NewPool(builder, PoolConfig{Size: 2})
+		a := NewAssigner(p)
+		first := assign(t, a, Request{Host: "a.com"})
+		end := openStream(t, first)
+		time.Sleep(p.config.MaxAge - shareAfter + time.Second)
+		if _, err := a.Assign(Request{Host: "b.com"}); err == nil {
+			t.Error("the stream was put on a circuit that has expired")
+		}
+		end()
+		p.Close()
+	})
+}

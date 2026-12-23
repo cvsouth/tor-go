@@ -1,6 +1,7 @@
 package circpool
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"slices"
@@ -22,6 +23,13 @@ func testAssigner(t *testing.T, builder CircuitBuilder, config PoolConfig) *Assi
 	p := NewPool(builder, config)
 	t.Cleanup(p.Close)
 	return newAssigner(p, 0, 5*time.Millisecond)
+}
+
+// getWithin is getBefore with a timeout.
+func getWithin(p *Pool, timeout time.Duration, extra bool, port uint16) (*poolEntry, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return p.getBefore(ctx, extra, port)
 }
 
 func assign(t *testing.T, a *Assigner, req Request) *circuit.Circuit {
@@ -121,25 +129,33 @@ func waitClosed(t *testing.T, circ *circuit.Circuit) {
 }
 
 func TestCircuitRotatesWithoutCuttingStreams(t *testing.T) {
-	a := testAssigner(t, &mockBuilder{}, PoolConfig{Size: 1})
-	req := Request{Host: "a.com"}
-	first := assign(t, a, req)
-	end := openStream(t, first)
+	for name, req := range map[string]Request{
+		"shared":   {Host: "a.com"},
+		"isolated": {Host: "a.com", Isolation: "alice"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := testAssigner(t, &mockBuilder{}, PoolConfig{Size: 1})
+			first := assign(t, a, req)
+			end := openStream(t, first)
 
-	age(t, a, first, 9*time.Minute)
-	if assign(t, a, req) != first {
-		t.Error("circuit replaced after 9 minutes")
+			for range 3 { // using it does not make it younger
+				age(t, a, first, 3*time.Minute)
+				if assign(t, a, req) != first {
+					t.Fatal("circuit replaced before 10 minutes of use")
+				}
+			}
+			age(t, a, first, time.Minute)
+			if assign(t, a, req) == first {
+				t.Error("new stream put on a circuit after 10 minutes of use")
+			}
+			time.Sleep(50 * time.Millisecond) // time for several sweeps
+			if !isCircuitHealthy(first) {
+				t.Fatal("circuit closed while it had a stream")
+			}
+			end()
+			waitClosed(t, first)
+		})
 	}
-	age(t, a, first, time.Minute)
-	if assign(t, a, req) == first {
-		t.Error("new stream put on a circuit after 10 minutes of use")
-	}
-	time.Sleep(50 * time.Millisecond) // time for several sweeps
-	if !isCircuitHealthy(first) {
-		t.Fatal("circuit closed while it had a stream")
-	}
-	end()
-	waitClosed(t, first)
 }
 
 func TestUnusedCircuitIsClosedAfterMaxAge(t *testing.T) {
@@ -149,28 +165,6 @@ func TestUnusedCircuitIsClosedAfterMaxAge(t *testing.T) {
 		age(t, a, circ, 10*time.Minute)
 		waitClosed(t, circ)
 	}
-}
-
-func TestIsolatedCircuitIsKeptWhileInUse(t *testing.T) {
-	a := testAssigner(t, &mockBuilder{}, PoolConfig{Size: 1})
-	req := Request{Host: "a.com", Isolation: "alice"}
-	circ := assign(t, a, req)
-
-	// Used again and again, and then for one long download.
-	for range 3 {
-		age(t, a, circ, 9*time.Minute)
-		if assign(t, a, req) != circ {
-			t.Fatal("the session of an application was moved to another circuit")
-		}
-	}
-	end := openStream(t, circ)
-	age(t, a, circ, time.Hour)
-	if assign(t, a, req) != circ {
-		t.Fatal("a session with an open stream was moved to another circuit")
-	}
-	end()
-	age(t, a, circ, time.Hour)
-	waitClosed(t, circ)
 }
 
 func TestIsolatedStreamsNeverShare(t *testing.T) {
@@ -233,7 +227,7 @@ func TestWaitingIsolatedStreamIsNotForgotten(t *testing.T) {
 	results := make(chan error, 2)
 	for _, extra := range []bool{false, true} {
 		go func() {
-			_, err := p.getBefore(time.Now().Add(5*time.Second), extra, 0)
+			_, err := getWithin(p, 5*time.Second, extra, 0)
 			results <- err
 		}()
 		<-waits

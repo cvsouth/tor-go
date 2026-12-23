@@ -15,9 +15,16 @@ import (
 const (
 	// maxAttempts is how many circuits a connection is tried on.
 	maxAttempts = 3
-	// retryWindow is how long new attempts are started. It leaves the last one
-	// enough time to finish within the client's two minutes.
+	// retryWindow limits the time spent on attempts, not counting the wait for
+	// circuits, after which no new one is started.
 	retryWindow = 45 * time.Second
+	// circuitWindow is for how long after the request it can wait for a circuit. C Tor
+	// gives up after two minutes (SocksTimeout). So does the connection with the
+	// application, and an attempt can take half a minute of that.
+	circuitWindow = 85 * time.Second
+	// otherExitWait is how long it waits for another circuit if an exit has already
+	// said that it cannot make the connection. The next one may say the same.
+	otherExitWait = 30 * time.Second
 )
 
 // Reasons in a RELAY_END message (tor-spec, "Closing streams").
@@ -53,6 +60,7 @@ func (s *Server) openStream(ctx context.Context, req circpool.Request, target st
 // it, tryCircuits tries others, until ctx is done. It returns the SOCKS reply.
 func (s *Server) tryCircuits(ctx context.Context, req circpool.Request, ask func(*circuit.Circuit) error) (byte, error) {
 	start := time.Now()
+	var asking time.Duration // time spent on attempts
 	var lastErr error
 	var unresolved []*circuit.Circuit // those whose exits could not resolve the name
 	resolvable := false               // whether another exit could
@@ -63,11 +71,15 @@ func (s *Server) tryCircuits(ctx context.Context, req circpool.Request, ask func
 			}
 		}
 	}()
-	for len(req.Avoid) < maxAttempts && time.Since(start) < retryWindow {
+	for len(req.Avoid) < maxAttempts {
+		wait := circuitWait(start, asking, lastErr)
+		if wait <= 0 {
+			break
+		}
+		circ, err := s.getCircuit(ctx, req, wait)
 		if ctx.Err() != nil {
 			return replyFailure, errAppGone
 		}
-		circ, err := s.getCircuit(req)
 		if err != nil {
 			if errors.Is(err, circpool.ErrNoExit) {
 				return replyNotAllowed, err
@@ -82,7 +94,9 @@ func (s *Server) tryCircuits(ctx context.Context, req circpool.Request, ask func
 			break
 		}
 
+		began := time.Now()
 		err = ask(circ)
+		asking += time.Since(began)
 		if err == nil {
 			resolvable = true
 			s.opened(req, circ)
@@ -101,6 +115,19 @@ func (s *Server) tryCircuits(ctx context.Context, req circpool.Request, ask func
 		}
 	}
 	return failureReply(lastErr), lastErr
+}
+
+// circuitWait returns how long to wait for the circuit of the next attempt, 0 or less if
+// it is too late for one. lastErr is why the last attempt failed, if there was one.
+func circuitWait(start time.Time, asking time.Duration, lastErr error) time.Duration {
+	if asking >= retryWindow {
+		return 0
+	}
+	wait := circuitWindow - time.Since(start)
+	if _, answered := endReason(lastErr); answered {
+		wait = min(wait, otherExitWait)
+	}
+	return wait
 }
 
 // failureReply returns the SOCKS reply for a stream that could not be opened. It is the
@@ -123,9 +150,11 @@ func failureReply(err error) byte {
 	return replyFailure
 }
 
-func (s *Server) getCircuit(req circpool.Request) (*circuit.Circuit, error) {
+func (s *Server) getCircuit(ctx context.Context, req circpool.Request, wait time.Duration) (*circuit.Circuit, error) {
 	if s.Assigner != nil {
-		return s.Assigner.Assign(req)
+		ctx, cancel := context.WithTimeout(ctx, wait)
+		defer cancel()
+		return s.Assigner.AssignContext(ctx, req)
 	}
 	if s.GetCirc == nil {
 		return nil, errors.New("the server has neither an Assigner nor GetCirc")
