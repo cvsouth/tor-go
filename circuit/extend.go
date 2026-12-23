@@ -60,6 +60,7 @@ func (c *Circuit) Extend(relayInfo *descriptor.RelayInfo, logger *slog.Logger) e
 	extend2Payload := buildExtend2Payload(relayInfo, c.ExtendByEd25519ID, clientData)
 
 	c.Link.ExpectAnswer()
+	c.Link.StartPadding()
 
 	// Encrypt and send as RELAY_EARLY atomically under the mutex
 	// to prevent another goroutine from interleaving between encrypt and write.
