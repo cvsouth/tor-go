@@ -32,6 +32,38 @@ curl --socks5-hostname 127.0.0.1:9050 https://check.torproject.org/api/ip
 # {"IsTor":true,"IP":"..."}
 ```
 
+### Release binaries
+
+Every [release](https://github.com/cvsouth/tor-go/releases/latest) has binaries for Linux, macOS and Windows. Download one together with its signature:
+
+```sh
+curl -fLO "https://github.com/cvsouth/tor-go/releases/latest/download/tor-client-linux-amd64{,.sigstore.json}"
+```
+
+Then check with [cosign](https://github.com/sigstore/cosign) that this repository's release workflow built it from the `main` branch:
+
+```sh
+cosign verify-blob tor-client-linux-amd64 \
+  --bundle tor-client-linux-amd64.sigstore.json \
+  --certificate-identity https://github.com/cvsouth/tor-go/.github/workflows/release.yml@refs/heads/main \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+# Verified OK
+```
+
+Or with the [GitHub CLI](https://cli.github.com), signed in to GitHub. It needs version 2.49 or newer, which some Linux distributions do not have yet:
+
+```sh
+gh attestation verify tor-client-linux-amd64 --repo cvsouth/tor-go \
+  --signer-workflow cvsouth/tor-go/.github/workflows/release.yml --source-ref refs/heads/main
+```
+
+`checksums.txt` alone only shows that a download is complete, not where it comes from.
+
+```sh
+chmod +x tor-client-linux-amd64
+./tor-client-linux-amd64 -version
+```
+
 ## Using the proxy
 
 The client accepts SOCKS5 connections at `127.0.0.1:9050`, or at another loopback address with `-socks-addr`. Only applications that are set to use this proxy go through Tor.
