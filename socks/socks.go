@@ -23,6 +23,7 @@ import (
 
 	"github.com/cvsouth/tor-go/circpool"
 	"github.com/cvsouth/tor-go/circuit"
+	"github.com/cvsouth/tor-go/internal/warnlimit"
 	"github.com/cvsouth/tor-go/onion"
 )
 
@@ -96,6 +97,8 @@ type Server struct {
 	WaitReady func() error
 
 	Logger *slog.Logger
+
+	refusals warnlimit.Limit
 
 	mu     sync.Mutex             // guards open and closed
 	open   map[io.Closer]struct{} // the listeners and connections, which Close closes
@@ -256,13 +259,13 @@ func (s *Server) handleConn(conn net.Conn) {
 	// SOCKS5 version handshake
 	isolation, err := s.doHandshake(conn)
 	if err != nil {
-		s.Logger.Debug("handshake failed", "error", err)
+		s.logNoRequest("handshake failed", err)
 		return
 	}
 
 	cmd, target, err := s.readRequest(conn)
 	if err != nil {
-		s.Logger.Debug("request failed", "error", err)
+		s.logNoRequest("request failed", err)
 		return
 	}
 	if s.WaitReady != nil {
@@ -405,11 +408,11 @@ func (s *Server) doHandshake(conn net.Conn) (isolation string, err error) {
 		return "", fmt.Errorf("read version: %w", err)
 	}
 	if buf[0] != 0x05 {
-		return "", fmt.Errorf("unsupported SOCKS version: %d", buf[0])
+		return "", fmt.Errorf("SOCKS version %d: %w", buf[0], wrongProtocol(buf[0]))
 	}
 	methods := buf[:buf[1]]
 	if len(methods) == 0 {
-		return "", fmt.Errorf("no methods offered")
+		return "", fmt.Errorf("no methods offered: %w", errProtocol)
 	}
 	if _, err := io.ReadFull(conn, methods); err != nil {
 		return "", fmt.Errorf("read methods: %w", err)
@@ -428,7 +431,7 @@ func (s *Server) doHandshake(conn net.Conn) (isolation string, err error) {
 		return "", err
 	default:
 		_, _ = conn.Write([]byte{0x05, methodUnacceptable})
-		return "", fmt.Errorf("client offers no supported authentication method")
+		return "", errNoMethod
 	}
 }
 
@@ -439,7 +442,7 @@ func (s *Server) readRequest(conn net.Conn) (cmd byte, target string, err error)
 		return 0, "", fmt.Errorf("read request header: %w", err)
 	}
 	if hdr[0] != 0x05 {
-		return 0, "", fmt.Errorf("bad version: %d", hdr[0])
+		return 0, "", fmt.Errorf("version %d: %w", hdr[0], errProtocol)
 	}
 	var host string
 	switch hdr[3] {
@@ -460,7 +463,7 @@ func (s *Server) readRequest(conn net.Conn) (cmd byte, target string, err error)
 		}
 		host = string(domain)
 		if host == "" {
-			return 0, "", fmt.Errorf("empty domain name")
+			return 0, "", fmt.Errorf("empty name: %w", errBadHost)
 		}
 	case addrIPv6:
 		var addr [16]byte
@@ -469,7 +472,7 @@ func (s *Server) readRequest(conn net.Conn) (cmd byte, target string, err error)
 		}
 		host = netip.AddrFrom16(addr).String()
 	default:
-		return 0, "", fmt.Errorf("unknown address type: %d", hdr[3])
+		return 0, "", fmt.Errorf("address type %d: %w", hdr[3], errProtocol)
 	}
 
 	// Read port (2 bytes, big endian)
@@ -482,7 +485,7 @@ func (s *Server) readRequest(conn net.Conn) (cmd byte, target string, err error)
 	// Only now, because closing a connection with unread data can destroy the reply.
 	if cmd = hdr[1]; cmd != cmdConnect && cmd != cmdResolve {
 		sendReply(conn, replyBadCommand)
-		return 0, "", fmt.Errorf("unsupported command: %d", cmd)
+		return 0, "", fmt.Errorf("command %d: %w", cmd, errCommand)
 	}
 	host, err = checkHost(host)
 	if err != nil {

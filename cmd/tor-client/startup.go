@@ -160,7 +160,7 @@ func notReady(err error, offline bool, wait time.Duration) string {
 	var clock *clockError
 	switch {
 	case offline:
-		reason, next = "there is no network connection.", "It will start when there is one."
+		reason, next = "there is no IPv4 network connection.", "It will start when there is one."
 	case errors.As(err, &clock) && clock.slow():
 		reason += "\nPlease check the date, the time and the time zone."
 	case clock != nil:

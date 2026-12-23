@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -347,6 +348,88 @@ func TestSetupLoggingDebugLogIsOptIn(t *testing.T) {
 	if text, err := os.ReadFile(path); err != nil || !strings.Contains(string(text), "192.0.2.1:443") {
 		t.Fatalf("debug log is %q (err %v)", text, err)
 	}
+}
+
+// TestDebugLogIsPrivate verifies that other users cannot read the debug log if the file
+// was there before, or that the user is told that they can.
+func TestDebugLogIsPrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("files have no mode that says who can read them")
+	}
+	for _, tc := range []struct {
+		name       string
+		mode, want os.FileMode
+		link       bool
+		says       string
+	}{
+		{"private", 0600, 0600, false, ""},
+		{"readable", 0644, 0600, false, "permissions were changed"},
+		{"readable by the group", 0640, 0600, false, "permissions were changed"},
+		{"link", 0644, 0644, true, "other users can read the debug log"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			file := filepath.Join(dir, "file")
+			if err := os.WriteFile(file, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(file, tc.mode); err != nil { // whatever the umask is
+				t.Fatal(err)
+			}
+			path := file
+			if tc.link {
+				path = filepath.Join(dir, "link")
+				if err := os.Symlink(file, path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			output := stdoutOf(t, func() {
+				_, logFile := setupLogging(path)
+				_ = logFile.Close()
+			})
+			if info, err := os.Stat(file); err != nil || info.Mode().Perm() != tc.want {
+				t.Errorf("mode %v (%v), want %v", info.Mode(), err, tc.want)
+			}
+			if tc.says == "" && output != "" || !strings.Contains(output, tc.says) {
+				t.Errorf("printed %q, want %q", output, tc.says)
+			}
+		})
+	}
+}
+
+// TestDebugLogToDevice verifies that the client does not change the mode of something
+// that is not an ordinary file.
+func TestDebugLogToDevice(t *testing.T) {
+	before, err := os.Stat(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := stdoutOf(t, func() {
+		_, logFile := setupLogging(os.DevNull)
+		_ = logFile.Close()
+	})
+	if after, err := os.Stat(os.DevNull); err != nil || after.Mode() != before.Mode() || output != "" {
+		t.Errorf("%s: mode %v (%v), was %v; printed %q", os.DevNull, after.Mode(), err, before.Mode(), output)
+	}
+}
+
+// stdoutOf returns what f prints.
+func stdoutOf(t *testing.T, f func()) string {
+	t.Helper()
+	out, err := os.Create(filepath.Join(t.TempDir(), "stdout"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = out.Close() }()
+	saved := os.Stdout
+	os.Stdout = out
+	defer func() { os.Stdout = saved }()
+	f()
+	text, err := os.ReadFile(out.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(text)
 }
 
 // TestCountNtorKeys verifies the countNtorKeys helper.

@@ -1,7 +1,6 @@
 package socks
 
 import (
-	"errors"
 	"net/netip"
 	"regexp"
 	"strings"
@@ -27,11 +26,6 @@ var internalPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("fe80::/10"),
 	netip.MustParsePrefix("fec0::/10"),
 }
-
-var (
-	errBadHost      = errors.New("not a valid host name or IP address")
-	errInternalHost = errors.New("internal addresses cannot be reached through Tor")
-)
 
 // checkHost returns the host of a request in the form to use from here on, or an
 // error, which does not contain the host, if it must not be sent into Tor.
