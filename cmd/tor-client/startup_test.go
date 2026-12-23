@@ -140,10 +140,10 @@ func TestStartUpOnRequest(t *testing.T) {
 			if took := time.Since(asked); tc.err == unreachable && took > minRefreshRetry+changeCheckInterval {
 				t.Errorf("%s: started %v after the request", tc.name, took)
 			}
+			<-requests.started // which can be later than the end of the request
 			if made < tc.min || made > tc.max {
 				t.Errorf("%s: %d attempts, want %d to %d", tc.name, made, tc.min, tc.max)
 			}
-			<-requests.started
 		})
 	}
 }
@@ -345,12 +345,14 @@ func TestInterruptWhileNotReady(t *testing.T) {
 		t.Fatal(err)
 	}
 	timeout := time.AfterFunc(20*time.Second, func() { _ = cmd.Process.Kill() })
-	lines, waiting, proxy := bufio.NewScanner(out), false, ""
+	lines, notReady, waiting, proxy := bufio.NewScanner(out), false, false, ""
 	for lines.Scan() {
 		if _, addr, ok := strings.Cut(lines.Text(), "Starting SOCKS5 proxy on "); ok {
 			proxy = strings.TrimSuffix(addr, "...")
 		}
-		if strings.Contains(lines.Text(), "Press Ctrl-C to quit") {
+		// The two messages can come in either order.
+		notReady = notReady || strings.Contains(lines.Text(), "Press Ctrl-C to quit")
+		if notReady && proxy != "" && !waiting {
 			waiting = true
 			checkRequestWaits(t, proxy)
 			if err := cmd.Process.Signal(os.Interrupt); err != nil {
