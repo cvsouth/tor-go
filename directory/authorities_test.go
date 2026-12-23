@@ -199,7 +199,7 @@ func TestFetchAuthorityDescriptorHTTPError(t *testing.T) {
 func TestFetchAuthorityDescriptorMissingNtorKey(t *testing.T) {
 	// Serve a descriptor that's missing the ntor-onion-key line.
 	// Fingerprint must be 20 hex bytes (40 chars) with spaces every 4 chars.
-	body := "router test 127.0.0.1 9001 0 0\nfingerprint AAAA BBBB CCCC DDDD EEEE FFFF 0000 1111 2222 3333\n"
+	body := "router test 127.0.0.1 9001 0 0\nfingerprint AAAA BBBB CCCC DDDD EEEE FFFF 0000 1111 2222 3333\nrouter-signature\n"
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(body))

@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -60,7 +61,13 @@ func buildSignedDescriptor(t testing.TB) (string, *rsa.PrivateKey) {
 	fmt.Fprintf(&sb, "ntor-onion-key %s\n", ntorB64)
 	sb.WriteString("router-signature\n")
 
-	signedContent := sb.String()
+	return signDescriptor(t, privKey, sb.String()), privKey
+}
+
+// signDescriptor appends a valid signature block to signedContent, which must
+// end with "router-signature\n".
+func signDescriptor(t testing.TB, privKey *rsa.PrivateKey, signedContent string) string {
+	t.Helper()
 
 	// Sign: SHA-1 of the signed content, then PKCS#1 v1.5 with crypto.Hash(0)
 	digest := sha1.Sum([]byte(signedContent))
@@ -71,6 +78,8 @@ func buildSignedDescriptor(t testing.TB) (string, *rsa.PrivateKey) {
 	sigB64 := base64.StdEncoding.EncodeToString(sigBytes)
 
 	// Append the signature PEM block
+	var sb strings.Builder
+	sb.WriteString(signedContent)
 	sb.WriteString("-----BEGIN SIGNATURE-----\n")
 	// Wrap at 64 chars per line (standard PEM)
 	for i := 0; i < len(sigB64); i += 64 {
@@ -83,7 +92,7 @@ func buildSignedDescriptor(t testing.TB) (string, *rsa.PrivateKey) {
 	}
 	sb.WriteString("-----END SIGNATURE-----\n")
 
-	return sb.String(), privKey
+	return sb.String()
 }
 
 func TestParseDescriptor(t *testing.T) {
@@ -232,14 +241,14 @@ func TestParseDescriptorMissingRouterSignatureError(t *testing.T) {
 }
 
 func TestParseDescriptorMissingFields(t *testing.T) {
-	_, err := ParseDescriptor("router Test 1.2.3.4 9001 0 0\n")
+	_, err := ParseDescriptor("router Test 1.2.3.4 9001 0 0\nrouter-signature\n")
 	if err == nil {
 		t.Fatal("expected error for missing fingerprint")
 	}
 }
 
 func TestParseDescriptorBadNtorKey(t *testing.T) {
-	desc := "router Test 1.2.3.4 9001 0 0\nfingerprint ABCD EF01 2345 6789 ABCD EF01 2345 6789 ABCD EF01\nntor-onion-key !!!invalid-base64!!!\n"
+	desc := "router Test 1.2.3.4 9001 0 0\nfingerprint ABCD EF01 2345 6789 ABCD EF01 2345 6789 ABCD EF01\nntor-onion-key !!!invalid-base64!!!\nrouter-signature\n"
 	_, err := ParseDescriptor(desc)
 	if err == nil {
 		t.Fatal("expected error for bad ntor-onion-key")
@@ -247,7 +256,7 @@ func TestParseDescriptorBadNtorKey(t *testing.T) {
 }
 
 func TestParseDescriptorShortNtorKey(t *testing.T) {
-	desc := "router Test 1.2.3.4 9001 0 0\nfingerprint ABCD EF01 2345 6789 ABCD EF01 2345 6789 ABCD EF01\nntor-onion-key AQID\n"
+	desc := "router Test 1.2.3.4 9001 0 0\nfingerprint ABCD EF01 2345 6789 ABCD EF01 2345 6789 ABCD EF01\nntor-onion-key AQID\nrouter-signature\n"
 	_, err := ParseDescriptor(desc)
 	if err == nil {
 		t.Fatal("expected error for short ntor-onion-key")
@@ -384,7 +393,7 @@ func TestParseDescriptorSignatureInvalidBase64(t *testing.T) {
 
 func TestParseDescriptorMalformedRouterLine(t *testing.T) {
 	// router line with too few fields should error
-	desc := "router Test 1.2.3.4\nfingerprint ABCD EF01 2345 6789 ABCD EF01 2345 6789 ABCD EF01\nntor-onion-key AQID\n"
+	desc := "router Test 1.2.3.4\nfingerprint ABCD EF01 2345 6789 ABCD EF01 2345 6789 ABCD EF01\nntor-onion-key AQID\nrouter-signature\n"
 	_, err := ParseDescriptor(desc)
 	if err == nil {
 		t.Fatal("expected error for malformed router line")
@@ -395,7 +404,7 @@ func TestParseDescriptorMalformedRouterLine(t *testing.T) {
 }
 
 func TestParseDescriptorBadORPort(t *testing.T) {
-	desc := "router Test 1.2.3.4 notaport 0 0\nfingerprint ABCD EF01 2345 6789 ABCD EF01 2345 6789 ABCD EF01\nntor-onion-key AQID\n"
+	desc := "router Test 1.2.3.4 notaport 0 0\nfingerprint ABCD EF01 2345 6789 ABCD EF01 2345 6789 ABCD EF01\nntor-onion-key AQID\nrouter-signature\n"
 	_, err := ParseDescriptor(desc)
 	if err == nil {
 		t.Fatal("expected error for bad OR port")
@@ -454,7 +463,7 @@ func TestParseDescriptorWrongKeySignature(t *testing.T) {
 }
 
 func TestParseDescriptorBadFingerprintHex(t *testing.T) {
-	desc := "router Test 1.2.3.4 9001 0 0\nfingerprint ZZZZ ZZZZ ZZZZ ZZZZ ZZZZ ZZZZ ZZZZ ZZZZ ZZZZ ZZZZ\nntor-onion-key AQID\n"
+	desc := "router Test 1.2.3.4 9001 0 0\nfingerprint ZZZZ ZZZZ ZZZZ ZZZZ ZZZZ ZZZZ ZZZZ ZZZZ ZZZZ ZZZZ\nntor-onion-key AQID\nrouter-signature\n"
 	_, err := ParseDescriptor(desc)
 	if err == nil {
 		t.Fatal("expected error for bad fingerprint hex")
@@ -465,7 +474,7 @@ func TestParseDescriptorBadFingerprintHex(t *testing.T) {
 }
 
 func TestParseDescriptorShortFingerprint(t *testing.T) {
-	desc := "router Test 1.2.3.4 9001 0 0\nfingerprint ABCD EF01\nntor-onion-key AQID\n"
+	desc := "router Test 1.2.3.4 9001 0 0\nfingerprint ABCD EF01\nntor-onion-key AQID\nrouter-signature\n"
 	_, err := ParseDescriptor(desc)
 	if err == nil {
 		t.Fatal("expected error for short fingerprint")
@@ -476,7 +485,7 @@ func TestParseDescriptorShortFingerprint(t *testing.T) {
 }
 
 func TestExtractSignedContentMissingRouter(t *testing.T) {
-	_, err := extractSignedContent("no-router-line\nrouter-signature\n")
+	_, _, err := extractSignedContent("no-router-line\nrouter-signature\n")
 	if err == nil {
 		t.Fatal("expected error for missing 'router '")
 	}
@@ -487,7 +496,7 @@ func TestExtractSignedContentMissingRouter(t *testing.T) {
 
 func TestExtractSignedContentRouterNotAtLineStart(t *testing.T) {
 	// "router " appears mid-line — should be rejected
-	_, err := extractSignedContent("somethrouter foo\nrouter-signature\n")
+	_, _, err := extractSignedContent("somethrouter foo\nrouter-signature\n")
 	if err == nil {
 		t.Fatal("expected error when 'router ' is not at start of line")
 	}
@@ -498,7 +507,7 @@ func TestExtractSignedContentRouterNotAtLineStart(t *testing.T) {
 
 func TestExtractSignedContentRouterSignatureNotAtLineStart(t *testing.T) {
 	// "router-signature\n" appears mid-line — should be rejected
-	_, err := extractSignedContent("router foo\nxrouter-signature\n")
+	_, _, err := extractSignedContent("router foo\nxrouter-signature\n")
 	if err == nil {
 		t.Fatal("expected error when 'router-signature' is not at start of line")
 	}
@@ -509,7 +518,7 @@ func TestExtractSignedContentRouterSignatureNotAtLineStart(t *testing.T) {
 
 func TestExtractSignedContentAnchored(t *testing.T) {
 	// Both markers at start of line — should succeed
-	content, err := extractSignedContent("router foo bar 9001 0 0\nstuff\nrouter-signature\n")
+	content, _, err := extractSignedContent("router foo bar 9001 0 0\nstuff\nrouter-signature\n")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -522,7 +531,7 @@ func TestExtractSignedContentAnchored(t *testing.T) {
 }
 
 func TestExtractSignedContentMissingRouterSignature(t *testing.T) {
-	_, err := extractSignedContent("router Test 1.2.3.4 9001 0 0\nno-sig-line\n")
+	_, _, err := extractSignedContent("router Test 1.2.3.4 9001 0 0\nno-sig-line\n")
 	if err == nil {
 		t.Fatal("expected error for missing 'router-signature'")
 	}
@@ -645,7 +654,7 @@ func TestExtractSignedContentCRLF(t *testing.T) {
 	lfText := "router foo bar 9001 0 0\nstuff\nrouter-signature\n"
 	crlfText := strings.ReplaceAll(lfText, "\n", "\r\n")
 
-	content, err := extractSignedContent(crlfText)
+	content, _, err := extractSignedContent(crlfText)
 	if err != nil {
 		t.Fatalf("extractSignedContent with CRLF: %v", err)
 	}
@@ -654,6 +663,112 @@ func TestExtractSignedContentCRLF(t *testing.T) {
 	}
 	if !strings.HasSuffix(content, "router-signature\n") {
 		t.Fatal("content should end with 'router-signature\\n' after normalization")
+	}
+}
+
+// unsignedFields is descriptor text an attacker could add outside the signed bytes.
+var unsignedFields = "router Evil 6.6.6.6 666 0 0\n" +
+	"ntor-onion-key " + base64.RawStdEncoding.EncodeToString(make([]byte, 32)) + "\n"
+
+func TestParseDescriptorIgnoresUnsignedText(t *testing.T) {
+	desc, _ := buildSignedDescriptor(t)
+	otherDesc, _ := buildSignedDescriptor(t)
+	want, err := ParseDescriptor(desc)
+	if err != nil {
+		t.Fatalf("ParseDescriptor: %v", err)
+	}
+
+	beginMarker := "-----BEGIN SIGNATURE-----\n"
+	for name, text := range map[string]string{
+		"fields after signature":     desc + unsignedFields,
+		"fields before signature":    strings.Replace(desc, beginMarker, unsignedFields+beginMarker, 1),
+		"descriptor after signature": desc + otherDesc,
+		"signature before router":    otherDesc[strings.Index(otherDesc, "router-signature\n"):] + desc,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := ParseDescriptor(text)
+			if err != nil {
+				t.Fatalf("ParseDescriptor: %v", err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("unsigned text changed the result:\ngot  %+v\nwant %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestParseDescriptorUnsignedTextCannotSupplyField(t *testing.T) {
+	desc, privKey := buildSignedDescriptor(t)
+	// Sign a descriptor that has no ntor-onion-key, then supply one outside the signed bytes.
+	keyIdx := strings.Index(desc, "ntor-onion-key ")
+	desc = signDescriptor(t, privKey, desc[:keyIdx]+"router-signature\n")
+	ntorLine := unsignedFields[strings.Index(unsignedFields, "ntor-onion-key "):]
+
+	for name, text := range map[string]string{
+		"before router":   ntorLine + desc,
+		"after signature": desc + ntorLine,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := ParseDescriptor(text)
+			if err == nil {
+				t.Fatal("ntor-onion-key was taken from outside the signed bytes")
+			}
+			if !strings.Contains(err.Error(), "missing ntor-onion-key") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestParseDescriptorRepeatedField(t *testing.T) {
+	desc, privKey := buildSignedDescriptor(t)
+	signedContent := desc[:strings.Index(desc, "-----BEGIN SIGNATURE-----")]
+	body := strings.TrimSuffix(signedContent, "router-signature\n")
+	lineFrom := func(keyword, end string) string {
+		item := body[strings.Index(body, keyword):]
+		return item[:strings.Index(item, end)+len(end)]
+	}
+
+	for keyword, item := range map[string]string{
+		"router":         lineFrom("router ", "\n"),
+		"fingerprint":    lineFrom("fingerprint ", "\n"),
+		"ntor-onion-key": lineFrom("ntor-onion-key ", "\n"),
+		"signing-key":    lineFrom("signing-key\n", "-----END RSA PUBLIC KEY-----\n"),
+	} {
+		t.Run(keyword, func(t *testing.T) {
+			// The signature is valid, so only the repeat can be the reason to reject.
+			_, err := ParseDescriptor(signDescriptor(t, privKey, body+item+"router-signature\n"))
+			if err == nil {
+				t.Fatalf("expected error for repeated %s", keyword)
+			}
+			if !strings.Contains(err.Error(), keyword+": appears more than once") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+// misorderedDescriptors returns descriptors whose start and end markers are in
+// the wrong order. Both used to cause a slice bounds panic.
+func misorderedDescriptors(t testing.TB) map[string]string {
+	t.Helper()
+	desc, _ := buildSignedDescriptor(t)
+	sigIdx := strings.Index(desc, "router-signature\n")
+	signedContent := desc[:sigIdx] + "router-signature\n"
+	return map[string]string{
+		"END SIGNATURE before BEGIN": signedContent +
+			"x-----END SIGNATURE-----\n-----BEGIN SIGNATURE-----\n-----END SIGNATURE-----\n",
+		"router-signature before router": desc[sigIdx:] + desc[:sigIdx],
+	}
+}
+
+func TestParseDescriptorMisorderedMarkers(t *testing.T) {
+	for name, text := range misorderedDescriptors(t) {
+		t.Run(name, func(t *testing.T) {
+			if _, err := ParseDescriptor(text); err == nil {
+				t.Fatal("expected error for misordered markers")
+			}
+		})
 	}
 }
 
