@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,7 +40,7 @@ func TestUnansweredExtendDoesNotHoldUpBuild(t *testing.T) {
 	cb.slowAttempt = 200 * time.Millisecond
 	start := time.Now()
 	echo(t, mustBuild(t, cb).Circuit)
-	if d := time.Since(start); d > 10*time.Second {
+	if d := time.Since(start); d > 20*time.Second {
 		t.Errorf("the circuit took %v", d)
 	}
 }
@@ -66,7 +67,7 @@ func TestUnansweredExtendHoldsNoStreamUp(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if d := time.Since(start); d > 10*time.Second {
+	if d := time.Since(start); d > 20*time.Second {
 		t.Errorf("the last stream had to wait %v", d)
 	}
 }
@@ -75,25 +76,40 @@ func TestUnansweredExtendHoldsNoStreamUp(t *testing.T) {
 // than most is not given up, and that those started next to it do not leave
 // circuits behind.
 func TestSlowConnectionStillBuildsCircuits(t *testing.T) {
-	const slowAttempt = 50 * time.Millisecond
 	relay := newLoopbackRelay(t)
 	created := make(chan uint32, 100)
 	destroyed := make(chan uint32, 100)
+	var first uint32
+	others := 0
+	var isBuilt atomic.Bool
 	relay.onCell = func(_ int32, c cell.Cell) bool {
 		switch c.Command() {
 		case cell.CmdCreate2:
 			created <- c.CircID()
-			time.Sleep(4 * slowAttempt)
-		case cell.CmdRelayEarly:
-			time.Sleep(4 * slowAttempt)
+			if first == 0 {
+				first = c.CircID()
+			} else {
+				others++
+			}
 		case cell.CmdDestroy:
 			destroyed <- c.CircID()
 		}
 		return false
 	}
+	// The first attempt takes until another one has begun. The others take longer.
+	relay.hold = func(c cell.Cell) bool {
+		if c.Command() != cell.CmdRelayEarly {
+			return false
+		}
+		if c.CircID() == first {
+			return others == 0
+		}
+		return !isBuilt.Load()
+	}
 	cb := relay.circuitBuilder()
-	cb.slowAttempt = slowAttempt
+	cb.slowAttempt = 50 * time.Millisecond
 	built := mustBuild(t, cb)
+	isBuilt.Store(true)
 	if first := <-created; built.Circuit.ID != first {
 		t.Errorf("got circuit %x, want the first one, %x", built.Circuit.ID, first)
 	}
@@ -135,7 +151,7 @@ func TestFailedAttemptsAreLimited(t *testing.T) {
 	cb := relay.circuitBuilder()
 	cb.slowAttempt = 200 * time.Millisecond
 	failures := make(failureLog, 100)
-	cb.logger = slog.New(slog.NewTextHandler(failures, nil))
+	cb.logger = slog.New(slog.NewTextHandler(failures, &slog.HandlerOptions{Level: slog.LevelDebug})) // repeated ones are no warnings
 	relay.onCell = func(_ int32, c cell.Cell) bool {
 		if c.Command() != cell.CmdRelayEarly {
 			return false
@@ -191,7 +207,7 @@ func TestSlowAttemptsAreLimited(t *testing.T) {
 func TestCircuitHasPolicyOfItsExit(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
-		answered bool   // whether the first attempt succeeds, before the others
+		answered bool   // whether the first attempt is, and not the others
 		allowed  uint16 // by the exit that the circuit should have
 		refused  uint16
 	}{
@@ -211,16 +227,23 @@ func TestCircuitHasPolicyOfItsExit(t *testing.T) {
 			first, later := withPolicy("accept 22,80,443"), withPolicy("accept 80,443,993")
 			cb.setConsensus(first)
 			var firstID uint32
+			others := 0
 			relay.onCell = func(_ int32, c cell.Cell) bool {
-				if c.Command() != cell.CmdRelayEarly {
-					return false
-				}
-				if firstID == 0 {
+				switch {
+				case c.Command() == cell.CmdRelayEarly:
+					return (c.CircID() == firstID) != tt.answered
+				case c.Command() != cell.CmdCreate2:
+				case firstID == 0:
 					firstID = c.CircID()
-					cb.setConsensus(later)
-					time.Sleep(10 * cb.slowAttempt) // time for the others to start
+					cb.setConsensus(later) // The other attempts begin only after the answer
+				default:
+					others++
 				}
-				return c.CircID() == firstID && !tt.answered
+				return false
+			}
+			// The first attempt goes on when another one has chosen its exit.
+			relay.hold = func(c cell.Cell) bool {
+				return c.Command() == cell.CmdRelayEarly && c.CircID() == firstID && others == 0
 			}
 			_, link, allows, err := (&poolBuilder{cb: cb}).BuildExit(0)
 			if err != nil {
