@@ -2,6 +2,7 @@ package circpool
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -255,28 +256,110 @@ func TestIsolatedStreamsDoNotFallBackToSharing(t *testing.T) {
 	}
 }
 
-func TestIsolatedCircuitsAreLimited(t *testing.T) {
-	builder := &mockBuilder{}
-	a := testAssigner(t, builder, PoolConfig{Size: 1, MaxExtra: 2})
-	alice := assign(t, a, Request{Isolation: "alice"})
-	endAlice := openStream(t, alice)
-	bob := assign(t, a, Request{Isolation: "bob"})
-	defer openStream(t, bob)()
+// TestUnusedCircuitsAreLimited checks that circuits without streams are limited, that a
+// request over the limit waits until one can be closed, and that circuits with streams do
+// not count.
+func TestUnusedCircuitsAreLimited(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPool(&mockBuilder{}, PoolConfig{Size: 1, MaxExtra: 2})
+		defer p.Close()
+		a := NewAssigner(p)
+		session := func(name string) Request { return Request{Host: "a.com", Isolation: name} }
 
-	if _, err := a.Assign(Request{Isolation: "carol"}); err == nil {
-		t.Fatal("a third isolated circuit was allowed")
-	}
-	assign(t, a, Request{Host: "a.com"}) // streams without isolation still work
+		start := time.Now()
+		var busy []*circuit.Circuit
+		var ends []func()
+		for i := range 10 {
+			circ := assign(t, a, session(fmt.Sprint("busy", i)))
+			ends = append(ends, openStream(t, circ))
+			busy = append(busy, circ)
+		}
+		alice := assign(t, a, session("alice"))
+		time.Sleep(time.Second)
+		bob := assign(t, a, session("bob"))
+		if d := time.Since(start); d != time.Second {
+			t.Errorf("circuits with streams kept others waiting for %v", d-time.Second)
+		}
 
-	endAlice()
-	carol := assign(t, a, Request{Isolation: "carol"})
-	if carol == alice || carol == bob {
-		t.Fatal("carol was given a circuit of somebody else")
-	}
-	waitClosed(t, alice)
-	if !isCircuitHealthy(bob) {
-		t.Fatal("a circuit with a stream was closed to make room")
-	}
+		// Alice and bob have no streams, and carol is one too many.
+		start = time.Now()
+		carol := assign(t, a, session("carol"))
+		if carol == alice || carol == bob || slices.Contains(busy, carol) {
+			t.Fatal("carol was given a circuit of somebody else")
+		}
+		if d := time.Since(start); d < minIdleGrace || d > minIdleGrace+sweepInterval+limitRetry {
+			t.Errorf("carol waited %v", d)
+		}
+		synctest.Wait()
+		if isCircuitHealthy(alice) == isCircuitHealthy(bob) {
+			t.Error("one of the circuits of alice and bob should have made room")
+		}
+
+		// If many are no longer used at the same time, those over the limit are closed.
+		if slices.ContainsFunc(busy, func(c *circuit.Circuit) bool { return !isCircuitHealthy(c) }) {
+			t.Fatal("a circuit with a stream was closed to make room")
+		}
+		for _, end := range ends {
+			end()
+		}
+		time.Sleep(minIdleGrace + 2*sweepInterval)
+		open := 0
+		for _, circ := range append(busy, alice, bob, carol) {
+			if isCircuitHealthy(circ) {
+				open++
+			}
+		}
+		if open != 2 {
+			t.Errorf("%d circuits without streams are open, want 2", open)
+		}
+	})
+}
+
+// TestManyNewSessionsTakeTurns is about a program that uses a new login for each of many
+// short connections.
+func TestManyNewSessionsTakeTurns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		builder := &scriptedBuilder{script: func(int) (time.Duration, error) { return time.Second, nil }}
+		p := NewPool(builder, PoolConfig{Size: 1, MaxExtra: 4})
+		defer p.Close()
+		a := NewAssigner(p)
+		var wg sync.WaitGroup
+		for i := range 20 {
+			wg.Go(func() {
+				circ, err := a.Assign(Request{Host: "a.com", Isolation: fmt.Sprint(i)})
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				openStream(t, circ)()
+			})
+		}
+		wg.Wait()
+		builder.mu.Lock()
+		defer builder.mu.Unlock()
+		if builder.most > 5 { // four, and one that the pool keeps ready
+			t.Errorf("%d circuits were built at the same time", builder.most)
+		}
+	})
+}
+
+// TestLongConnectionsLeaveRoomForOthers is about an application whose connections stay
+// open, so that each circuit it had is still there after it has been replaced.
+func TestLongConnectionsLeaveRoomForOthers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPool(&mockBuilder{}, PoolConfig{Size: 1})
+		defer p.Close()
+		a := NewAssigner(p)
+		for range p.config.MaxExtra + 2 {
+			defer openStream(t, assign(t, a, Request{Host: "a.com", Isolation: "alice"}))()
+			time.Sleep(p.config.MaxAge)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if _, err := a.AssignContext(ctx, Request{Host: "a.com", Isolation: "bob"}); err != nil {
+			t.Error(err)
+		}
+	})
 }
 
 func TestRefusedHostMovesAndOthersStay(t *testing.T) {
@@ -388,7 +471,7 @@ func TestExitThatResolvesNoNamesIsGivenUp(t *testing.T) {
 			circ := assign(t, a, req)
 			if tt.resolvable {
 				a.mu.Lock()
-				a.additions = 0 // the limit is not for exits that are proven to be bad
+				a.otherExits = budget{replenished: time.Now()} // the limit is not for exits that are proven to be bad
 				a.mu.Unlock()
 			}
 			for _, host := range tt.hosts {
@@ -429,35 +512,39 @@ func TestEverySessionCanTryAgain(t *testing.T) {
 }
 
 func TestLimitClosesTheCircuitUnusedForLongest(t *testing.T) {
-	p := NewPool(&mockBuilder{}, PoolConfig{Size: 1, MaxExtra: 3, GetTimeout: 5 * time.Second})
-	t.Cleanup(p.Close)
-	a := newAssigner(p, idleGrace, time.Hour)
-	request := func(session string) Request { return Request{Host: "a.com", Isolation: session} }
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPool(&mockBuilder{}, PoolConfig{Size: 1, MaxExtra: 2})
+		defer p.Close()
+		a := newAssigner(p, idleGrace, time.Hour)
+		get := func(session string) *circuit.Circuit {
+			circ := assign(t, a, Request{Host: "a.com", Isolation: session})
+			a.sweep() // sees that it has no streams
+			return circ
+		}
 
-	busy := assign(t, a, request("busy"))
-	defer openStream(t, busy)()
-	retired := assign(t, a, request("retired"))
-	a.Retire(retired)
-	recent := assign(t, a, request("recent"))
-	if _, err := a.Assign(request("early")); err == nil {
-		t.Fatal("a circuit was closed that had only just been assigned")
-	}
+		retired := get("retired")
+		a.Retire(retired)
+		time.Sleep(time.Second)
+		second := get("second")
+		time.Sleep(2 * minIdleGrace) // so that both can be closed
+		third := get("third")
+		synctest.Wait()
+		if isCircuitHealthy(retired) || !isCircuitHealthy(second) {
+			t.Fatal("closed another one than the circuit that was unused for longest")
+		}
+		get("fourth")
+		synctest.Wait()
+		if isCircuitHealthy(second) || !isCircuitHealthy(third) {
+			t.Fatal("closed another one than the circuit that was unused for longest")
+		}
 
-	age(t, a, recent, minIdleGrace)
-	quiet(t, a, retired, minIdleGrace+time.Second)
-	assign(t, a, request("new"))
-	waitClosed(t, retired)
-	if !isCircuitHealthy(recent) || !isCircuitHealthy(busy) {
-		t.Fatal("closed more than the circuit that was unused for longest")
-	}
-	assign(t, a, request("newer"))
-	waitClosed(t, recent)
-	if _, err := a.Assign(request("one too many")); err == nil {
-		t.Error("exceeded the limit")
-	}
-	if !isCircuitHealthy(busy) {
-		t.Error("closed a circuit with a stream on it")
-	}
+		ctx, cancel := context.WithTimeout(context.Background(), minIdleGrace/2)
+		defer cancel()
+		_, err := a.AssignContext(ctx, Request{Host: "a.com", Isolation: "fifth"})
+		if !errors.Is(err, errTooMany) || !isCircuitHealthy(third) {
+			t.Errorf("error %v, want one that says why there is no circuit, and all still open", err)
+		}
+	})
 }
 
 func TestRefusalsDoNotBuildCircuitsForEver(t *testing.T) {
@@ -504,19 +591,29 @@ func TestRetiredCircuitFreesItsSlotAndKeepsItsStreams(t *testing.T) {
 }
 
 func TestCircuitIsNotClosedBeforeItsStreamOpens(t *testing.T) {
-	p := NewPool(&mockBuilder{}, PoolConfig{Size: 1, MaxExtra: 1, GetTimeout: 5 * time.Second})
-	defer p.Close()
-	a := newAssigner(p, time.Hour, time.Millisecond)
-	alice := assign(t, a, Request{Isolation: "alice"})
-	shared := assign(t, a, Request{Host: "a.com"})
-	if _, err := a.Assign(Request{Isolation: "bob"}); err == nil {
-		t.Error("the circuit just given to alice was closed to make room for bob")
-	}
-	age(t, a, alice, 10*time.Minute)
-	age(t, a, shared, 10*time.Minute)
-	time.Sleep(50 * time.Millisecond) // time for many sweeps
-	openStream(t, alice)()
-	openStream(t, shared)()
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPool(&mockBuilder{}, PoolConfig{Size: 1, MaxExtra: 1})
+		defer p.Close()
+		a := NewAssigner(p)
+		alice := assign(t, a, Request{Isolation: "alice"})
+		ctx, cancel := context.WithTimeout(context.Background(), minIdleGrace/2)
+		defer cancel()
+		if _, err := a.AssignContext(ctx, Request{Isolation: "bob"}); err == nil {
+			t.Error("the circuit just given to alice was closed to make room for bob")
+		}
+		openStream(t, alice)()
+
+		// Nor is it closed if it expires in the meantime.
+		p = NewPool(&mockBuilder{}, PoolConfig{Size: 1})
+		defer p.Close()
+		a = newAssigner(p, time.Hour, time.Millisecond)
+		for _, req := range []Request{{Isolation: "alice"}, {Host: "a.com"}} {
+			circ := assign(t, a, req)
+			age(t, a, circ, p.config.MaxAge)
+			time.Sleep(time.Second) // time for many sweeps
+			openStream(t, circ)()
+		}
+	})
 }
 
 // TestShortStreamCountsAsUse checks that a circuit is not closed to make room when a
@@ -533,10 +630,10 @@ func TestShortStreamCountsAsUse(t *testing.T) {
 		time.Sleep(minIdleGrace)
 		end()
 
-		if _, err := a.Assign(Request{Isolation: "bob"}); err == nil {
-			t.Error("the circuit was closed right after its last stream")
-		}
-		time.Sleep(minIdleGrace)
+		start := time.Now()
 		assign(t, a, Request{Isolation: "bob"})
+		if d := time.Since(start); d < minIdleGrace {
+			t.Errorf("the circuit was closed %v after its last stream", d)
+		}
 	})
 }
