@@ -1,6 +1,7 @@
 package circuit
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha1"
@@ -430,7 +431,9 @@ func TestReadLoopExitsOnDestroyCell(t *testing.T) {
 	}
 }
 
-func TestCleanupAllStreamsClosesCellsChannel(t *testing.T) {
+func TestCleanupAllStreamsLeavesCellsOpen(t *testing.T) {
+	// cleanupAllStreams can run in Destroy's caller while the read loop is sending
+	// on sr.Cells. Closing that channel would make the send panic.
 	circ := &Circuit{
 		ID:      0x80000001,
 		streams: make(map[uint16]*StreamReceiver),
@@ -444,17 +447,9 @@ func TestCleanupAllStreamsClosesCellsChannel(t *testing.T) {
 
 	circ.cleanupAllStreams()
 
-	// sr.Cells should be closed by cleanupAllStreams
-	select {
-	case _, ok := <-sr.Cells:
-		if ok {
-			t.Fatal("expected cells channel to be closed")
-		}
-	case <-time.After(time.Second):
-		t.Fatal("cells channel not closed after cleanupAllStreams")
-	}
+	sr.Cells <- RelayCell{Cmd: RelayData} // must not panic
 
-	// sr.Done should also be closed
+	// sr.Done tells consumers that the circuit is gone.
 	select {
 	case <-sr.Done:
 	case <-time.After(time.Second):
@@ -626,6 +621,22 @@ func TestDigestCapturedUnderLock(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timeout waiting for cell")
+	}
+}
+
+func TestDigestComesFromSendingHop(t *testing.T) {
+	const circID = uint32(0x80000001)
+	circ, kbEncrypt, dbRelay := testDispatchCircuit(circID)
+	second, _, _ := testDispatchCircuit(circID)
+	circ.Hops = append(circ.Hops, second.Hops...)
+	circ.cellReader = newFakeCellReader(buildRelayCellFromRelay(circID, RelayData, 10, []byte("x"), nil, 0, kbEncrypt, dbRelay))
+
+	hop, _, _, _, digest, err := circ.receiveRelay()
+	if err != nil {
+		t.Fatalf("receiveRelay: %v", err)
+	}
+	if hop != 0 || !bytes.Equal(digest, dbRelay.Sum(nil)) {
+		t.Fatalf("got hop %d with digest %x, want hop 0 with digest %x", hop, digest, dbRelay.Sum(nil))
 	}
 }
 
