@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,44 @@ func TestListenLoopback(t *testing.T) {
 		if ln, err := listenLoopback(addr); err == nil {
 			_ = ln.Close()
 			t.Errorf("listens at %s", addr)
+		}
+	}
+}
+
+// The user has to see where the proxy listens, although relay addresses are hidden.
+func TestProxyAddressIsShown(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:0", "[::1]:0"} {
+		ln, err := listenLoopback(addr)
+		if err != nil {
+			if addr == "[::1]:0" {
+				t.Skipf("no IPv6: %v", err)
+			}
+			t.Fatal(err)
+		}
+		out, err := os.Create(filepath.Join(t.TempDir(), "stdout"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved := os.Stdout
+		os.Stdout = out
+		logger, _ := setupLogging("")
+		_ = ln.Close() // So the proxy ends at once
+		err = runSOCKSProxy(ln, nil, nil, &circuitBuilder{logger: logger}, logger)
+		os.Stdout = saved
+		_ = out.Close()
+		if err != nil {
+			t.Errorf("runSOCKSProxy: %v", err)
+		}
+
+		text, err := os.ReadFile(out.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range []string{"Starting SOCKS5 proxy on ", "listening", "Ready. "} {
+			_, rest, _ := strings.Cut(string(text), line)
+			if rest, _, _ = strings.Cut(rest, "\n"); !strings.Contains(rest, ln.Addr().String()) {
+				t.Errorf("%s: no address after %q in the output:\n%s", ln.Addr(), line, text)
+			}
 		}
 	}
 }

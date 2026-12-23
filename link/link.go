@@ -325,7 +325,7 @@ func HandshakeWithPinning(addr string, expectedEd25519 []byte, logger *slog.Logg
 		_ = tlsConn.Close()
 		return nil, fmt.Errorf("no common link protocol version >= 4 (server offered %v)", versions)
 	}
-	logger.Info("version negotiated", "version", negotiated)
+	logger.Debug("version negotiated", "version", negotiated)
 
 	// Step 3: Read CERTS cell
 	certsCell, err := readExpectedCell(cr, cell.CmdCerts, logger)
@@ -358,12 +358,11 @@ func HandshakeWithPinning(addr string, expectedEd25519 []byte, logger *slog.Logg
 	logger.Debug("auth_challenge received and discarded")
 
 	// Step 5: Read relay's NETINFO
-	netinfoCell, err := readExpectedCell(cr, cell.CmdNetInfo, logger)
-	if err != nil {
+	if _, err := readExpectedCell(cr, cell.CmdNetInfo, logger); err != nil {
 		_ = tlsConn.Close()
 		return nil, fmt.Errorf("read NETINFO: %w", err)
 	}
-	logger.Debug("received relay NETINFO", "payload_hex", fmt.Sprintf("%x", netinfoCell.Payload()[:20]))
+	logger.Debug("received relay NETINFO") // Its content is not logged: it has our own address
 
 	// Step 6: Send our NETINFO
 	host, _, err := net.SplitHostPort(addr)
@@ -398,7 +397,7 @@ func HandshakeWithPinning(addr string, expectedEd25519 []byte, logger *slog.Logg
 	// Clear handshake deadline; from here on each write has its own.
 	tcpConn.onTimeout = l.destroy
 	_ = tlsConn.SetDeadline(time.Time{})
-	logger.Info("handshake complete")
+	logger.Debug("handshake complete")
 
 	return l, nil
 }
@@ -415,7 +414,7 @@ func randomServerName() string {
 // connection, the TCP connection underneath it, and the SHA-256 hash of the
 // peer's TLS certificate.
 func dialTLS(addr string, logger *slog.Logger) (*tls.Conn, *deadlineConn, [32]byte, error) {
-	logger.Info("connecting", "addr", addr)
+	logger.Debug("connecting", "addr", addr)
 	rawConn, err := net.DialTimeout("tcp", addr, 10*time.Second)
 	if err != nil {
 		return nil, nil, [32]byte{}, fmt.Errorf("tcp dial: %w", err)
@@ -446,7 +445,7 @@ func dialTLS(addr string, logger *slog.Logger) (*tls.Conn, *deadlineConn, [32]by
 		_ = tcpConn.Close()
 		return nil, nil, [32]byte{}, fmt.Errorf("tls handshake: %w", err)
 	}
-	logger.Info("tls established", "version", tlsConn.ConnectionState().Version)
+	logger.Debug("tls established", "version", tlsConn.ConnectionState().Version)
 
 	// Get peer TLS cert for CERTS validation
 	state := tlsConn.ConnectionState()

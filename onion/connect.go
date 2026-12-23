@@ -164,7 +164,7 @@ func openDescriptor(text string, blindedKey, subcred [32]byte) (*ConnectResult, 
 
 func fetchFromHSDir(hsdir *directory.Relay, blindedKey [32]byte, cb CircuitBuilder) (string, error) {
 	if cb == nil {
-		return "", fmt.Errorf("no circuit builder available to fetch from HSDir %s", hsdir.Address)
+		return "", fmt.Errorf("no circuit builder available to fetch from HSDir")
 	}
 	hsdirInfo := &descriptor.RelayInfo{
 		NodeID:       hsdir.Identity,
@@ -302,13 +302,14 @@ func connectOnionService(
 	builder CircuitBuilder,
 	logger *slog.Logger,
 ) (io.ReadWriteCloser, error) {
-	// The address is not logged: logs must not record which services were visited.
-	logger.Info("resolving onion service")
+	// Logs must not record which services were visited. That rules out the address, and
+	// also the relays: only one service, or a few, use a given introduction point.
+	logger.Debug("resolving onion service")
 	result, err := ResolveOnionService(address, consensus, builder)
 	if err != nil {
 		return nil, fmt.Errorf("resolve onion service: %w", err)
 	}
-	logger.Info("resolved onion service", "intro_points", len(result.IntroPoints))
+	logger.Debug("resolved onion service", "intro_points", len(result.IntroPoints))
 
 	rendBuilt, err := meetOnionService(result, builder, logger)
 	if err != nil {
@@ -318,7 +319,7 @@ func connectOnionService(
 	// The rendezvous circuit now has the onion service virtual hop.
 	// Start the read loop now that all hops (including virtual) are added.
 	rendBuilt.Circuit.StartReadLoop()
-	logger.Info("opening stream to onion service", "port", port)
+	logger.Debug("opening stream to onion service", "port", port)
 	// Per rend-spec-v3 the address is left empty: services look only at the port.
 	s, err := stream.Begin(rendBuilt.Circuit, fmt.Sprintf(":%d", port))
 	if err != nil {
@@ -364,7 +365,7 @@ func meetOnionService(result *ConnectResult, builder CircuitBuilder, logger *slo
 			}
 		}
 
-		logger.Info("trying introduction point", "attempt", i+1)
+		logger.Debug("trying introduction point", "attempt", i+1)
 		err = tryIntroPoint(c.ip, c.relay, result.Subcred, rend, builder, logger)
 		if err == nil {
 			return rend.BuiltCircuit, nil
@@ -425,7 +426,7 @@ type rendezvous struct {
 // establishRendezvous builds a circuit to a random relay and makes that relay a
 // rendezvous point.
 func establishRendezvous(builder CircuitBuilder, logger *slog.Logger) (*rendezvous, error) {
-	logger.Info("building rendezvous circuit")
+	logger.Debug("building rendezvous circuit")
 	built, err := builder.BuildCircuit(nil)
 	if err != nil {
 		return nil, fmt.Errorf("build rendezvous circuit: %w", err)
@@ -448,7 +449,7 @@ func (r *rendezvous) establish(logger *slog.Logger) error {
 		return fmt.Errorf("build rend link specs: %w", err)
 	}
 
-	logger.Info("sending ESTABLISH_RENDEZVOUS")
+	logger.Debug("sending ESTABLISH_RENDEZVOUS")
 	if err := r.Circuit.SendRelay(circuit.RelayEstablishRendezvous, 0, r.cookie[:]); err != nil {
 		return fmt.Errorf("send ESTABLISH_RENDEZVOUS: %w", err)
 	}
@@ -459,7 +460,7 @@ func (r *rendezvous) establish(logger *slog.Logger) error {
 	if relayCmd != circuit.RelayRendezvousEstablished {
 		return fmt.Errorf("expected RENDEZVOUS_ESTABLISHED (39), got %d", relayCmd)
 	}
-	logger.Info("rendezvous established")
+	logger.Debug("rendezvous established")
 	return nil
 }
 
@@ -491,7 +492,7 @@ func tryIntroPoint(
 	}
 
 	// Build a 3-hop circuit to the introduction point.
-	logger.Info("building intro circuit", "target", relay.Address)
+	logger.Debug("building intro circuit")
 	introBuilt, err := builder.BuildCircuit(relay)
 	if err != nil {
 		return fmt.Errorf("build intro circuit: %w", err)
@@ -499,7 +500,7 @@ func tryIntroPoint(
 	defer func() { _ = introBuilt.LinkCloser.Close() }()
 
 	// Send INTRODUCE1 on the intro circuit.
-	logger.Info("sending INTRODUCE1")
+	logger.Debug("sending INTRODUCE1")
 	rend.introduced = true
 	if err := introBuilt.Circuit.SendRelay(circuit.RelayIntroduce1, 0, introduce1); err != nil {
 		return fmt.Errorf("send INTRODUCE1: %w", err)
@@ -520,10 +521,10 @@ func tryIntroPoint(
 			return fmt.Errorf("INTRODUCE_ACK status=%d (non-zero)", status)
 		}
 	}
-	logger.Info("INTRODUCE_ACK received (success)")
+	logger.Debug("INTRODUCE_ACK received (success)")
 
 	// Wait for RENDEZVOUS2 on the rendezvous circuit.
-	logger.Info("waiting for RENDEZVOUS2")
+	logger.Debug("waiting for RENDEZVOUS2")
 	_, relayCmd, _, rend2Data, err := rend.Circuit.ReceiveRelaySetup(rendezvous2Timeout)
 	if err != nil {
 		return fmt.Errorf("receive RENDEZVOUS2: %w", err)
@@ -531,7 +532,7 @@ func tryIntroPoint(
 	if relayCmd != circuit.RelayRendezvous2 {
 		return fmt.Errorf("expected RENDEZVOUS2 (37), got %d", relayCmd)
 	}
-	logger.Info("RENDEZVOUS2 received")
+	logger.Debug("RENDEZVOUS2 received")
 
 	// Complete the hs-ntor handshake.
 	keys, err := CompleteRendezvous(hsState, rend2Data)
@@ -546,7 +547,7 @@ func tryIntroPoint(
 		return fmt.Errorf("init onion hop: %w", err)
 	}
 	rend.Circuit.AddHop(hop)
-	logger.Info("onion service virtual hop added")
+	logger.Debug("onion service virtual hop added")
 
 	return nil
 }

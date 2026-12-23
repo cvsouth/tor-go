@@ -222,7 +222,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		return
 	}
 
-	s.Logger.Info("SOCKS5 CONNECT")
+	s.Logger.Debug("SOCKS5 CONNECT")
 
 	// A .onion address must never reach an exit relay, which would learn the name.
 	host, port := splitHostPort(target)
@@ -402,7 +402,7 @@ func (s *Server) readConnect(conn net.Conn) (string, error) {
 }
 
 func (s *Server) handleOnion(conn net.Conn, onionAddr string, port uint16) {
-	s.Logger.Info("SOCKS5 .onion CONNECT")
+	s.Logger.Debug("SOCKS5 .onion CONNECT")
 
 	if s.OnionHandler == nil {
 		s.Logger.Error("no handler for .onion addresses")
