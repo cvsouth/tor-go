@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -159,39 +160,39 @@ func TestReadConnectIPv4(t *testing.T) {
 	}
 }
 
-func TestReadConnectIPv6Rejected(t *testing.T) {
-	client, server := net.Pipe()
-	defer func() { _ = client.Close() }()
-	defer func() { _ = server.Close() }()
+func TestReadConnectIPv6(t *testing.T) {
+	for _, tt := range []struct {
+		addr   string
+		target string // empty if the request must be refused
+	}{
+		{"2001:db8::1", "[2001:db8::1]:443"},
+		{"::ffff:192.0.2.1", "192.0.2.1:443"},
+		{"::", ""},
+		{"::1", ""},
+		{"fd00::1", ""},
+		{"::ffff:127.0.0.1", ""},
+	} {
+		t.Run(tt.addr, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer func() { _ = client.Close() }()
+			_ = server.SetDeadline(time.Now().Add(5 * time.Second))
+			reply := make(chan []byte, 1)
+			go func() {
+				addr := netip.MustParseAddr(tt.addr).As16()
+				_, _ = client.Write(append(append([]byte{5, 1, 0, 4}, addr[:]...), 0x01, 0xbb))
+				b, _ := io.ReadAll(client)
+				reply <- b
+			}()
 
-	s := &Server{}
-	type result struct {
-		target string
-		err    error
-	}
-	ch := make(chan result, 1)
-
-	go func() {
-		target, err := s.readConnect(server)
-		ch <- result{target, err}
-	}()
-
-	go func() {
-		msg := []byte{0x05, 0x01, 0x00, 0x04}
-		msg = append(msg, make([]byte, 18)...) // 16 addr + 2 port
-		_, _ = client.Write(msg)
-	}()
-
-	// Read reply (server sends it before returning error)
-	buf := make([]byte, 10)
-	_, _ = io.ReadFull(client, buf)
-	if buf[1] != 0x08 {
-		t.Fatalf("expected reply 0x08, got %x", buf[1])
-	}
-
-	r := <-ch
-	if r.err == nil {
-		t.Fatal("expected error for IPv6")
+			target, err := (&Server{}).readConnect(server)
+			_ = server.Close()
+			if target != tt.target || (err != nil) != (tt.target == "") {
+				t.Errorf("readConnect = %q, %v; want %q", target, err, tt.target)
+			}
+			if got := <-reply; err != nil && (len(got) != 10 || got[1] != 0x01) {
+				t.Errorf("reply % x, want general failure", got)
+			}
+		})
 	}
 }
 
@@ -326,9 +327,13 @@ func TestServerClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	s := &Server{ln: ln}
+	s := &Server{}
+	s.track(ln)
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+	if _, err := ln.Accept(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("the listener is still open: Accept = %v", err)
 	}
 	// Second close should not panic
 	_ = s.Close()

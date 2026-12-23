@@ -70,7 +70,7 @@ func fetchViaBeginDir(circ *circuit.Circuit, urlPath string, maxResponseBytes in
 		err = fmt.Errorf("write HTTP request: %w", err)
 	}
 	if r.expired.Load() {
-		// A stream closed by the timer can read as a normal end of the response.
+		// The timer has closed the stream, so err does not say what happened.
 		return nil, fmt.Errorf("%w: %s", errFetchTimeout, urlPath)
 	}
 	return body, err

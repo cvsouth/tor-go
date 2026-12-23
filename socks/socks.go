@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -17,7 +18,9 @@ import (
 	"github.com/cvsouth/tor-go/onion"
 )
 
-const maxConns = 256
+// maxConns is how many connections the server handles at once. One that waits for data
+// takes about 100 kB.
+var maxConns = 1024 // Changed by tests
 
 // lingerTimeout is how long an application gets to close its side after the
 // destination has closed.
@@ -43,8 +46,11 @@ type Server struct {
 
 	OnionHandler OnionHandler // Optional handler for .onion addresses
 	Logger       *slog.Logger
-	ln           net.Listener
-	sem          chan struct{}
+
+	mu     sync.Mutex             // guards open and closed
+	open   map[io.Closer]struct{} // the listeners and connections, which Close closes
+	closed bool
+	done   chan struct{} // closed by Close; made for the first listener
 }
 
 // ListenAndServe starts the SOCKS5 server.
@@ -70,26 +76,15 @@ func (s *Server) ListenAndServe() error {
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
-	s.ln = ln
-	s.sem = make(chan struct{}, maxConns)
-	s.Logger.Info("SOCKS5 server listening", "addr", s.Addr)
-
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			return fmt.Errorf("accept: %w", err)
-		}
-		s.sem <- struct{}{}
-		go func() {
-			defer func() { <-s.sem }()
-			s.handleConn(conn)
-		}()
-	}
+	defer func() { _ = ln.Close() }()
+	return s.Serve(ln)
 }
 
 // Serve accepts connections on the given listener. Unlike ListenAndServe,
 // this allows the caller to create the listener first and know the exact
 // address before serving begins.
+//
+// It always returns an error, which wraps net.ErrClosed after Close.
 func (s *Server) Serve(ln net.Listener) error {
 	if s.Logger == nil {
 		s.Logger = slog.Default()
@@ -97,29 +92,109 @@ func (s *Server) Serve(ln net.Listener) error {
 	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && !tcpAddr.IP.IsLoopback() {
 		return fmt.Errorf("SOCKS5 server must bind to loopback address, got %s", tcpAddr.IP)
 	}
-	s.ln = ln
-	s.sem = make(chan struct{}, maxConns)
+	if !s.track(ln) {
+		return errServerClosed
+	}
+	defer s.untrack(ln)
 	s.Logger.Info("SOCKS5 server listening", "addr", ln.Addr().String())
 
+	slots := make(chan struct{}, maxConns)
 	for {
-		conn, err := ln.Accept()
+		conn, err := s.accept(ln)
 		if err != nil {
 			return fmt.Errorf("accept: %w", err)
 		}
-		s.sem <- struct{}{}
+		if !s.waitForSlot(slots) || !s.track(conn) {
+			_ = conn.Close()
+			return errServerClosed
+		}
 		go func() {
-			defer func() { <-s.sem }()
+			defer func() { <-slots }()
+			defer s.untrack(conn)
 			s.handleConn(conn)
 		}()
 	}
 }
 
-// Close stops the SOCKS5 server.
+// Close stops the SOCKS5 server and closes its connections. A server that has been
+// closed cannot be used again.
 func (s *Server) Close() error {
-	if s.ln != nil {
-		return s.ln.Close()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
 	}
-	return nil
+	s.closed = true
+	if s.done != nil {
+		close(s.done)
+	}
+	var errs []error
+	for c := range s.open {
+		if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+var errServerClosed = fmt.Errorf("SOCKS5 server is closed: %w", net.ErrClosed)
+
+// track makes Close apply to c. It returns false if the server is closed already.
+func (s *Server) track(c io.Closer) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	if s.open == nil {
+		s.open = make(map[io.Closer]struct{})
+		s.done = make(chan struct{})
+	}
+	s.open[c] = struct{}{}
+	return true
+}
+
+func (s *Server) untrack(c io.Closer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.open, c)
+}
+
+// accept returns the next connection. It goes on after errors that can pass, such as
+// too many open files, with a growing wait like that of net/http.
+func (s *Server) accept(ln net.Listener) (net.Conn, error) {
+	var wait time.Duration
+	for {
+		conn, err := ln.Accept()
+		var passing interface{ Temporary() bool }
+		if err == nil || !errors.As(err, &passing) || !passing.Temporary() {
+			return conn, err
+		}
+		wait = min(max(2*wait, 5*time.Millisecond), time.Second)
+		s.Logger.Warn("cannot accept connections, trying again", "error", err, "retry_in", wait)
+		select {
+		case <-time.After(wait):
+		case <-s.done:
+			return nil, net.ErrClosed
+		}
+	}
+}
+
+// waitForSlot takes one of the slots, which limit the number of connections. While
+// there is none, new connections wait. It returns false if the server is closed.
+func (s *Server) waitForSlot(slots chan<- struct{}) bool {
+	select {
+	case slots <- struct{}{}:
+		return true
+	default:
+	}
+	s.Logger.Warn("too many connections: new ones wait until another ends", "limit", cap(slots))
+	select {
+	case slots <- struct{}{}:
+		return true
+	case <-s.done:
+		return false
+	}
 }
 
 func (s *Server) handleConn(conn net.Conn) {
@@ -142,7 +217,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		return
 	}
 
-	s.Logger.Info("SOCKS5 CONNECT")
+	s.Logger.Debug("SOCKS5 CONNECT")
 
 	// A .onion address must never reach an exit relay, which would learn the name.
 	host, port := splitHostPort(target)
@@ -151,6 +226,11 @@ func (s *Server) handleConn(conn net.Conn) {
 		return
 	}
 
+	if s.Assigner == nil && s.GetCirc == nil {
+		s.Logger.Error("no circuits: the server has neither an Assigner nor GetCirc")
+		sendReply(conn, 0x01) // General failure
+		return
+	}
 	torStream, reply, err := s.openStream(circpool.Request{Host: host, Port: port, Isolation: isolation}, target)
 	if err != nil {
 		s.Logger.Error("connect failed", "error", err)
@@ -303,8 +383,11 @@ func (s *Server) readConnect(conn net.Conn) (string, error) {
 			return "", fmt.Errorf("empty domain name")
 		}
 	case 0x04: // IPv6
-		sendReply(conn, 0x08) // Address type not supported
-		return "", fmt.Errorf("IPv6 not supported")
+		var addr [16]byte
+		if _, err := io.ReadFull(conn, addr[:]); err != nil {
+			return "", err
+		}
+		host = netip.AddrFrom16(addr).String()
 	default:
 		return "", fmt.Errorf("unknown address type: %d", hdr[3])
 	}
@@ -326,7 +409,7 @@ func (s *Server) readConnect(conn net.Conn) (string, error) {
 }
 
 func (s *Server) handleOnion(conn net.Conn, onionAddr string, port uint16) {
-	s.Logger.Info("SOCKS5 .onion CONNECT")
+	s.Logger.Debug("SOCKS5 .onion CONNECT")
 
 	if s.OnionHandler == nil {
 		s.Logger.Error("no handler for .onion addresses")

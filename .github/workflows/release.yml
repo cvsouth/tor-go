@@ -51,7 +51,7 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: 'go.mod'
-          cache: true
+          cache: false  # A release must not depend on files that other jobs cached
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -97,10 +97,18 @@ jobs:
           echo "tag_name=$next_version" >> $GITHUB_OUTPUT
           echo "Next version will be: $next_version"
 
+          # The newest version that already has this commit, if any
+          released_in=$(git tag -l --contains "$GITHUB_SHA" --sort=-version:refname 'v[0-9]*' | head -n 1)
+          echo "released_in=$released_in" >> "$GITHUB_OUTPUT"
+
       - name: Build binaries
         run: |
           # Create release directory
           mkdir -p release
+
+          # Go and the SBOM tool take the version from the tag. Without it here, a
+          # build from the published tag would differ from the released one.
+          git tag "${{ steps.version.outputs.next_version }}"
 
           # Build for different platforms
           platforms=(
@@ -123,7 +131,7 @@ jobs:
 
             # Build the binary with version injection
             echo "Building for $GOOS/$GOARCH..."
-            env CGO_ENABLED=0 GOOS=$GOOS GOARCH=$GOARCH go build \
+            env CGO_ENABLED=0 GOOS=$GOOS GOARCH=$GOARCH go build -trimpath \
               -ldflags="-s -w -X main.Version=${{ steps.version.outputs.next_version }}" \
               -o "release/${binary_name}" \
               ./cmd/tor-client
@@ -133,6 +141,12 @@ jobs:
           cd release
           sha256sum * > checksums.txt
           cd ..
+
+      - name: Generate SBOM
+        run: |
+          go install github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.10.0
+          CGO_ENABLED=0 cyclonedx-gomod app -std -main cmd/tor-client -json -output release/tor-client.cdx.json .
+          (cd release && sha256sum tor-client.cdx.json >> checksums.txt)
 
       - name: Sign checksums with Cosign
         run: |
@@ -150,11 +164,6 @@ jobs:
               --yes \
               --bundle "${binary}.sigstore.json"
           done
-
-      - name: Generate SBOM
-        run: |
-          go install github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.10.0
-          cyclonedx-gomod app -main cmd/tor-client -json -output release/tor-client.cdx.json .
 
       - name: Generate SLSA provenance attestations
         id: attest
@@ -174,10 +183,38 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          tag="${{ steps.version.outputs.tag_name }}"
+
+          # Repeating an older run would publish its code again, as the newest version.
+          # Only a tag on this very commit that got no release does not count.
+          released_in="${{ steps.version.outputs.released_in }}"
+          if [ -n "$released_in" ]; then
+            if [ "$(git rev-parse "$released_in^{commit}")" != "$GITHUB_SHA" ] || gh release view "$released_in" > /dev/null; then
+              echo "::notice::$GITHUB_SHA is already part of $released_in. Nothing to release."
+              exit 0
+            fi
+          fi
+
           # Skip if another workflow run already created this release
-          if gh release view "${{ steps.version.outputs.tag_name }}" > /dev/null 2>&1; then
-            echo "Release ${{ steps.version.outputs.tag_name }} already exists, skipping."
+          existing=$(gh release view "$tag" --json isDraft,author,apiUrl,createdAt,assets \
+            --jq '"\(.isDraft) \(.author.login) \(.apiUrl) \(.createdAt) \(.assets | length)"' 2> /dev/null) || existing=""
+          read -r is_draft author url created files <<< "$existing"
+          if [ "$is_draft" = "false" ]; then
+            echo "Release $tag already exists, skipping."
             exit 0
+          fi
+
+          # A run that was stopped while it was publishing leaves a draft without a
+          # tag. Every later run would find it and skip. Runs do not overlap, so
+          # nothing needs it any more. A draft made by a person is not touched.
+          if [ "$is_draft" = "true" ]; then
+            remote_tag=$(git ls-remote origin "refs/tags/$tag")
+            if [ -n "$remote_tag" ] || [ "$author" != "github-actions[bot]" ]; then
+              echo "::error::There is a draft of $tag by $author, tag on GitHub: '${remote_tag:-none}'. Publish or delete it, then run this again."
+              exit 1
+            fi
+            gh api --method DELETE "$url"
+            echo "::warning::Deleted a draft of $tag that a stopped run left behind: $url, created $created, $files files."
           fi
 
           # GitHub does not let this token tag a commit whose workflow files differ
@@ -191,7 +228,7 @@ jobs:
           fi
 
           # Create release with GitHub CLI and auto-generated release notes
-          gh release create ${{ steps.version.outputs.tag_name }} \
+          gh release create "$tag" \
             --target "$GITHUB_SHA" \
             --title "${{ steps.version.outputs.next_version }}" \
             --generate-notes \
