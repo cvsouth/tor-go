@@ -44,7 +44,7 @@ func newGuardNet(t *testing.T, relays int) *guardNet {
 	for i := range relays {
 		r := testRelay(0, 1000, directory.RelayFlags{Guard: true})
 		binary.BigEndian.PutUint16(r.Identity[:], uint16(i+1))
-		r.Address = fmt.Sprintf("10.%d.%d.1", i%250, i/250)
+		r.Address = fmt.Sprintf("%d.%d.0.1", 10+i/250, i%250) // Each in its own /16
 		n.consensus.Relays = append(n.consensus.Relays, r)
 	}
 	n.renewConsensus()
@@ -396,9 +396,10 @@ func TestGuardsFollowNewConsensus(t *testing.T) {
 				n.connect(&exit)
 				time.Sleep(time.Minute)
 			}
-			for n.guards.find(first).retryDelay < 10*time.Minute {
-				n.connect(&exit)
+			// End with a failed attempt, so that the next one is not due yet.
+			for id := second; id != first || n.guards.find(first).retryDelay < 10*time.Minute; {
 				time.Sleep(time.Minute)
+				id, _ = n.connect(&exit)
 			}
 			n.works = func([20]byte) bool { return true }
 			n.mustUse(second)

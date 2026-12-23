@@ -6,11 +6,13 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/cvsouth/tor-go/circuit"
+	"github.com/cvsouth/tor-go/stream"
 )
 
 func TestDoHandshakeValid(t *testing.T) {
@@ -22,7 +24,8 @@ func TestDoHandshakeValid(t *testing.T) {
 	errCh := make(chan error, 1)
 
 	go func() {
-		errCh <- s.doHandshake(server)
+		_, err := s.doHandshake(server)
+		errCh <- err
 	}()
 
 	// Send valid SOCKS5 handshake: version 5, 1 method, no-auth
@@ -51,7 +54,8 @@ func TestDoHandshakeNoAuthNotOffered(t *testing.T) {
 	errCh := make(chan error, 1)
 
 	go func() {
-		errCh <- s.doHandshake(server)
+		_, err := s.doHandshake(server)
+		errCh <- err
 	}()
 
 	// Send SOCKS5 handshake with only username/password auth (0x02)
@@ -79,7 +83,8 @@ func TestDoHandshakeWrongVersion(t *testing.T) {
 	errCh := make(chan error, 1)
 
 	go func() {
-		errCh <- s.doHandshake(server)
+		_, err := s.doHandshake(server)
+		errCh <- err
 	}()
 
 	// Write in goroutine since server may close before reading all bytes
@@ -510,7 +515,7 @@ func (r *fakeRemote) Close() error {
 
 // startRelay runs relay between remote and a TCP connection, whose application
 // end it returns, and closes the connection afterwards as handleConn does.
-func startRelay(t *testing.T, remote *fakeRemote) (app *net.TCPConn, done chan struct{}) {
+func startRelay(t *testing.T, remote io.ReadWriteCloser) (app *net.TCPConn, done chan struct{}) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -650,6 +655,156 @@ func TestRelayClosesWhenStreamFails(t *testing.T) {
 	}
 	_ = app.Close()
 	waitDone(t, done, "relay to return")
+}
+
+// endedStream opens a stream through a fake exit, which has sent a response of
+// the given number of full cells and has ended the stream. Nothing is read yet.
+func endedStream(t *testing.T, cells int) (*circuit.Circuit, *stream.Stream) {
+	t.Helper()
+	n := newFakeNetwork(acceptAll)
+	n.respond = func(e *fakeExit, streamID uint16) {
+		for i := range cells {
+			e.send(circuit.RelayData, streamID, bytes.Repeat([]byte{byte(i)}, circuit.MaxRelayDataLen))
+		}
+		e.send(circuit.RelayEnd, streamID, []byte{6})
+	}
+	circ, _, err := n.Build()
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	t.Cleanup(func() { _ = circ.Destroy() })
+	s, err := stream.Begin(circ, "a.example:80")
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if _, err := s.Write([]byte("GET\n")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	// Cells are processed in order, so once this is open, the END has been too.
+	other, err := stream.Begin(circ, "b.example:80")
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	_ = other.Close()
+	return circ, s
+}
+
+// uploadFirst is a stream whose first read waits until a write has returned and
+// relay has had the time to close the stream because of it.
+type uploadFirst struct {
+	*stream.Stream
+	wrote, closed                   chan struct{}
+	writeOnce, readOnce, closedOnce sync.Once
+}
+
+func (s *uploadFirst) Write(p []byte) (int, error) {
+	defer s.writeOnce.Do(func() { close(s.wrote) })
+	return s.Stream.Write(p)
+}
+
+func (s *uploadFirst) Read(p []byte) (int, error) {
+	s.readOnce.Do(func() {
+		<-s.wrote
+		select {
+		case <-s.closed:
+		case <-time.After(50 * time.Millisecond):
+		}
+	})
+	return s.Stream.Read(p)
+}
+
+func (s *uploadFirst) Close() error {
+	defer s.closedOnce.Do(func() { close(s.closed) })
+	return s.Stream.Close()
+}
+
+// A server may answer and close while the application is still sending, for
+// example to refuse an upload. The application must get the whole answer.
+func TestRelayDeliversResponseWhenUploadIsCutShort(t *testing.T) {
+	const cells = 40
+	circ, s := endedStream(t, cells)
+	remote := &uploadFirst{Stream: s, wrote: make(chan struct{}), closed: make(chan struct{})}
+	app, done := startRelay(t, remote)
+	if _, err := app.Write([]byte("the rest of the upload")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	got, err := io.ReadAll(app)
+	if err != nil || len(got) != cells*circuit.MaxRelayDataLen {
+		t.Errorf("application got %d of %d bytes, %v", len(got), cells*circuit.MaxRelayDataLen, err)
+	}
+	_ = app.Close()
+	waitDone(t, done, "relay to return")
+	if n := circ.StreamCount(); n != 0 {
+		t.Errorf("%d streams are still open", n)
+	}
+}
+
+// An application may send everything before it reads anything, so relay must take
+// what it sends even when that can no longer be passed on.
+func TestRelayTakesUploadAfterStreamEnded(t *testing.T) {
+	uploaded := make(chan struct{})
+	response := strings.NewReader("the response")
+	remote := &fakeRemote{closed: make(chan struct{})}
+	remote.onWrite = func([]byte) error { return io.ErrClosedPipe }
+	// Stands in for a long response, which is stuck until the application reads.
+	remote.response = readerFunc(func(p []byte) (int, error) {
+		<-uploaded
+		return response.Read(p)
+	})
+	app, done := startRelay(t, remote)
+	_ = app.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, err := app.Write(make([]byte, 32<<20)) // more than the sockets can hold
+	close(uploaded)
+	if err != nil {
+		t.Fatalf("application could not finish sending: %v", err)
+	}
+	if got, err := io.ReadAll(app); err != nil || string(got) != "the response" {
+		t.Errorf("application got %q, %v", got, err)
+	}
+	_ = app.Close()
+	waitDone(t, done, "relay to return")
+	waitDone(t, remote.closed, "the stream to be closed")
+}
+
+// Whichever side closes first, the stream must be closed and relay must return,
+// or the connection keeps its slot in the proxy.
+func TestRelayReleasesStreamWhenBothSidesClose(t *testing.T) {
+	t.Run("last write fails", func(t *testing.T) {
+		circ, s := endedStream(t, 400)
+		remote := &uploadFirst{Stream: s, wrote: make(chan struct{}), closed: make(chan struct{})}
+		app, done := startRelay(t, remote)
+		_, _ = app.Write([]byte("the last bytes"))
+		_ = app.Close()
+		waitDone(t, done, "relay to return")
+		if n := circ.StreamCount(); n != 0 {
+			t.Errorf("%d streams are still open", n)
+		}
+	})
+	t.Run("at the same time", func(t *testing.T) {
+		n := newFakeNetwork(acceptAll)
+		circ, _, err := n.Build()
+		if err != nil {
+			t.Fatalf("build: %v", err)
+		}
+		t.Cleanup(func() { _ = circ.Destroy() })
+		for range 200 {
+			s, err := stream.Begin(circ, "a.example:80")
+			if err != nil {
+				t.Fatalf("Begin: %v", err)
+			}
+			app, done := startRelay(t, s)
+			go func() { _, _ = s.Write([]byte("GET\n")) }() // the exit answers and ends the stream
+			_, _ = app.Write([]byte("x"))
+			_ = app.Close()
+			waitDone(t, done, "relay to return")
+			if open := circ.StreamCount(); open != 0 {
+				t.Fatalf("%d streams are still open", open)
+			}
+			for len(n.ended) > 0 {
+				<-n.ended // or the fake exit blocks when it is full
+			}
+		}
+	})
 }
 
 type readerFunc func(p []byte) (int, error)

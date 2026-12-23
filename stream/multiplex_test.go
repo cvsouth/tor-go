@@ -49,7 +49,7 @@ func TestSendMeFlowControlUnderConcurrentLoad(t *testing.T) {
 		}(i)
 	}
 
-	// Readers: process SENDMEs to unblock writers
+	// Readers
 	readerWg := startStreamReaders(entries)
 
 	// Send SENDMEs only after writers have exhausted their initial windows.
@@ -128,6 +128,7 @@ func makeTestStreams(t *testing.T, circ *circuit.Circuit, numStreams, initialWin
 			recv: sr,
 			sid:  sid,
 		}
+		sr.OnSendMe = entries[i].stream.handleSendMe
 	}
 	return entries
 }
@@ -247,6 +248,7 @@ func TestConcurrentWriteAndReadOnSameStream(t *testing.T) {
 		streamWindow:       100,
 		streamWindowSignal: make(chan struct{}, 1),
 	}
+	sr.OnSendMe = s.handleSendMe
 
 	const writers = 5
 	const writesPerWriter = 10
@@ -262,7 +264,7 @@ func TestConcurrentWriteAndReadOnSameStream(t *testing.T) {
 		}()
 	}
 
-	// Start a reader that processes incoming SENDMEs
+	// Start a reader
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
@@ -276,12 +278,13 @@ func TestConcurrentWriteAndReadOnSameStream(t *testing.T) {
 	}()
 
 	// Send SENDMEs to keep writers unblocked (no pacing sleep needed -
-	// the buffered channel and flow control handle ordering)
+	// the buffered channel and flow control handle ordering). 8 of them take the
+	// window from 100 to at most 500, the most it may ever be.
 	sendmeDone := make(chan struct{})
 	stopSendme := make(chan struct{})
 	go func() {
 		defer close(sendmeDone)
-		for i := 0; i < 10; i++ {
+		for i := 0; i < 8; i++ {
 			sendme := buildRelayCell(circID, circuit.RelaySendMe, 1, nil, kbEnc, dbRelay)
 			select {
 			case reader.ch <- sendme:
@@ -530,13 +533,14 @@ func TestStreamWindowNeverGoesNegativeUnderConcurrentWriteAndSendMe(t *testing.T
 		streamWindow:       initialWindow,
 		streamWindowSignal: make(chan struct{}, 1),
 	}
+	recv.OnSendMe = s.handleSendMe
 
 	// Use sync.Once to protect against double-close of s.doneCh.
 	// The timeout path and the normal cleanup path both need to close it.
 	var closeOnce sync.Once
 	closeDone := func() { closeOnce.Do(func() { close(s.doneCh) }) }
 
-	// Run a reader to process SENDMEs
+	// Run a reader
 	go func() {
 		buf := make([]byte, 100)
 		for {
@@ -907,8 +911,8 @@ func TestCircuitDeathDuringConcurrentIO(t *testing.T) {
 	}
 }
 
-// TestReadLoopBackpressure fills a stream's channel to capacity (64), then verifies
-// the read loop blocks (backpressure) rather than dropping cells.
+// TestReadLoopBackpressure sends a full stream window (500 cells) that nobody reads yet,
+// then verifies that the read loop neither blocks nor drops cells.
 func TestReadLoopBackpressure(t *testing.T) {
 	const circID = uint32(0x80000001)
 
@@ -935,13 +939,13 @@ func TestReadLoopBackpressure(t *testing.T) {
 		t.Fatalf("RegisterStream(2): %v", err)
 	}
 
-	// Send 64 cells to fill the channel to capacity
-	for i := 0; i < 64; i++ {
+	// Send all the cells that the stream window allows
+	for i := 0; i < initStreamWindow; i++ {
 		c := buildRelayCell(circID, circuit.RelayData, 1, []byte(fmt.Sprintf("cell-%d", i)), kbEnc, dbRelay)
 		reader.ch <- c
 	}
 
-	// Send a marker cell on stream 2 - when it arrives, all 64 cells
+	// Send a marker cell on stream 2 - when it arrives, all those cells
 	// have been dispatched (read loop processes cells sequentially)
 	marker := buildRelayCell(circID, circuit.RelayData, 2, []byte("sync"), kbEnc, dbRelay)
 	reader.ch <- marker
@@ -952,9 +956,9 @@ func TestReadLoopBackpressure(t *testing.T) {
 		t.Fatal("timeout waiting for sync marker")
 	}
 
-	// Now drain all 64 cells via Stream.Read and verify none were dropped
+	// Now drain all the cells via Stream.Read and verify none were dropped
 	buf := make([]byte, 100)
-	for i := 0; i < 64; i++ {
+	for i := 0; i < initStreamWindow; i++ {
 		n, readErr := s.Read(buf)
 		if readErr != nil {
 			t.Fatalf("Read %d: %v", i, readErr)

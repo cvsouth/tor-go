@@ -243,7 +243,7 @@ func buildSignedConsensus(t *testing.T, numSigners int) (string, []KeyCert) {
 }
 
 // signConsensus signs the given preamble (everything before the signatures).
-func signConsensus(t *testing.T, preamble string, numSigners int) (string, []KeyCert) {
+func signConsensus(t testing.TB, preamble string, numSigners int) (string, []KeyCert) {
 	t.Helper()
 
 	// Collect authority fingerprints
@@ -330,6 +330,22 @@ func TestValidateSignaturesCryptoWrongSig(t *testing.T) {
 	// Now we have at most 4 valid sigs
 	if err := ValidateSignatures(text, certs); err == nil {
 		t.Fatal("expected error with corrupted signature")
+	}
+}
+
+// TestValidateSignaturesOneKeyFiveNames checks that an authority cannot sign for the
+// others: its valid signature counts once, whatever names it is repeated under.
+func TestValidateSignaturesOneKeyFiveNames(t *testing.T) {
+	const item = "directory-signature "
+	text, certs := buildSignedConsensus(t, 5)
+	blocks := strings.Split(text, item)
+	forged := blocks[0]
+	for _, cert := range certs {
+		forged += item + strings.Replace(blocks[1], certs[0].IdentityFingerprint, cert.IdentityFingerprint, 1)
+	}
+	err := ValidateSignatures(forged, certs)
+	if err == nil || !strings.Contains(err.Error(), "has 1 valid") {
+		t.Fatalf("got %v, want an error that counts 1 valid signature", err)
 	}
 }
 
