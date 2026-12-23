@@ -29,8 +29,9 @@ const (
 
 // watch is the state of a link that is watched.
 type watch struct {
-	logger *slog.Logger
-	silent chan struct{} // Closed after silentAfter
+	logger   *slog.Logger
+	silent   chan struct{} // Closed after silentAfter
+	onSilent func()        // Called just before that, if set
 
 	mu      sync.Mutex
 	next    *time.Timer // Takes the next step; nil if no answer is due
@@ -77,6 +78,9 @@ func (l *Link) ExpectAnswer() {
 			default:
 				w.logger.Debug("relay does not answer", "addr", l.RelayAddr)
 				w.logger.Info("relay does not answer, using a new link from now on")
+				if w.onSilent != nil {
+					w.onSilent()
+				}
 				close(w.silent)
 			}
 			l.unlessHeard(deadAfter, func() {
