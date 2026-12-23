@@ -10,6 +10,7 @@ import (
 
 	"github.com/cvsouth/tor-go/cell"
 	"github.com/cvsouth/tor-go/circuit"
+	"github.com/cvsouth/tor-go/link"
 )
 
 // mockBuilder implements CircuitBuilder for tests.
@@ -446,5 +447,57 @@ func TestPoolCloseDestroysAllCircuits(t *testing.T) {
 		if !mc.closed.Load() {
 			t.Errorf("closer %d was not closed", i)
 		}
+	}
+}
+
+// stalledLink is a link to a guard that has stopped reading: a write blocks
+// until the link is closed.
+type stalledLink struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (l *stalledLink) Write([]byte) (int, error) {
+	<-l.closed
+	return 0, io.ErrClosedPipe
+}
+
+func (l *stalledLink) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+type stalledBuilder struct{ mockBuilder }
+
+func (b *stalledBuilder) Build() (*circuit.Circuit, io.Closer, error) {
+	circ, _, err := b.mockBuilder.Build()
+	l := &stalledLink{closed: make(chan struct{})}
+	circ.Link = &link.Link{Writer: cell.NewWriter(l)}
+	return circ, l, err
+}
+
+func TestPoolCloseWhenGuardsStopReading(t *testing.T) {
+	builder := &stalledBuilder{}
+	p := NewPool(builder, PoolConfig{Size: 3})
+	waitForBuilt(t, &builder.mockBuilder, 3)
+	circ, err := p.Get()
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		p.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * destroyTimeout):
+		t.Fatal("Close is stuck on a circuit whose guard does not read")
+	}
+	select {
+	case <-circ.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("circuit still open after Close")
 	}
 }

@@ -16,6 +16,10 @@ import (
 
 const maxConns = 256
 
+// lingerTimeout is how long an application gets to close its side after the
+// destination has closed.
+const lingerTimeout = 5 * time.Second
+
 // OnionHandler is called when a .onion address is requested. It should
 // establish the full onion service connection and return a ReadWriteCloser
 // for bidirectional data relay.
@@ -129,8 +133,8 @@ func (s *Server) handleConn(conn net.Conn) {
 
 	// Check if this is a .onion address.
 	host, port := splitHostPort(target)
-	if strings.HasSuffix(strings.ToLower(host), ".onion") && s.OnionHandler != nil {
-		s.handleOnion(conn, host, port)
+	if onionAddr, ok := onionAddress(host); ok {
+		s.handleOnion(conn, onionAddr, port)
 		return
 	}
 
@@ -149,7 +153,6 @@ func (s *Server) handleConn(conn net.Conn) {
 		sendReply(conn, 0x04) // Host unreachable
 		return
 	}
-	defer func() { _ = torStream.Close() }()
 
 	// Send success reply
 	sendReply(conn, 0x00)
@@ -157,21 +160,52 @@ func (s *Server) handleConn(conn net.Conn) {
 	// Clear deadline for data relay phase (streams have their own timeouts)
 	_ = conn.SetDeadline(time.Time{})
 
-	// Relay data bidirectionally
-	var wg sync.WaitGroup
-	wg.Add(2)
+	relay(conn, torStream)
+}
+
+// relay copies data in both directions until one side closes, then passes the
+// close on to the other. It closes remote; the caller closes conn.
+func relay(conn net.Conn, remote io.ReadWriteCloser) {
+	closeRemote := sync.OnceFunc(func() { _ = remote.Close() })
 
 	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(torStream, conn)
+		_, _ = io.Copy(remote, conn)
+		// The application closed, and all it sent has been passed on. Tor
+		// streams have no half-close, so end the stream, as C Tor does.
+		closeRemote()
 	}()
 
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(conn, torStream)
-	}()
+	fromRemote := &stickyReader{r: remote}
+	_, _ = io.Copy(conn, fromRemote)
+	// If that stopped because the application is gone, an upload may still be
+	// on its way. Keep reading, because Stream.Write needs the SENDMEs that
+	// only Read takes in, until the goroutine above has sent it all.
+	_, _ = io.Copy(io.Discard, fromRemote)
+	closeRemote()
 
-	wg.Wait()
+	// The destination closed. Closing conn while the application is still
+	// sending would reset it, which can destroy the last bytes of the response
+	// before they are read. So signal EOF, then wait for the application.
+	if c, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = c.CloseWrite()
+		_ = conn.SetReadDeadline(time.Now().Add(lingerTimeout))
+		_, _ = io.Copy(io.Discard, conn)
+	}
+}
+
+// stickyReader does not read on after an error.
+type stickyReader struct {
+	r   io.Reader
+	err error
+}
+
+func (s *stickyReader) Read(p []byte) (int, error) {
+	if s.err != nil {
+		return 0, s.err
+	}
+	n, err := s.r.Read(p)
+	s.err = err
+	return n, err
 }
 
 func (s *Server) doHandshake(conn net.Conn) error {
@@ -264,30 +298,31 @@ func (s *Server) readConnect(conn net.Conn) (string, error) {
 func (s *Server) handleOnion(conn net.Conn, onionAddr string, port uint16) {
 	s.Logger.Info("SOCKS5 .onion CONNECT")
 
+	if s.OnionHandler == nil {
+		s.Logger.Error("no handler for .onion addresses")
+		sendReply(conn, 0x04) // Host unreachable
+		return
+	}
 	rwc, err := s.OnionHandler(onionAddr, port)
 	if err != nil {
 		s.Logger.Error("onion connect failed", "error", err)
 		sendReply(conn, 0x04) // Host unreachable
 		return
 	}
-	defer func() { _ = rwc.Close() }()
 
 	sendReply(conn, 0x00)
 
 	// Clear deadline for data relay phase
 	_ = conn.SetDeadline(time.Time{})
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(rwc, conn)
-	}()
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(conn, rwc)
-	}()
-	wg.Wait()
+	relay(conn, rwc)
+}
+
+// onionAddress returns host without any trailing dot, and whether it is a .onion
+// address. Those must never reach an exit relay, which would learn the name.
+func onionAddress(host string) (string, bool) {
+	host = strings.TrimRight(host, ".")
+	return host, strings.HasSuffix(strings.ToLower(host), ".onion")
 }
 
 func splitHostPort(target string) (string, uint16) {
