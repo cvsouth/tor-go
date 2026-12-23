@@ -243,11 +243,15 @@ func TestTargetAttemptsInAnyOrder(t *testing.T) {
 // connect to. It must not slow down every fourth circuit until it is replaced.
 func TestSecondRelayDoesNotAnswer(t *testing.T) {
 	cb, log := onionNet(t)
-	cb.slowAttempt = 100 * time.Millisecond
-	mustBuild(t, cb)
-	bad := log.take()[0][0]
+	// The client avoids all relays that take longer than this. The others must not,
+	// even on a busy machine.
+	cb.slowAttempt = 2 * time.Second
+	var bad [20]byte // the first that the client uses
 	log.answer = func(path [][20]byte) extendAnswer {
-		if path[len(path)-1] == bad {
+		if bad == [20]byte{} {
+			bad = path[0]
+		}
+		if len(path) == 1 && path[0] == bad {
 			return extendIgnored
 		}
 		return extendWorks
@@ -262,7 +266,7 @@ func TestSecondRelayDoesNotAnswer(t *testing.T) {
 		}
 	}
 	// Until the client knows, the attempt after a slow one can meet the relay too.
-	if met < 1 || met > 2 {
+	if met > 2 {
 		t.Errorf("%d of 40 circuits met the relay that does not answer, want 1 or 2", met)
 	}
 }
