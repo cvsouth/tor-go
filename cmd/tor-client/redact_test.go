@@ -72,8 +72,12 @@ func TestNormalOutputNamesNoRelay(t *testing.T) {
 		t.Errorf("the debug log has the address of this computer:\n%s", debug)
 	}
 
+	// Like 127.0.0.1, this leads to the relay on this computer, but it is not a loopback
+	// address, which hideRelays would take for the one of the proxy.
+	downAddr := fmt.Sprintf("0.0.0.0:%d", down.ln.Addr().(*net.TCPAddr).Port)
 	normal, debug = captureLogs(t, func(logger *slog.Logger) {
 		cb := down.circuitBuilder()
+		cb.consensus.Relays[0].Address = "0.0.0.0"
 		cb.logger = logger
 		_, err := cb.BuildCircuit(intro)
 		if err == nil {
@@ -84,7 +88,7 @@ func TestNormalOutputNamesNoRelay(t *testing.T) {
 	if !strings.Contains(normal, "refused") {
 		t.Errorf("the normal output does not say why building circuits failed:\n%s", normal)
 	}
-	if strings.Contains(normal, "127.0.0.1") || !strings.Contains(debug, down.ln.Addr().String()) {
+	if strings.Contains(normal, "0.0.0.0") || !strings.Contains(debug, downAddr) {
 		t.Errorf("want the guard's address only in the debug log. Normal output:\n%s\nDebug log:\n%s", normal, debug)
 	}
 }
@@ -101,6 +105,10 @@ func TestHideRelays(t *testing.T) {
 		fmt.Sprintf("guard %X failed", identity):                  "guard [relay] failed",
 
 		"SOCKS5 proxy on 127.0.0.1:9050":            "SOCKS5 proxy on 127.0.0.1:9050",
+		"SOCKS5 proxy on 127.0.0.2:19050":           "SOCKS5 proxy on 127.0.0.2:19050",
+		"SOCKS5 proxy on [::1]:19050":               "SOCKS5 proxy on [::1]:19050",
+		"bad address ::1: refused":                  "bad address ::1: refused",
+		"no route to 127.0.0.1":                     "no route to 127.0.0.1",
 		"closing circuit 0x80abcdef after 1m30.5s":  "closing circuit 0x80abcdef after 1m30.5s",
 		"valid until 2026-01-02T15:04:05Z":          "valid until 2026-01-02T15:04:05Z",
 		"the clock says 2026-01-02 15:04:05: wrong": "the clock says 2026-01-02 15:04:05: wrong",
