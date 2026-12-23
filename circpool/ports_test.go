@@ -6,6 +6,7 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -17,10 +18,11 @@ import (
 // built for another port: those allow that one only.
 type exitBuilder struct {
 	mockBuilder
-	also   []uint16 // ports that the exits for the web allow too
-	noExit []uint16 // ports that no exit allows
-	broken []uint16 // ports for which every build fails
-	silent []uint16 // ports for which every build takes a minute to fail
+	also   []uint16                 // ports that the exits for the web allow too
+	noExit []uint16                 // ports that no exit allows
+	broken []uint16                 // ports for which every build fails
+	silent []uint16                 // ports for which every build takes a minute to fail
+	delays map[uint16]time.Duration // how long builds for a port take, if not no time
 
 	// Guarded by mockBuilder.mu:
 	ports []uint16       // what circuits were built for
@@ -44,6 +46,7 @@ func (b *exitBuilder) BuildExit(port uint16) (*circuit.Circuit, io.Closer, func(
 		time.Sleep(time.Minute)
 		return nil, nil, nil, errors.New("no answer")
 	}
+	time.Sleep(b.delays[port])
 	if slices.Contains(b.broken, port) || !b.HasExit(port) {
 		return nil, nil, nil, errors.New("exit is down")
 	}
@@ -256,43 +259,32 @@ func TestCallsForDifferentPortsAllGetTheirs(t *testing.T) {
 	}
 }
 
+// TestCircuitForAnotherPortDoesNotUseUpTheWakeup checks that a call gets its circuit as
+// soon as that is ready, even if a call for another port has waited for longer.
 func TestCircuitForAnotherPortDoesNotUseUpTheWakeup(t *testing.T) {
-	builder := &exitBuilder{}
-	builder.delay = 20 * time.Millisecond // time for a call that is woken to look and wait again
-	p := NewPool(builder, PoolConfig{Size: 1, GetTimeout: 5 * time.Second})
-	defer p.Close()
-	if _, err := p.Get(); err != nil {
-		t.Fatal(err)
-	}
-	waits := make(chan struct{}, 100)
-	p.mu.Lock()
-	p.beforeWait = func() { waits <- struct{}{} }
-	p.mu.Unlock()
-
-	// The first call keeps the builder busy until all three wait. Then the web's
-	// turn comes before that of port 22, but the call for port 22 waited longer.
-	builder.mu.Lock()
-	results := make(chan error, 3)
-	for _, port := range []uint16{993, 22, 0} {
-		go func() {
-			_, err := p.getBefore(time.Now().Add(20*time.Second), true, port)
-			results <- err
-		}()
-		<-waits
-		p.mu.Lock()   // free once the call has started to wait
-		p.mu.Unlock() //nolint:staticcheck // nothing to do with it
-	}
-	builder.mu.Unlock()
-	start := time.Now()
-	for range 3 {
-		if err := <-results; err != nil {
-			t.Errorf("the builder works, but: %v", err)
+	synctest.Test(t, func(t *testing.T) {
+		builder := &exitBuilder{delays: map[uint16]time.Duration{22: 2 * time.Second, 993: time.Second}}
+		p := NewPool(builder, PoolConfig{Size: 1})
+		defer p.Close()
+		if _, err := p.Get(); err != nil { // so that nothing is built for the web below
+			t.Fatal(err)
 		}
-	}
-	// A call that is not woken finds its circuit when its time is up.
-	if d := time.Since(start); d > 10*time.Second {
-		t.Errorf("a call waited %v for a circuit that was ready", d)
-	}
+
+		start := time.Now()
+		var wg sync.WaitGroup
+		for _, port := range []uint16{22, 993} { // in the order in which they wait
+			wg.Go(func() {
+				if _, err := p.getBefore(start.Add(20*time.Second), true, port); err != nil {
+					t.Errorf("port %d: the builder works, but: %v", port, err)
+				}
+				if d := time.Since(start); d != builder.delays[port] {
+					t.Errorf("port %d: got the circuit after %v, but it was ready after %v", port, d, builder.delays[port])
+				}
+			})
+			synctest.Wait()
+		}
+		wg.Wait()
+	})
 }
 
 func TestLeftoverCircuitForAPortIsNoStockForTheWeb(t *testing.T) {
