@@ -101,6 +101,12 @@ type Circuit struct {
 	Hops           []*Hop
 	RelayEarlySent int // tracks RELAY_EARLY cells sent (max 8)
 
+	// ExtendByEd25519ID makes Extend name the next relay by its Ed25519 identity too, if
+	// that is known, so that the relay before it checks both identities. Set it to what
+	// directory.Consensus.ExtendByEd25519ID returns: a client that differs from the
+	// others stands out.
+	ExtendByEd25519ID bool
+
 	// Stream dispatch table
 	streams         map[uint16]*StreamReceiver
 	nextStreamID    uint16 // where OpenStream starts looking for a free ID; guarded by streamsMu

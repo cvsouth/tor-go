@@ -112,8 +112,9 @@ func (id *relayID) UnmarshalText(text []byte) error {
 	return err
 }
 
-// Select returns the guard for a new circuit that ends at lastHop. If that is nil, the
-// last hop does not matter. Report the outcome of connecting to the guard with Failed
+// Select returns the guard for a new circuit that ends at lastHop. A client should
+// pass nil and then select a last hop that suits the guard: otherwise it uses another
+// guard whenever the last hop is near the first one. Report the outcome of connecting to the guard with Failed
 // or Succeeded. The error is ErrNoGuard if there is no guard to try at this time.
 func (s *Guards) Select(consensus *directory.Consensus, lastHop *directory.Relay) (*directory.Relay, error) {
 	s.mu.Lock()
@@ -476,6 +477,11 @@ func (s *Guards) fill(consensus *directory.Consensus, listed map[relayID]*direct
 		weights = slices.Delete(weights, i, i+1)
 	}
 	return nil
+}
+
+// conflictAny reports whether a relay must not be on the same path as any of the others.
+func conflictAny(r *directory.Relay, others []*directory.Relay) bool {
+	return slices.ContainsFunc(others, func(other *directory.Relay) bool { return conflict(r, other) })
 }
 
 // conflict reports whether two relays must not be on the same path.

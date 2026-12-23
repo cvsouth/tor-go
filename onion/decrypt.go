@@ -6,6 +6,7 @@ import (
 	"crypto/sha3"
 	"crypto/subtle"
 	"encoding/binary"
+	"errors"
 	"fmt"
 )
 
@@ -17,6 +18,8 @@ const (
 	macLen    = 32 // SHA3-256 output
 	totalKeys = sKeyLen + sIVLen + macKeyLen
 )
+
+var errDescriptorMAC = errors.New("descriptor MAC verification failed")
 
 // DecryptDescriptorLayer decrypts one layer of a v3 HS descriptor.
 // The encrypted blob format is: SALT(16) | ENCRYPTED(variable) | MAC(32)
@@ -65,7 +68,7 @@ func DecryptDescriptorLayer(encrypted []byte, secretData, subcredential []byte, 
 	// D_MAC = SHA3-256(mac_key_len | MAC_KEY | salt_len | SALT | ENCRYPTED)
 	expectedMAC := computeMAC(macKey, salt, ciphertext)
 	if subtle.ConstantTimeCompare(expectedMAC, mac) != 1 {
-		return nil, fmt.Errorf("descriptor MAC verification failed")
+		return nil, errDescriptorMAC
 	}
 
 	// Decrypt: AES-256-CTR XOR

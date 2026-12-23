@@ -42,18 +42,22 @@ func SelectPath(consensus *directory.Consensus) (*Path, error) {
 }
 
 // SelectExit selects an exit relay with the Exit flag and no BadExit, for use when
-// the destination port is not known yet. The exit allows at least the web ports.
-func SelectExit(consensus *directory.Consensus) (*directory.Relay, error) {
-	return selectExit(consensus, 80, 443)
+// the destination port is not known yet. The exit allows at least the web ports. It is
+// not in the same network range or family as any of the relays to avoid.
+//
+// A client should select the guard first and avoid that here. The other way round, an
+// exit near its guard would make it turn to another guard.
+func SelectExit(consensus *directory.Consensus, avoid ...*directory.Relay) (*directory.Relay, error) {
+	return selectExit(consensus, avoid, 80, 443)
 }
 
 // SelectExitForPort is SelectExit for a known destination port, which the exit
 // allows. Check directory.Relay.AllowsPort before using that exit for another port.
-func SelectExitForPort(consensus *directory.Consensus, port uint16) (*directory.Relay, error) {
-	return selectExit(consensus, port)
+func SelectExitForPort(consensus *directory.Consensus, port uint16, avoid ...*directory.Relay) (*directory.Relay, error) {
+	return selectExit(consensus, avoid, port)
 }
 
-func selectExit(consensus *directory.Consensus, ports ...uint16) (*directory.Relay, error) {
+func selectExit(consensus *directory.Consensus, avoid []*directory.Relay, ports ...uint16) (*directory.Relay, error) {
 	var candidates []*directory.Relay
 	var weights []int64
 
@@ -70,7 +74,7 @@ func selectExit(consensus *directory.Consensus, ports ...uint16) (*directory.Rel
 			ok = !slices.ContainsFunc(ports, func(port uint16) bool { return !r.AllowsPort(port) })
 			allowed[r.ExitPolicy] = ok
 		}
-		if !ok {
+		if !ok || conflictAny(r, avoid) {
 			continue
 		}
 		candidates = append(candidates, r)
@@ -169,8 +173,8 @@ func selectMiddle(consensus *directory.Consensus, suits func(*directory.Relay) b
 }
 
 // SelectDirCache selects a directory cache with V2Dir+Fast+Running flags, to be used as the last hop
-// of a circuit for directory requests.
-func SelectDirCache(consensus *directory.Consensus) (*directory.Relay, error) {
+// of a circuit for directory requests. It avoids relays in the same way as SelectExit.
+func SelectDirCache(consensus *directory.Consensus, avoid ...*directory.Relay) (*directory.Relay, error) {
 	var candidates []*directory.Relay
 	var weights []int64
 
@@ -182,7 +186,7 @@ func SelectDirCache(consensus *directory.Consensus) (*directory.Relay, error) {
 	}
 	for i := range consensus.Relays {
 		r := &consensus.Relays[i]
-		if !r.Flags.V2Dir || !r.Flags.Fast || !r.Flags.Running || !r.Flags.Valid || !r.HasNtorKey {
+		if !r.Flags.V2Dir || !r.Flags.Fast || !r.Flags.Running || !r.Flags.Valid || !r.HasNtorKey || conflictAny(r, avoid) {
 			continue
 		}
 		candidates = append(candidates, r)

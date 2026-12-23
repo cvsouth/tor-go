@@ -115,6 +115,7 @@ type fakeNetwork struct {
 const (
 	destroyCircuit = -1
 	sendNonsense   = -2 // answer something that is neither yes nor no
+	noAnswer       = -3
 )
 
 func newFakeNetwork(connect func(n int, target string) int) *fakeNetwork {
@@ -145,6 +146,7 @@ func (n *fakeNetwork) receive(e *fakeExit, cmd uint8, streamID uint16, data []by
 			e.send(circuit.RelayConnected, streamID, nil)
 		case destroyCircuit:
 			e.Close()
+		case noAnswer:
 		case sendNonsense:
 			e.send(circuit.RelaySendMe, streamID, nil)
 		default:

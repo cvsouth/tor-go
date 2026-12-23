@@ -149,9 +149,9 @@ func setFirstConsensus(cb *circuitBuilder, consensus *directory.Consensus) {
 // nor in that one. If there is no newer one, it returns the one that the circuit
 // builder has.
 func fetchConsensus(cb *circuitBuilder, cache *directory.Cache) (*directory.Consensus, error) {
-	fetch := func(server dirServer) (*bootstrapData, error) {
+	fetch := func(server dirServer, held *directory.Consensus) (*bootstrapData, error) {
 		keyCerts, _ := cache.LoadKeyCerts() // new ones are fetched if there are none
-		return fetchDocuments(server, keyCerts, directory.ValidateSignatures)
+		return fetchDocuments(server, held, keyCerts, directory.ValidateSignatures)
 	}
 	current := cb.currentConsensus()
 	consensus, err := fetchNewerConsensus(consensusServers(cb), fetch, verifyConsensus, current, cache, cb.logger)
@@ -205,24 +205,32 @@ func loadFromCache(cache *directory.Cache) *bootstrapData {
 // has a better one. Then either this computer's clock is fast, or the authorities
 // have not made a new one, and asking the others would only repeat the download. If
 // that consensus is no newer than the current one, the result is the current one.
+//
+// Each server is told which consensus the client has, so that it only sends what is new.
+// If it says that nothing is, that counts as sending the consensus again: it is a claim
+// that nobody can check in either case. After a diff that does not fit, the others are
+// asked for the whole consensus, so that bad diffs cannot keep the client on an old one.
 func fetchNewerConsensus(
 	servers []dirServer,
-	fetch func(dirServer) (*bootstrapData, error),
+	fetch func(server dirServer, held *directory.Consensus) (*bootstrapData, error),
 	verify func(string, []directory.KeyCert) (*directory.Consensus, error),
 	current *directory.Consensus, cache *directory.Cache, logger *slog.Logger,
 ) (*directory.Consensus, error) {
 	fmt.Println("Fetching consensus...")
-	best, expired := current, 0
+	best, held, expired := current, current, 0
 	var bestData *bootstrapData
 	for server := range inTurn(servers) {
-		data, consensus, err := fetchVerified(server, fetch, verify)
+		data, consensus, err := fetchVerified(server, held, fetch, verify)
+		if errors.Is(err, directory.ErrBadDiff) {
+			held = nil
+		}
 		if err != nil {
 			logger.Warn("consensus fetch failed", "directory", server.name, "error", err)
 			continue
 		}
 		problem := checkClock(consensus)
 		if best == nil || consensus.ValidAfter.After(best.ValidAfter) {
-			best, bestData = consensus, data
+			best, held, bestData = consensus, consensus, data
 			if problem == nil || problem.slow() {
 				break // there is no newer one
 			}
@@ -249,11 +257,14 @@ func fetchNewerConsensus(
 
 // fetchVerified fetches a consensus from the server and verifies it.
 func fetchVerified(
-	server dirServer,
-	fetch func(dirServer) (*bootstrapData, error),
+	server dirServer, held *directory.Consensus,
+	fetch func(dirServer, *directory.Consensus) (*bootstrapData, error),
 	verify func(string, []directory.KeyCert) (*directory.Consensus, error),
 ) (*bootstrapData, *directory.Consensus, error) {
-	data, err := fetch(server)
+	data, err := fetch(server, held)
+	if errors.Is(err, directory.ErrNotModified) {
+		return nil, held, nil
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -483,8 +494,8 @@ func (pb *poolBuilder) Build() (*circuit.Circuit, io.Closer, error) {
 }
 
 func (pb *poolBuilder) BuildExit(port uint16) (*circuit.Circuit, io.Closer, func(uint16) bool, error) {
-	built, exit, err := pb.cb.buildOrdinaryCircuit(buildAttempts, func(consensus *directory.Consensus) (*directory.Relay, error) {
-		return selectExit(consensus, port)
+	built, exit, err := pb.cb.buildOrdinaryCircuit(buildAttempts, func(consensus *directory.Consensus, guard *directory.Relay) (*directory.Relay, error) {
+		return selectExit(consensus, port, guard)
 	})
 	if err != nil {
 		return nil, nil, nil, err
@@ -499,11 +510,11 @@ func (pb *poolBuilder) HasExit(port uint16) bool {
 }
 
 // selectExit selects an exit that allows the port, or the web ports if it is 0.
-func selectExit(consensus *directory.Consensus, port uint16) (*directory.Relay, error) {
+func selectExit(consensus *directory.Consensus, port uint16, avoid ...*directory.Relay) (*directory.Relay, error) {
 	if port == 0 {
-		return pathselect.SelectExit(consensus)
+		return pathselect.SelectExit(consensus, avoid...)
 	}
-	return pathselect.SelectExitForPort(consensus, port)
+	return pathselect.SelectExitForPort(consensus, port, avoid...)
 }
 
 // circuitBuilder implements onion.CircuitBuilder. It leaves starting the read
@@ -586,9 +597,7 @@ var toTarget = circuitAttempts{left: targetAttempts, beginFailures: buildFailure
 // buildOrdinaryCircuit builds a three-hop circuit that has nothing to do with onion
 // services. chooseLastHop is called for each attempt. lastHop is what it returned for
 // the one that succeeded.
-func (cb *circuitBuilder) buildOrdinaryCircuit(
-	circuits int, chooseLastHop func(*directory.Consensus) (*directory.Relay, error),
-) (built *onion.BuiltCircuit, lastHop *directory.Relay, err error) {
+func (cb *circuitBuilder) buildOrdinaryCircuit(circuits int, chooseLastHop lastHopChooser) (built *onion.BuiltCircuit, lastHop *directory.Relay, err error) {
 	var lastHops sync.Map // An attempt may still add to it when build returns
 	built, err = cb.build(circuitAttempts{left: circuits}, func() (*unfinishedCircuit, error) {
 		path, err := cb.selectOrdinaryPath(chooseLastHop)
@@ -764,6 +773,7 @@ func (cb *circuitBuilder) beginCircuit(path []*directory.Relay, err error) (*unf
 		_ = c.Close()
 		return nil, errors.New("a guard that was used before may work again")
 	}
+	c.ExtendByEd25519ID = cb.currentConsensus().ExtendByEd25519ID()
 	begun := &unfinishedCircuit{BuiltCircuit: &onion.BuiltCircuit{Circuit: c.Circuit, LinkCloser: c}}
 	for _, relay := range path[1:] {
 		begun.rest = append(begun.rest, relayInfoFromConsensus(relay))
@@ -812,17 +822,20 @@ func (cb *circuitBuilder) selectOnionPath(target *[20]byte) ([]*directory.Relay,
 	return []*directory.Relay{guard, second, third}, nil
 }
 
-func (cb *circuitBuilder) selectOrdinaryPath(
-	chooseLastHop func(*directory.Consensus) (*directory.Relay, error),
-) ([]*directory.Relay, error) {
+// lastHopChooser chooses a last hop that can be on a path with the guard.
+type lastHopChooser func(consensus *directory.Consensus, guard *directory.Relay) (*directory.Relay, error)
+
+// selectOrdinaryPath selects the guard before the last hop. Otherwise the client would
+// use another guard for each last hop that is near the first one.
+func (cb *circuitBuilder) selectOrdinaryPath(chooseLastHop lastHopChooser) ([]*directory.Relay, error) {
 	consensus := cb.currentConsensus() // One snapshot, as it may be replaced at any time
-	lastHop, err := chooseLastHop(consensus)
-	if err != nil {
-		return nil, fmt.Errorf("select last hop: %w", err)
-	}
-	guard, err := cb.guards.Select(consensus, lastHop)
+	guard, err := cb.guards.Select(consensus, nil)
 	if err != nil {
 		return nil, fmt.Errorf("select guard: %w", err)
+	}
+	lastHop, err := chooseLastHop(consensus, guard)
+	if err != nil {
+		return nil, fmt.Errorf("select last hop: %w", err)
 	}
 	middle, err := pathselect.SelectMiddle(consensus, guard, lastHop)
 	if err != nil {
