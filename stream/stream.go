@@ -13,9 +13,25 @@ import (
 var _ io.ReadWriteCloser = (*Stream)(nil)
 
 const (
-	relayEndReasonMisc = 1
+	// EndReasonMisc is the RELAY_END reason that relays give when they have no
+	// better one.
+	EndReasonMisc = 1
+
 	relayEndReasonDone = 6
 )
+
+// EndError is returned by Read when the relay ended the stream for any reason other
+// than a normal close by the destination. Data may be missing, so it unwraps to
+// io.ErrUnexpectedEOF.
+type EndError struct {
+	Reason uint8 // the reason in RELAY_END (tor-spec §6.3)
+}
+
+func (e *EndError) Error() string {
+	return fmt.Sprintf("stream ended early: RELAY_END reason=%d", e.Reason)
+}
+
+func (e *EndError) Unwrap() error { return io.ErrUnexpectedEOF }
 
 // streamWindowTimeout is how long Write blocks waiting for a SENDME before giving up.
 const streamWindowTimeout = 30 * time.Second
@@ -112,7 +128,7 @@ func (s *Stream) waitConnected() error {
 // REASON_MISC (tor-spec §6.3).
 func endReason(rc circuit.RelayCell) uint8 {
 	if len(rc.Data) == 0 {
-		return relayEndReasonMisc
+		return EndReasonMisc
 	}
 	return rc.Data[0]
 }
@@ -293,7 +309,8 @@ func (s *Stream) waitStreamWindow() error {
 //
 // Read returns io.EOF only if the relay reported that the destination closed the
 // stream normally. If the stream or its circuit ended in any other way, it returns
-// an error that wraps io.ErrUnexpectedEOF, because data may be missing.
+// an error that wraps io.ErrUnexpectedEOF, because data may be missing. That is an
+// *EndError if the relay gave another reason.
 //
 // Read is NOT safe for concurrent use from multiple goroutines. The internal
 // buffer (s.buf) and other read state are not synchronized. Callers must
@@ -340,7 +357,7 @@ func (s *Stream) handleRelayCell(p []byte, rc circuit.RelayCell) (int, error) {
 		return n, nil
 	case circuit.RelayEnd:
 		if reason := endReason(rc); reason != relayEndReasonDone {
-			s.endErr = fmt.Errorf("stream ended early: RELAY_END reason=%d: %w", reason, io.ErrUnexpectedEOF)
+			s.endErr = &EndError{Reason: reason}
 		} else {
 			s.endErr = io.EOF
 		}

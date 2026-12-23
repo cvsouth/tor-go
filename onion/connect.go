@@ -3,6 +3,7 @@ package onion
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -411,6 +412,19 @@ func initOnionHop(keys *RendezvousKeys) (*circuit.Hop, error) {
 type onionStream struct {
 	*stream.Stream
 	linkCloser io.Closer
+}
+
+// Read is like stream.Stream.Read, but takes an END with reason MISC for the end of
+// the data. C Tor services send DONE when the destination closes normally, but Arti
+// services send MISC. They send it after a reset too, so data cut off by a reset
+// behind an Arti service cannot be told apart from complete data.
+func (s *onionStream) Read(p []byte) (int, error) {
+	n, err := s.Stream.Read(p)
+	var end *stream.EndError
+	if errors.As(err, &end) && end.Reason == stream.EndReasonMisc {
+		err = io.EOF
+	}
+	return n, err
 }
 
 func (s *onionStream) Close() error {

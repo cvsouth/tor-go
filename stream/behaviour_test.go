@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	exit       = 2 // the last hop of the circuits in this file
-	reasonMisc = 1
-	reasonDone = 6
+	exit        = 2 // the last hop of the circuits in this file
+	reasonMisc  = stream.EndReasonMisc
+	reasonDone  = 6
+	reasonReset = 12 // CONNRESET
 )
 
 func begin(t *testing.T, c *circuit.Circuit) *stream.Stream {
@@ -70,24 +71,25 @@ func TestReadReportsHowTheStreamEnded(t *testing.T) {
 	for name, tc := range map[string]struct {
 		finish   func(t *testing.T, c *circuit.Circuit, fc *fakeCirc, id uint16)
 		complete bool
+		reason   uint8 // in the EndError, or 0 if it must be another error
 	}{
-		"END done":       {end(reasonDone), true},
-		"END misc":       {end(reasonMisc), false},
-		"END connreset":  {end(12), false},
-		"END, no reason": {end(), false},
+		"END done":       {end(reasonDone), true, 0},
+		"END misc":       {end(reasonMisc), false, reasonMisc},
+		"END connreset":  {end(reasonReset), false, reasonReset},
+		"END, no reason": {end(), false, reasonMisc},
 		"DESTROY from the relay": {func(t *testing.T, c *circuit.Circuit, fc *fakeCirc, _ uint16) {
 			_ = fc.net.send(cell.NewFixedCell(fc.id, cell.CmdDestroy))
 			waitDone(t, c)
-		}, false},
+		}, false, 0},
 		"END done, then DESTROY": {func(t *testing.T, c *circuit.Circuit, fc *fakeCirc, id uint16) {
 			fc.send(exit, circuit.RelayEnd, id, []byte{reasonDone})
 			_ = fc.net.send(cell.NewFixedCell(fc.id, cell.CmdDestroy))
 			waitDone(t, c)
-		}, true},
+		}, true, 0},
 		"Destroy by us": {func(t *testing.T, c *circuit.Circuit, fc *fakeCirc, _ uint16) {
 			fc.sync(t, c)
 			_ = c.Destroy()
-		}, false},
+		}, false, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c, fc := openCircuit(t)
@@ -111,6 +113,10 @@ func TestReadReportsHowTheStreamEnded(t *testing.T) {
 			}
 			if !tc.complete && !errors.Is(err, io.ErrUnexpectedEOF) {
 				t.Errorf("ReadAll = %v, want io.ErrUnexpectedEOF", err)
+			}
+			var ended *stream.EndError
+			if errors.As(err, &ended) != (tc.reason != 0) || ended != nil && ended.Reason != tc.reason {
+				t.Errorf("ReadAll = %#v, want an EndError only for END, with reason %d", err, tc.reason)
 			}
 			if _, again := read(t, s); tc.complete != errors.Is(again, io.EOF) || again == nil {
 				t.Errorf("Read after the end = %v", again)
@@ -390,9 +396,10 @@ func TestDirectoryFetchRejectsTruncatedResponse(t *testing.T) {
 		cut func(fc *fakeCirc, id uint16)
 		ok  bool
 	}{
-		"complete":   {func(fc *fakeCirc, id uint16) { fc.send(exit, circuit.RelayEnd, id, []byte{reasonDone}) }, true},
-		"END misc":   {func(fc *fakeCirc, id uint16) { fc.send(exit, circuit.RelayEnd, id, []byte{reasonMisc}) }, false},
-		"no circuit": {func(fc *fakeCirc, _ uint16) { _ = fc.net.send(cell.NewFixedCell(fc.id, cell.CmdDestroy)) }, false},
+		"complete":      {func(fc *fakeCirc, id uint16) { fc.send(exit, circuit.RelayEnd, id, []byte{reasonDone}) }, true},
+		"END misc":      {func(fc *fakeCirc, id uint16) { fc.send(exit, circuit.RelayEnd, id, []byte{reasonMisc}) }, false},
+		"END connreset": {func(fc *fakeCirc, id uint16) { fc.send(exit, circuit.RelayEnd, id, []byte{reasonReset}) }, false},
+		"no circuit":    {func(fc *fakeCirc, _ uint16) { _ = fc.net.send(cell.NewFixedCell(fc.id, cell.CmdDestroy)) }, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c, fc := openCircuit(t)
