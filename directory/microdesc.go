@@ -79,6 +79,11 @@ func parseFamily(args string) []string {
 	return family
 }
 
+// MicrodescsPerRequest is how many microdescriptors are asked for at once. The
+// limit of 92 in dir-spec is for requests that may pass through an HTTP proxy;
+// over BEGIN_DIR, C Tor also asks for up to 500.
+const MicrodescsPerRequest = 500
+
 // UpdateRelaysWithMicrodescriptors fetches microdescriptors for those of the
 // given relays that have no ntor key yet, via BEGIN_DIR streams on the provided
 // circuit, and updates their ntor keys and Ed25519 identities.
@@ -105,8 +110,8 @@ func UpdateRelaysWithMicrodescriptors(circ *circuit.Circuit, relays []Relay) err
 
 	deadline := time.Now().Add(fetchTimeout) // for all the batches together
 	populated := 0
-	for i := 0; i < len(digests) && time.Now().Before(deadline); i += 92 {
-		end := i + 92
+	for i := 0; i < len(digests) && time.Now().Before(deadline); i += MicrodescsPerRequest {
+		end := i + MicrodescsPerRequest
 		if end > len(digests) {
 			end = len(digests)
 		}
@@ -145,9 +150,16 @@ func UpdateRelaysWithMicrodescriptors(circ *circuit.Circuit, relays []Relay) err
 	return nil
 }
 
-// MinPathFraction is the PathFraction a client needs before it builds circuits
-// (path-spec, "We don't build circuits until we have enough directory info").
-const MinPathFraction = 0.6
+// MinPathFraction returns the PathFraction a client needs before it builds circuits
+// (path-spec, "We don't build circuits until we have enough directory info"). The
+// authorities can set it as a percentage in the consensus, from 25 to 95.
+func (c *Consensus) MinPathFraction() float64 {
+	percent, ok := c.Params["min_paths_for_circs_pct"]
+	if !ok {
+		percent = 60
+	}
+	return float64(min(max(percent, 25), 95)) / 100
+}
 
 // PathFraction returns the fraction of bandwidth-weighted paths through the
 // consensus that can be built from the relays whose ntor keys are known. It is

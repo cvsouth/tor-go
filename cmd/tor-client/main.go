@@ -38,17 +38,19 @@ func main() {
 	fmt.Println()
 
 	cache := &directory.Cache{Dir: directory.DefaultCacheDir()}
-	consensus, err := bootstrap(cache, logger)
-	if err != nil {
+	cb := &circuitBuilder{logger: logger}
+	cb.guards.Dir, cb.guards.Logger = cache.Dir, logger // before bootstrap, which may build circuits
+	if err := bootstrap(consensusFromCache(cache), cb, cache); err != nil {
 		fmt.Printf("Bootstrap failed: %v\n", err)
 		os.Exit(1)
 	}
 
 	fmt.Println("\nStarting circuit pool...")
-	cb := &circuitBuilder{consensus: consensus, logger: logger}
-	cb.guards.Dir, cb.guards.Logger = cache.Dir, logger
 	go refreshConsensus(context.Background(), cb, func() (*directory.Consensus, error) {
-		return fetchConsensus(cache, logger)
+		return fetchConsensus(cb, cache)
+	}, func(consensus *directory.Consensus) {
+		askForMicrodescriptors(fetchMicrodescs, directoryCachesFor(cb, consensus, 1), consensus, nil, logger)
+		saveMicrodescriptors(consensus, cache, logger)
 	})
 	pool := circpool.NewPool(&poolBuilder{cb: cb}, circpool.PoolConfig{Size: 3, Logger: logger})
 	assigner := circpool.NewAssigner(pool)
@@ -79,52 +81,80 @@ type bootstrapData struct {
 	keyCerts      []directory.KeyCert
 }
 
-// bootstrap returns a validated consensus with enough microdescriptors to build
-// circuits. What the cache does not hold is fetched from the directory
-// authorities, over a single bootstrap circuit to each one that is asked.
-func bootstrap(cache *directory.Cache, logger *slog.Logger) (*directory.Consensus, error) {
-	consensus := consensusFromCache(cache, logger)
-	if consensus == nil {
-		return fetchConsensus(cache, logger)
+// bootstrap gives the circuit builder a live consensus with enough
+// microdescriptors to build circuits. It starts from the given one, which comes
+// from the cache and may be nil or expired. What is missing is fetched: from
+// directory caches if circuits to them can be built with what there is, and
+// otherwise, as on the first start, from the directory authorities.
+func bootstrap(consensus *directory.Consensus, cb *circuitBuilder, cache *directory.Cache) error {
+	if consensus != nil {
+		setFirstConsensus(cb, consensus)
 	}
-	if err := populateMicrodescriptors(consensus, cache, logger); err != nil {
-		return nil, err
+
+	var err error
+	if consensus != nil && directory.ValidateFreshness(consensus) == nil {
+		err = populateMicrodescriptors(consensus, cb, cache)
+	} else {
+		consensus, err = fetchConsensus(cb, cache)
 	}
-	return consensus, nil
+	if err != nil {
+		return err
+	}
+	cb.setConsensus(consensus)
+	return nil
 }
 
-// fetchConsensus fetches a consensus from the directory authorities, and those
-// of its microdescriptors that are not in the cache.
-func fetchConsensus(cache *directory.Cache, logger *slog.Logger) (*directory.Consensus, error) {
-	consensus, err := fetchFromAuthorities(bootstrapFromAuthority, cache, logger)
+// setFirstConsensus lets a circuit builder that has no consensus yet build
+// circuits from this one, if it has enough microdescriptors for that. With them
+// the client can reach directory caches while it is still starting.
+func setFirstConsensus(cb *circuitBuilder, consensus *directory.Consensus) {
+	if cb.currentConsensus() == nil && directory.PathFraction(consensus) >= consensus.MinPathFraction() {
+		cb.setConsensus(consensus)
+	}
+}
+
+// fetchConsensus fetches a consensus that is newer than the one the circuit
+// builder has, if any, and those of its microdescriptors that are not cached.
+func fetchConsensus(cb *circuitBuilder, cache *directory.Cache) (*directory.Consensus, error) {
+	fetch := func(server dirServer) (*bootstrapData, error) {
+		keyCerts, _ := cache.LoadKeyCerts() // new ones are fetched if there are none
+		return fetchDocuments(server, keyCerts, directory.ValidateSignatures)
+	}
+	consensus, err := fetchNewerConsensus(consensusServers(cb), fetch, verifyConsensus, cb.currentConsensus(), cache, cb.logger)
 	if err != nil {
 		return nil, err
 	}
-	if err := populateMicrodescriptors(consensus, cache, logger); err != nil {
+	loadMicrodescriptors(consensus, cache)
+	if err := populateMicrodescriptors(consensus, cb, cache); err != nil {
 		return nil, err
 	}
 	return consensus, nil
 }
 
-// consensusFromCache returns the cached consensus, or nil if there is none or it
-// does not validate.
-func consensusFromCache(cache *directory.Cache, logger *slog.Logger) *directory.Consensus {
+// consensusFromCache returns the cached consensus with its cached
+// microdescriptors, or nil if there is none or it does not validate. It may have
+// expired, but not so long ago that no circuits can be built from it.
+func consensusFromCache(cache *directory.Cache) *directory.Consensus {
 	data := loadFromCache(cache)
 	if data == nil {
 		return nil
 	}
-	consensus, err := validateAndParseConsensus(data.consensusText, data.keyCerts, cache, logger)
+	consensus, err := verifyConsensus(data.consensusText, data.keyCerts)
+	if err == nil && !reasonablyLive(consensus) {
+		err = directory.ValidateFreshness(consensus)
+	}
 	if err != nil {
 		fmt.Printf("  Not using the cached consensus: %v\n", err)
 		return nil
 	}
+	loadMicrodescriptors(consensus, cache)
 	return consensus
 }
 
 // loadFromCache attempts to load consensus and key certs from the local cache.
 // Returns nil if either is missing.
 func loadFromCache(cache *directory.Cache) *bootstrapData {
-	consensusText, hasCons := cache.LoadConsensus()
+	consensusText, hasCons := cache.LoadRecentConsensus(maxConsensusExpired)
 	keyCerts, err := cache.LoadKeyCerts()
 	if !hasCons || err != nil || len(keyCerts) == 0 {
 		return nil
@@ -133,31 +163,41 @@ func loadFromCache(cache *directory.Cache) *bootstrapData {
 	return &bootstrapData{consensusText: consensusText, keyCerts: keyCerts}
 }
 
-// fetchFromAuthorities asks each directory authority in shuffled order, using
-// fetch, until one supplies a consensus and key certs that validate.
-// Shuffling avoids always hitting the same authority first, distributing load
-// and reducing predictability for network observers.
-func fetchFromAuthorities(
-	fetch func(*directory.DirAuthority, *slog.Logger) (*bootstrapData, error),
-	cache *directory.Cache, logger *slog.Logger,
+// fetchNewerConsensus asks each of the servers in turn, using fetch, until one
+// supplies a consensus and key certs that pass verify. It must be newer than the
+// current one, if any, so that a server that sends an old one has no effect.
+func fetchNewerConsensus(
+	servers []dirServer,
+	fetch func(dirServer) (*bootstrapData, error),
+	verify func(string, []directory.KeyCert) (*directory.Consensus, error),
+	current *directory.Consensus, cache *directory.Cache, logger *slog.Logger,
 ) (*directory.Consensus, error) {
-	fmt.Println("Fetching consensus from directory authorities...")
-	auths := shuffleAuthorities()
-	for i := range auths {
-		data, err := fetch(&auths[i], logger)
+	fmt.Println("Fetching consensus...")
+	for _, server := range servers {
+		data, err := fetch(server)
 		if err != nil {
-			logger.Warn("bootstrap from authority failed", "authority", auths[i].Nickname, "error", err)
+			logger.Warn("consensus fetch failed", "directory", server.name, "error", err)
 			continue
 		}
-		consensus, err := validateAndParseConsensus(data.consensusText, data.keyCerts, cache, logger)
+		consensus, err := verify(data.consensusText, data.keyCerts)
+		if err == nil {
+			err = directory.ValidateFreshness(consensus)
+		}
+		if err == nil && current != nil && !consensus.ValidAfter.After(current.ValidAfter) {
+			err = errors.New("it is not newer than the one in use")
+		}
 		if err != nil {
-			logger.Warn("authority sent an unusable consensus", "authority", auths[i].Nickname, "error", err)
+			logger.Warn("directory sent an unusable consensus", "directory", server.name, "error", err)
 			continue
 		}
 		cacheBootstrapData(data, cache, logger)
-		return consensus, nil
+		newest, err := cache.SaveNewestConsensus(data.consensusText, consensus, data.keyCerts)
+		if err != nil {
+			logger.Warn("failed to cache consensus", "error", err)
+		}
+		return newest, nil
 	}
-	return nil, errors.New("no directory authority supplied a valid consensus")
+	return nil, errors.New("no directory supplied a valid new consensus")
 }
 
 // shuffleAuthorities returns a shuffled copy of DirAuthorities to distribute
@@ -169,51 +209,17 @@ func shuffleAuthorities() []directory.DirAuthority {
 	return auths
 }
 
-// bootstrapFromAuthority fetches consensus and key certs from a single
-// directory authority over one bootstrap circuit. The sequence is:
-// (1) fetch ntor key via FetchAuthorityDescriptor (plaintext HTTP),
-// (2) build 1-hop bootstrap circuit via BootstrapCircuit with identity pinning,
-// (3) fetch consensus via FetchConsensus(circ),
-// (4) fetch key certs via FetchKeyCerts(circ),
-// (5) close bootstrap circuit and link.
-func bootstrapFromAuthority(auth *directory.DirAuthority, logger *slog.Logger) (*bootstrapData, error) {
-	relayInfo, err := directory.FetchAuthorityDescriptor(auth)
-	if err != nil {
-		return nil, fmt.Errorf("fetch descriptor: %w", err)
-	}
-	circ, l, err := directory.BootstrapCircuit(auth, relayInfo, logger)
-	if err != nil {
-		return nil, fmt.Errorf("bootstrap circuit: %w", err)
-	}
-	defer func() { _ = circ.Destroy(); _ = l.Close() }()
-
-	text, err := directory.FetchConsensus(circ)
-	if err != nil {
-		return nil, fmt.Errorf("fetch consensus: %w", err)
-	}
-	fmt.Printf("  Fetched consensus (%d bytes)\n", len(text))
-
-	keyCerts, err := directory.FetchKeyCerts(circ)
-	if err != nil {
-		return nil, fmt.Errorf("fetch key certs: %w", err)
-	}
-	fmt.Printf("  Fetched %d authority key certificates\n", len(keyCerts))
-
-	return &bootstrapData{consensusText: text, keyCerts: keyCerts}, nil
-}
-
 // cacheBootstrapData saves fetched key certs to the local cache.
-// Note: consensus caching happens separately in validateAndParseConsensus,
-// after signature validation, so that only verified consensuses are cached.
+// The consensus is cached separately, by Cache.SaveNewestConsensus.
 func cacheBootstrapData(data *bootstrapData, cache *directory.Cache, logger *slog.Logger) {
 	if err := cache.SaveKeyCerts(data.keyCerts); err != nil {
 		logger.Warn("failed to cache key certs", "error", err)
 	}
 }
 
-// validateAndParseConsensus checks and parses a consensus, and caches it if it
-// is valid.
-func validateAndParseConsensus(text string, keyCerts []directory.KeyCert, cache *directory.Cache, logger *slog.Logger) (*directory.Consensus, error) {
+// verifyConsensus checks the signatures on a consensus and parses it. It does not
+// check whether the consensus is live.
+func verifyConsensus(text string, keyCerts []directory.KeyCert) (*directory.Consensus, error) {
 	if err := directory.ValidateSignatures(text, keyCerts); err != nil {
 		return nil, fmt.Errorf("validate signatures: %w", err)
 	}
@@ -224,39 +230,42 @@ func validateAndParseConsensus(text string, keyCerts []directory.KeyCert, cache 
 		return nil, fmt.Errorf("parse consensus: %w", err)
 	}
 	fmt.Printf("  Parsed: %d relays, valid until %s\n", len(consensus.Relays), consensus.ValidUntil.Format(time.RFC3339))
-
-	if err := directory.ValidateFreshness(consensus); err != nil {
-		return nil, fmt.Errorf("validate freshness: %w", err)
-	}
-	if err := cache.SaveConsensus(text, consensus.FreshUntil, consensus.ValidUntil); err != nil {
-		logger.Warn("failed to cache consensus", "error", err)
-	}
 	return consensus, nil
 }
 
-// populateMicrodescriptors reduces the consensus to its useful relays and fills
-// in their microdescriptors from the cache and the authorities. It returns an
-// error if too few are available to build circuits safely.
-func populateMicrodescriptors(consensus *directory.Consensus, cache *directory.Cache, logger *slog.Logger) error {
-	fmt.Println("Fetching microdescriptors...")
-	usefulRelays := filterUsefulRelays(consensus.Relays)
-	consensus.Relays = usefulRelays
-	fmt.Printf("  %d relays with useful flags\n", len(usefulRelays))
+// loadMicrodescriptors reduces the consensus to its useful relays and fills in
+// their microdescriptors from the cache.
+func loadMicrodescriptors(consensus *directory.Consensus, cache *directory.Cache) {
+	consensus.Relays = filterUsefulRelays(consensus.Relays)
+	fmt.Printf("  %d relays with useful flags\n", len(consensus.Relays))
 
-	cachedCount := cache.LoadMicrodescriptors(usefulRelays)
+	cachedCount := cache.LoadMicrodescriptors(consensus.Relays)
 	if cachedCount > 0 {
 		fmt.Printf("  Loaded %d relays from microdescriptor cache\n", cachedCount)
 	}
+}
 
-	err := fetchMissingMicrodescriptors(fetchMicrodescFromAuthority, consensus, logger)
+// populateMicrodescriptors fetches the microdescriptors that the consensus still
+// lacks and caches them. It returns an error if too few are available to build
+// circuits safely.
+func populateMicrodescriptors(consensus *directory.Consensus, cb *circuitBuilder, cache *directory.Cache) error {
+	caches := func() []dirServer {
+		setFirstConsensus(cb, consensus)
+		return directoryCachesFor(cb, consensus, maxDirCaches)
+	}
+	err := fetchMissingMicrodescriptors(fetchMicrodescs, caches, directoryAuthorities(cb.logger), consensus, cb.logger)
 
-	ntorCount := countNtorKeys(usefulRelays)
+	ntorCount := countNtorKeys(consensus.Relays)
 	fmt.Printf("  %d relays with ntor keys\n", ntorCount)
 
-	if err := cache.SaveMicrodescriptors(usefulRelays); err != nil {
+	saveMicrodescriptors(consensus, cache, cb.logger)
+	return err
+}
+
+func saveMicrodescriptors(consensus *directory.Consensus, cache *directory.Cache, logger *slog.Logger) {
+	if err := cache.SaveMicrodescriptors(consensus.Relays); err != nil {
 		logger.Warn("failed to cache microdescriptors", "error", err)
 	}
-	return err
 }
 
 // filterUsefulRelays returns relays with Running+Valid and at least one useful flag.
@@ -270,34 +279,48 @@ func filterUsefulRelays(relays []directory.Relay) []directory.Relay {
 	return useful
 }
 
-// fetchMissingMicrodescriptors asks directory authorities in shuffled order,
-// using fetch, for the microdescriptors the consensus still lacks. One authority
-// is enough if it leaves the client able to build most paths. Otherwise the next
-// is asked, so that no single authority can choose which relays the client uses.
+// fetchMissingMicrodescriptors asks the directory caches, using fetch, for the
+// microdescriptors the consensus still lacks. It asks the authorities only while
+// the client is not able to build most paths. As that leaves room for one of them
+// to hold back relays of its choice, it then asks the caches for the rest.
 func fetchMissingMicrodescriptors(
-	fetch func(*directory.DirAuthority, []directory.Relay, *slog.Logger) error,
+	fetch func(dirServer, []directory.Relay) error,
+	caches func() []dirServer, authorities []dirServer,
 	consensus *directory.Consensus, logger *slog.Logger,
 ) error {
-	needFetch := countMissingNtorKeys(consensus.Relays)
-	if needFetch > 0 {
+	if needFetch := countMissingNtorKeys(consensus.Relays); needFetch > 0 {
 		fmt.Printf("  Fetching microdescriptors for %d relays...\n", needFetch)
-		auths := shuffleAuthorities()
-		for i := range auths {
-			if err := fetch(&auths[i], consensus.Relays, logger); err != nil {
-				logger.Warn("microdesc fetch from authority failed", "authority", auths[i].Nickname, "error", err)
-				continue
-			}
-			if directory.PathFraction(consensus) >= directory.MinPathFraction {
-				return nil
-			}
-			logger.Warn("authority sent too few microdescriptors", "authority", auths[i].Nickname,
-				"still_missing", countMissingNtorKeys(consensus.Relays))
-		}
 	}
-	if fraction := directory.PathFraction(consensus); fraction < directory.MinPathFraction {
-		return fmt.Errorf("have the microdescriptors for %.0f%% of paths, need %.0f%%", fraction*100, directory.MinPathFraction*100)
+	enough := func() bool { return directory.PathFraction(consensus) >= consensus.MinPathFraction() }
+	askForMicrodescriptors(fetch, caches(), consensus, nil, logger)
+	if !enough() {
+		askForMicrodescriptors(fetch, authorities, consensus, enough, logger)
+		askForMicrodescriptors(fetch, caches(), consensus, nil, logger)
+	}
+	if !enough() {
+		return fmt.Errorf("have the microdescriptors for %.0f%% of paths, need %.0f%%",
+			directory.PathFraction(consensus)*100, consensus.MinPathFraction()*100)
 	}
 	return nil
+}
+
+// askForMicrodescriptors asks each of the servers in turn, using fetch, for the
+// microdescriptors the consensus lacks, until it has them all or, if enough is not
+// nil, until that returns true.
+func askForMicrodescriptors(
+	fetch func(dirServer, []directory.Relay) error, servers []dirServer,
+	consensus *directory.Consensus, enough func() bool, logger *slog.Logger,
+) {
+	for _, server := range servers {
+		if countMissingNtorKeys(consensus.Relays) == 0 || enough != nil && enough() {
+			return
+		}
+		if err := fetch(server, consensus.Relays); err != nil {
+			logger.Warn("microdescriptor fetch failed", "directory", server.name, "error", err)
+			continue
+		}
+		logger.Info("fetched microdescriptors", "directory", server.name, "still_missing", countMissingNtorKeys(consensus.Relays))
+	}
 }
 
 // countMissingNtorKeys returns the number of relays without an ntor key.
@@ -309,21 +332,6 @@ func countMissingNtorKeys(relays []directory.Relay) int {
 		}
 	}
 	return count
-}
-
-// fetchMicrodescFromAuthority builds a bootstrap circuit to the given authority
-// and fetches microdescriptors via UpdateRelaysWithMicrodescriptors.
-func fetchMicrodescFromAuthority(auth *directory.DirAuthority, relays []directory.Relay, logger *slog.Logger) error {
-	relayInfo, err := directory.FetchAuthorityDescriptor(auth)
-	if err != nil {
-		return fmt.Errorf("fetch descriptor: %w", err)
-	}
-	circ, l, err := directory.BootstrapCircuit(auth, relayInfo, logger)
-	if err != nil {
-		return fmt.Errorf("bootstrap circuit: %w", err)
-	}
-	defer func() { _ = circ.Destroy(); _ = l.Close() }()
-	return directory.UpdateRelaysWithMicrodescriptors(circ, relays)
 }
 
 func countNtorKeys(relays []directory.Relay) int {
