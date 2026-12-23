@@ -7,7 +7,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/cvsouth/tor-go/cell"
 	"github.com/cvsouth/tor-go/circuit"
 )
 
@@ -100,13 +99,7 @@ func TestOnionStreamCloseAtOnce(t *testing.T) {
 			if n := network.openCircuits(); n != 1 {
 				t.Fatalf("%d circuits open after Close, want 1", n)
 			}
-			for _, p := range network.peers {
-				select {
-				case <-p.done:
-				default:
-					p.toClient <- cell.NewFixedCell(p.id, cell.CmdDestroy)
-				}
-			}
+			network.destroyCircuits()
 			check(t, network)
 		})
 	})

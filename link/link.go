@@ -1,3 +1,6 @@
+// Package link makes TLS connections to relays and carries the cells of circuits over
+// them. Use Links for connections to entry guards: it makes sure of the relay's identity
+// and shares the connection between circuits.
 package link
 
 import (
@@ -276,8 +279,9 @@ func NewTestLink(reader *cell.Reader, writer *cell.Writer) *Link {
 	}
 }
 
-// Handshake connects to a Tor relay and performs the full link handshake.
-// Returns a ready Link or an error.
+// Handshake connects to a Tor relay and performs the full link handshake. It accepts any
+// relay, whatever its identity: use HandshakeWithPinning or Links to reach a certain one.
+// Call StartReadLoop on the link before creating circuits.
 func Handshake(addr string, logger *slog.Logger) (*Link, error) {
 	return HandshakeWithPinning(addr, nil, logger)
 }

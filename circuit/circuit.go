@@ -1,3 +1,5 @@
+// Package circuit builds circuits through relays, and encrypts and decrypts what is
+// sent through them.
 package circuit
 
 import (
@@ -125,7 +127,9 @@ type Circuit struct {
 	circWindowSignal chan struct{} // buffered(1), signaled when circuit SENDME received
 }
 
-// Create performs a CREATE2/CREATED2 handshake to build a single-hop circuit.
+// Create performs a CREATE2/CREATED2 handshake to build a single-hop circuit. The
+// link's read loop must be running, or the reply is never seen. Next, call Extend for
+// each further hop, and then StartReadLoop, which streams need.
 func Create(l *link.Link, relayInfo *descriptor.RelayInfo, logger *slog.Logger) (*Circuit, error) {
 	return CreateWithin(CreateTimeout, l, relayInfo, logger)
 }
