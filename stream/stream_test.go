@@ -126,8 +126,8 @@ func TestStreamWriteWhenClosed(t *testing.T) {
 	}
 	s.closed.Store(true)
 	_, err := s.Write([]byte("test"))
-	if err == nil {
-		t.Fatal("expected error writing to closed stream")
+	if !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected net.ErrClosed writing to closed stream, got %v", err)
 	}
 }
 

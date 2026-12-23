@@ -23,6 +23,9 @@ const (
 	relayEndReasonDone = 6
 )
 
+// errStreamClosed is what Read and Write return after Close.
+var errStreamClosed = fmt.Errorf("stream closed: %w", net.ErrClosed)
+
 // EndError is returned by Read when the relay ended the stream for any reason other
 // than a normal close by the destination. Data may be missing, so it unwraps to
 // io.ErrUnexpectedEOF.
@@ -65,8 +68,8 @@ type Stream struct {
 // running, or the answer is never seen.
 //
 // The circuit's last relay learns the target. Begin refuses .onion names, which no
-// relay must learn: use onion.ConnectOnionService for those. It does not check the
-// target in any other way.
+// relay must learn: use onion.ConnectOnionService for those. Other targets go to the
+// relay as they are, also names and addresses of a local network.
 func Begin(circ *circuit.Circuit, target string) (*Stream, error) {
 	if strings.ContainsRune(target, 0) { // the relay would only read up to it
 		return nil, fmt.Errorf("target contains a NUL")
@@ -207,10 +210,11 @@ func (s *Stream) receive(timeout <-chan time.Time, silent <-chan struct{}) (circ
 // ends a Write that is blocked.
 //
 // Once the relay has ended the stream or the circuit is gone, Write returns an error
-// that wraps io.ErrClosedPipe. Data that arrived before that can still be read.
+// that wraps io.ErrClosedPipe. Data that arrived before that can still be read. After
+// Close, also during a Write, the error wraps net.ErrClosed.
 func (s *Stream) Write(p []byte) (int, error) {
 	if s.closed.Load() {
-		return 0, fmt.Errorf("stream closed")
+		return 0, errStreamClosed
 	}
 
 	total := 0
@@ -290,7 +294,7 @@ func (s *Stream) ended() error {
 // err if there is none.
 func (s *Stream) writeErr(err error) error {
 	if s.closed.Load() {
-		return fmt.Errorf("stream closed")
+		return errStreamClosed
 	}
 	if ended := s.ended(); ended != nil {
 		return ended
@@ -344,7 +348,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 		return 0, s.endErr
 	}
 	if s.closed.Load() {
-		return 0, fmt.Errorf("stream closed: %w", net.ErrClosed)
+		return 0, errStreamClosed
 	}
 
 	// Return buffered data first
