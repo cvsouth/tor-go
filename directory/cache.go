@@ -31,8 +31,14 @@ type cachedConsensus struct {
 	FreshUntil time.Time `json:"fresh_until"`
 }
 
+// microdescriptorCacheVersion must change when cachedRelay gains a field that
+// has to be read from the microdescriptor again. Version 2 added the families
+// and the exit policy; the format before it had no version.
+const microdescriptorCacheVersion = 2
+
 // cachedMicrodescriptors is the on-disk format for cached microdescriptor data.
 type cachedMicrodescriptors struct {
+	Version int `json:"version"`
 	// Relays stores the microdescriptor-derived fields keyed by MicrodescDigest.
 	Relays map[string]cachedRelay `json:"relays"`
 }
@@ -42,6 +48,9 @@ type cachedRelay struct {
 	Ed25519ID    [32]byte `json:"ed25519_id"`
 	HasNtorKey   bool     `json:"has_ntor_key"`
 	HasEd25519   bool     `json:"has_ed25519"`
+	Family       []string `json:"family,omitempty"`
+	FamilyIDs    []string `json:"family_ids,omitempty"`
+	ExitPolicy   string   `json:"exit_policy"`
 }
 
 // LoadConsensus attempts to load a cached consensus. Returns the consensus text
@@ -102,7 +111,8 @@ func (c *Cache) SaveConsensus(text string, freshUntil, validUntil time.Time) err
 }
 
 // LoadMicrodescriptors loads cached microdescriptor data and applies it to the
-// given relay slice. Returns the number of relays updated.
+// given relay slice. Returns the number of relays updated, which is 0 if another
+// version wrote the cache.
 func (c *Cache) LoadMicrodescriptors(relays []Relay) int {
 	if c.Dir == "" {
 		return 0
@@ -115,6 +125,9 @@ func (c *Cache) LoadMicrodescriptors(relays []Relay) int {
 	if err := json.Unmarshal(data, &cached); err != nil {
 		return 0
 	}
+	if cached.Version != microdescriptorCacheVersion {
+		return 0
+	}
 	count := 0
 	for i := range relays {
 		cr, ok := cached.Relays[relays[i].MicrodescDigest]
@@ -123,8 +136,13 @@ func (c *Cache) LoadMicrodescriptors(relays []Relay) int {
 		}
 		relays[i].NtorOnionKey = cr.NtorOnionKey
 		relays[i].HasNtorKey = cr.HasNtorKey
-		relays[i].Ed25519ID = cr.Ed25519ID
-		relays[i].HasEd25519 = cr.HasEd25519
+		if cr.HasEd25519 && !relays[i].Flags.NoEdConsensus {
+			relays[i].Ed25519ID = cr.Ed25519ID
+			relays[i].HasEd25519 = true
+		}
+		relays[i].Family = cr.Family
+		relays[i].FamilyIDs = cr.FamilyIDs
+		relays[i].ExitPolicy = cr.ExitPolicy
 		count++
 	}
 	return count
@@ -139,10 +157,12 @@ func (c *Cache) SaveMicrodescriptors(relays []Relay) error {
 		return fmt.Errorf("create cache dir: %w", err)
 	}
 	cached := cachedMicrodescriptors{
-		Relays: make(map[string]cachedRelay),
+		Version: microdescriptorCacheVersion,
+		Relays:  make(map[string]cachedRelay),
 	}
 	for _, r := range relays {
-		if !r.HasNtorKey || r.MicrodescDigest == "" {
+		// With NoEdConsensus the identity in the microdescriptor was not kept.
+		if !r.HasNtorKey || r.MicrodescDigest == "" || r.Flags.NoEdConsensus {
 			continue
 		}
 		cached.Relays[r.MicrodescDigest] = cachedRelay{
@@ -150,6 +170,9 @@ func (c *Cache) SaveMicrodescriptors(relays []Relay) error {
 			Ed25519ID:    r.Ed25519ID,
 			HasNtorKey:   r.HasNtorKey,
 			HasEd25519:   r.HasEd25519,
+			Family:       r.Family,
+			FamilyIDs:    r.FamilyIDs,
+			ExitPolicy:   r.ExitPolicy,
 		}
 	}
 	data, err := json.Marshal(cached)
