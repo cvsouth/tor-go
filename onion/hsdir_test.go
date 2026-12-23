@@ -173,3 +173,59 @@ func TestPickRandomHSDirEmpty(t *testing.T) {
 		t.Fatal("expected error for empty list")
 	}
 }
+
+func TestSelectHSDirsSmallRing(t *testing.T) {
+	for n := 1; n <= 8; n++ {
+		done := make(chan []*directory.Relay, 1)
+		go func() {
+			result, _ := SelectHSDirs(simConsensus(n), [32]byte{0x42}, 16904, 1440, make([]byte, 32))
+			done <- result
+		}()
+		select {
+		case result := <-done:
+			seen := make(map[*directory.Relay]bool)
+			for _, r := range result {
+				seen[r] = true
+			}
+			want := min(n, hsdirNReplicas*hsdirSpreadFetch)
+			if len(result) != want || len(seen) != want {
+				t.Errorf("%d HSDirs: selected %d, %d of them distinct; want %d", n, len(result), len(seen), want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%d HSDirs: SelectHSDirs does not return", n)
+		}
+	}
+}
+
+func TestGetSRVForClientDisaster(t *testing.T) {
+	current := bytes.Repeat([]byte{0xAA}, 32)
+	previous := bytes.Repeat([]byte{0xBB}, 32)
+	// SHA3-256("shared-random-disaster" | INT_8(1440) | INT_8(18262)), computed
+	// with Python's hashlib. Both times are in time period 18262.
+	disaster := mustDecodeHex("9e1b580dde49a2826daabfb4d6480b927c77ad35fedc81a0be72a0db63b9a989")
+
+	afternoon := time.Date(2020, 1, 1, 14, 0, 0, 0, time.UTC)
+	morning := time.Date(2020, 1, 2, 6, 0, 0, 0, time.UTC)
+	for _, tt := range []struct {
+		name              string
+		at                time.Time
+		current, previous []byte
+		want              []byte
+	}{
+		{"current needed, none", afternoon, nil, nil, disaster},
+		{"current needed, only previous", afternoon, nil, previous, disaster},
+		{"previous needed, none", morning, nil, nil, disaster},
+		{"previous needed, only current", morning, current, nil, disaster},
+		{"current needed, previous missing", afternoon, current, nil, current},
+		{"previous needed, current missing", morning, nil, previous, previous},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, err := GetSRVForClient(&directory.Consensus{
+				ValidAfter: tt.at, SharedRandCurrentValue: tt.current, SharedRandPreviousValue: tt.previous,
+			})
+			if err != nil || !bytes.Equal(srv, tt.want) {
+				t.Errorf("got %x, %v; want %x", srv, err, tt.want)
+			}
+		})
+	}
+}

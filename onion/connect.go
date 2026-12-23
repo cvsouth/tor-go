@@ -1,11 +1,16 @@
 package onion
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
+	"net"
 	"strings"
 	"time"
 
@@ -23,6 +28,17 @@ const (
 	rendEstablishedTimeout = 30 * time.Second
 	introduceAckTimeout    = 30 * time.Second
 	rendezvous2Timeout     = 60 * time.Second
+	descriptorTimeout      = 30 * time.Second
+)
+
+// Limits on one ConnectOnionService call. The service writes the list of
+// introduction points, so the list must not decide what a connection costs.
+const (
+	// maxIntroAttempts is how many introduction points are tried.
+	maxIntroAttempts = 6
+	// connectTimeout bounds the whole call. It is shorter than the 2 minutes
+	// socks.Server allows, so that the server can still report the failure.
+	connectTimeout = 110 * time.Second
 )
 
 // ConnectResult holds the information needed to establish a stream to an
@@ -73,12 +89,38 @@ func ResolveOnionService(address string, consensus *directory.Consensus, builder
 		cb = builder[0]
 	}
 
-	descriptorText, err := fetchDescriptorFromHSDirs(hsdirs, blindedKey, cb)
-	if err != nil {
-		return nil, err
-	}
+	// Ask in random order, so that no one HSDir is always the first to answer.
+	rand.Shuffle(len(hsdirs), func(i, j int) { hsdirs[i], hsdirs[j] = hsdirs[j], hsdirs[i] })
 
-	outer, err := ParseDescriptorOuter(descriptorText)
+	return fetchDescriptorFromHSDirs(hsdirs, blindedKey, subcred, cb)
+}
+
+// fetchDescriptorFromHSDirs asks the HSDirs in turn until one returns a usable
+// descriptor. HSDirs are not trusted: a bad reply is treated like no reply.
+func fetchDescriptorFromHSDirs(hsdirs []*directory.Relay, blindedKey, subcred [32]byte, cb CircuitBuilder) (*ConnectResult, error) {
+	var lastErr error
+	for _, hsdir := range hsdirs {
+		text, err := fetchFromHSDir(hsdir, blindedKey, cb)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		result, err := openDescriptor(text, blindedKey, subcred)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		return result, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no reachable HSDirs")
+	}
+	return nil, fmt.Errorf("failed to fetch descriptor from all HSDirs: %w", lastErr)
+}
+
+// openDescriptor authenticates and decrypts a descriptor.
+func openDescriptor(text string, blindedKey, subcred [32]byte) (*ConnectResult, error) {
+	outer, err := ParseDescriptorOuter(text, blindedKey, time.Now())
 	if err != nil {
 		return nil, fmt.Errorf("parse descriptor: %w", err)
 	}
@@ -100,24 +142,6 @@ func ResolveOnionService(address string, consensus *directory.Consensus, builder
 	}, nil
 }
 
-func fetchDescriptorFromHSDirs(hsdirs []*directory.Relay, blindedKey [32]byte, cb CircuitBuilder) (string, error) {
-	var lastErr error
-	for _, hsdir := range hsdirs {
-		text, err := fetchFromHSDir(hsdir, blindedKey, cb)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if text != "" {
-			return text, nil
-		}
-	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("no reachable HSDirs")
-	}
-	return "", fmt.Errorf("failed to fetch descriptor from all HSDirs: %w", lastErr)
-}
-
 func fetchFromHSDir(hsdir *directory.Relay, blindedKey [32]byte, cb CircuitBuilder) (string, error) {
 	if cb == nil {
 		return "", fmt.Errorf("no circuit builder available to fetch from HSDir %s", hsdir.Address)
@@ -127,14 +151,25 @@ func fetchFromHSDir(hsdir *directory.Relay, blindedKey [32]byte, cb CircuitBuild
 		NtorOnionKey: hsdir.NtorOnionKey,
 		Address:      hsdir.Address,
 		ORPort:       hsdir.ORPort,
+		Ed25519ID:    hsdir.Ed25519ID,
 	}
 	built, err := cb.BuildCircuit(hsdirInfo)
 	if err != nil {
 		return "", fmt.Errorf("build circuit to HSDir: %w", err)
 	}
 	defer func() { _ = built.LinkCloser.Close() }()
+	// Reads from the stream have no timeout of their own.
+	timer := time.AfterFunc(descriptorTimeout, func() { _ = built.LinkCloser.Close() })
+	defer timer.Stop()
 	built.Circuit.StartReadLoop()
-	return FetchDescriptorViaCircuit(built.Circuit, blindedKey)
+	text, err := FetchDescriptorViaCircuit(built.Circuit, blindedKey)
+	if err != nil {
+		// The error can quote the URL. Callers log errors, and the blinded key in
+		// the URL shows which service was looked up.
+		key := base64.RawStdEncoding.EncodeToString(blindedKey[:])
+		return "", errors.New(strings.ReplaceAll(err.Error(), key, "<blinded key>"))
+	}
+	return text, nil
 }
 
 // IsOnionAddress returns true if the target address is a .onion address.
@@ -170,8 +205,46 @@ type BuiltCircuit struct {
 // CircuitBuilder abstracts the ability to build a 3-hop Tor circuit.
 type CircuitBuilder interface {
 	// BuildCircuit builds a 3-hop circuit. If target is non-nil, it is used
-	// as the last hop instead of a randomly selected exit.
+	// as the last hop instead of a randomly selected exit. The circuit's read
+	// loop must not be running yet: the introduction and rendezvous messages
+	// are read with ReceiveRelaySetup, which cannot be used once it is.
 	BuildCircuit(target *descriptor.RelayInfo) (*BuiltCircuit, error)
+}
+
+// timedBuilder is a CircuitBuilder that stops at the end of ctx: a build in
+// progress is abandoned and every circuit it has built is closed, which ends
+// whatever is waiting on one.
+type timedBuilder struct {
+	ctx     context.Context
+	builder CircuitBuilder
+}
+
+func (b *timedBuilder) BuildCircuit(target *descriptor.RelayInfo) (*BuiltCircuit, error) {
+	type result struct {
+		built *BuiltCircuit
+		err   error
+	}
+	done := make(chan result)
+	go func() {
+		built, err := b.builder.BuildCircuit(target)
+		select {
+		case done <- result{built, err}:
+		case <-b.ctx.Done():
+			if err == nil {
+				_ = built.LinkCloser.Close()
+			}
+		}
+	}()
+
+	select {
+	case r := <-done:
+		if r.err == nil {
+			context.AfterFunc(b.ctx, func() { _ = r.built.LinkCloser.Close() })
+		}
+		return r.built, r.err
+	case <-b.ctx.Done():
+		return nil, fmt.Errorf("build circuit: %w", b.ctx.Err())
+	}
 }
 
 // ConnectOnionService performs the full v3 onion service connection protocol:
@@ -188,119 +261,195 @@ func ConnectOnionService(
 		logger = slog.Default()
 	}
 
-	// 1. Resolve the onion service descriptor.
-	logger.Info("resolving onion service", "address", address)
+	ctx, giveUp := context.WithCancel(context.Background())
+	timer := time.AfterFunc(connectTimeout, giveUp)
+	conn, err := connectOnionService(address, port, consensus, &timedBuilder{ctx, builder}, logger)
+	if timer.Stop() {
+		return conn, err
+	}
+	if err == nil { // the timeout has just closed the new connection's circuit
+		_ = conn.Close()
+		err = context.DeadlineExceeded
+	}
+	return nil, fmt.Errorf("gave up after %v: %w", connectTimeout, err)
+}
+
+func connectOnionService(
+	address string,
+	port uint16,
+	consensus *directory.Consensus,
+	builder CircuitBuilder,
+	logger *slog.Logger,
+) (io.ReadWriteCloser, error) {
+	// The address is not logged: logs must not record which services were visited.
+	logger.Info("resolving onion service")
 	result, err := ResolveOnionService(address, consensus, builder)
 	if err != nil {
 		return nil, fmt.Errorf("resolve onion service: %w", err)
 	}
 	logger.Info("resolved onion service", "intro_points", len(result.IntroPoints))
 
-	// 2. Build a rendezvous circuit (3-hop, random relay as rendezvous point).
-	logger.Info("building rendezvous circuit")
-	rendBuilt, err := builder.BuildCircuit(nil)
+	rendBuilt, err := meetOnionService(result, builder, logger)
 	if err != nil {
-		return nil, fmt.Errorf("build rendezvous circuit: %w", err)
+		return nil, err
 	}
 
-	// 3. Generate rendezvous cookie and send ESTABLISH_RENDEZVOUS.
-	cookie, err := GenerateRendezvousCookie()
-	if err != nil {
-		_ = rendBuilt.LinkCloser.Close()
-		return nil, fmt.Errorf("generate cookie: %w", err)
-	}
-
-	logger.Info("sending ESTABLISH_RENDEZVOUS")
-	if err := rendBuilt.Circuit.SendRelay(circuit.RelayEstablishRendezvous, 0, cookie[:]); err != nil {
-		_ = rendBuilt.LinkCloser.Close()
-		return nil, fmt.Errorf("send ESTABLISH_RENDEZVOUS: %w", err)
-	}
-
-	// 4. Wait for RENDEZVOUS_ESTABLISHED.
-	_, relayCmd, _, _, err := rendBuilt.Circuit.ReceiveRelaySetup(rendEstablishedTimeout)
+	// The rendezvous circuit now has the onion service virtual hop.
+	// Start the read loop now that all hops (including virtual) are added.
+	rendBuilt.Circuit.StartReadLoop()
+	logger.Info("opening stream to onion service", "port", port)
+	// Per rend-spec-v3 the address is left empty: services look only at the port.
+	s, err := stream.Begin(rendBuilt.Circuit, fmt.Sprintf(":%d", port))
 	if err != nil {
 		_ = rendBuilt.LinkCloser.Close()
-		return nil, fmt.Errorf("receive RENDEZVOUS_ESTABLISHED: %w", err)
-	}
-	if relayCmd != circuit.RelayRendezvousEstablished {
-		_ = rendBuilt.LinkCloser.Close()
-		return nil, fmt.Errorf("expected RENDEZVOUS_ESTABLISHED (39), got %d", relayCmd)
-	}
-	logger.Info("rendezvous established")
-
-	// 5. Build rendezvous point link specifiers for INTRODUCE1.
-	rendLinkSpecs, err := BuildRendLinkSpecs(
-		rendBuilt.LastHop.NodeID,
-		rendBuilt.LastHop.Address,
-		rendBuilt.LastHop.ORPort,
-		[32]byte{}, // Ed25519 ID - not always available from consensus
-	)
-	if err != nil {
-		_ = rendBuilt.LinkCloser.Close()
-		return nil, fmt.Errorf("build rend link specs: %w", err)
+		return nil, fmt.Errorf("stream begin: %w", err)
 	}
 
-	// 6. Try each introduction point.
-	var lastIntroErr error
-	for ipIdx, ip := range result.IntroPoints {
-		logger.Info("trying introduction point", "index", ipIdx)
-
-		err := tryIntroPoint(ip, result, cookie, rendBuilt, rendLinkSpecs, builder, logger)
-		if err != nil {
-			logger.Warn("intro point failed", "index", ipIdx, "error", err)
-			lastIntroErr = err
-			continue
-		}
-
-		// Success - rendezvous circuit now has the onion service virtual hop.
-		// Start the read loop now that all hops (including virtual) are added.
-		rendBuilt.Circuit.StartReadLoop()
-		logger.Info("opening stream to onion service", "port", port)
-		target := fmt.Sprintf("%s:%d", address, port)
-		s, err := stream.Begin(rendBuilt.Circuit, target)
-		if err != nil {
-			_ = rendBuilt.LinkCloser.Close()
-			return nil, fmt.Errorf("stream begin: %w", err)
-		}
-
-		return &onionStream{Stream: s, linkCloser: rendBuilt.LinkCloser}, nil
-	}
-
-	_ = rendBuilt.LinkCloser.Close()
-	return nil, fmt.Errorf("all introduction points failed: %w", lastIntroErr)
+	return &onionStream{Stream: s, linkCloser: rendBuilt.LinkCloser}, nil
 }
 
-func tryIntroPoint(
-	ip IntroPoint,
-	result *ConnectResult,
-	cookie [20]byte,
-	rendBuilt *BuiltCircuit,
-	rendLinkSpecs []byte,
-	builder CircuitBuilder,
-	logger *slog.Logger,
-) error {
-	// Parse the intro point's link specifiers to get address info.
-	specs, err := ParseLinkSpecifiers(ip.LinkSpecifiers)
-	if err != nil {
-		return fmt.Errorf("parse link specifiers: %w", err)
+// meetOnionService introduces us to the service through its introduction points,
+// in random order, until one attempt succeeds. It returns the rendezvous circuit
+// with the service as its last hop.
+func meetOnionService(result *ConnectResult, builder CircuitBuilder, logger *slog.Logger) (*BuiltCircuit, error) {
+	type candidate struct {
+		ip    IntroPoint
+		relay *descriptor.RelayInfo
+	}
+	var candidates []candidate
+	var lastErr error
+	for _, ip := range result.IntroPoints {
+		relay, err := introPointRelay(ip)
+		if err != nil {
+			logger.Warn("skipping unusable introduction point", "error", err)
+			lastErr = err
+			continue
+		}
+		candidates = append(candidates, candidate{ip, relay})
+	}
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("no usable introduction points: %w", lastErr)
+	}
+	rand.Shuffle(len(candidates), func(i, j int) { candidates[i], candidates[j] = candidates[j], candidates[i] })
+
+	var rend *rendezvous
+	for i, c := range candidates[:min(len(candidates), maxIntroAttempts)] {
+		var err error
+		if rend == nil {
+			if rend, err = establishRendezvous(builder, logger); err != nil {
+				logger.Warn("rendezvous point failed", "error", err)
+				lastErr = err
+				continue
+			}
+		}
+
+		logger.Info("trying introduction point", "attempt", i+1)
+		err = tryIntroPoint(c.ip, c.relay, result.Subcred, rend, builder, logger)
+		if err == nil {
+			return rend.BuiltCircuit, nil
+		}
+		logger.Warn("intro point failed", "attempt", i+1, "error", err)
+		lastErr = err
+
+		if rend.introduced {
+			// The service may have seen the cookie, and it drops an introduction
+			// that repeats one as a replay.
+			_ = rend.LinkCloser.Close()
+			rend = nil
+		}
 	}
 
-	// Build intro point RelayInfo.
-	introInfo := &descriptor.RelayInfo{
+	if rend != nil {
+		_ = rend.LinkCloser.Close()
+	}
+	return nil, fmt.Errorf("all introduction points failed: %w", lastErr)
+}
+
+// introPointRelay returns the relay of an introduction point, or an error if the
+// descriptor lacks something needed to use it.
+func introPointRelay(ip IntroPoint) (*descriptor.RelayInfo, error) {
+	specs, err := ParseLinkSpecifiers(ip.LinkSpecifiers)
+	if err != nil {
+		return nil, fmt.Errorf("parse link specifiers: %w", err)
+	}
+	switch {
+	case net.ParseIP(specs.Address).To4() == nil:
+		return nil, fmt.Errorf("no IPv4 address")
+	case specs.Identity == [20]byte{}:
+		return nil, fmt.Errorf("no RSA identity")
+	case ip.OnionKey == [32]byte{}:
+		return nil, fmt.Errorf("no onion key")
+	case ip.AuthKey == [32]byte{}:
+		return nil, fmt.Errorf("no authentication key")
+	case ip.EncKey == [32]byte{}:
+		return nil, fmt.Errorf("no encryption key")
+	}
+	return &descriptor.RelayInfo{
 		NodeID:       specs.Identity,
 		NtorOnionKey: ip.OnionKey,
 		Address:      specs.Address,
 		ORPort:       specs.ORPort,
-	}
+		Ed25519ID:    specs.Ed25519ID,
+	}, nil
+}
 
-	// Build a 3-hop circuit to the introduction point.
-	logger.Info("building intro circuit", "target", specs.Address)
-	introBuilt, err := builder.BuildCircuit(introInfo)
+// rendezvous is a circuit whose last hop is waiting for the service to join it.
+type rendezvous struct {
+	*BuiltCircuit
+	cookie     [20]byte
+	linkSpecs  []byte // of the rendezvous point, for INTRODUCE1
+	introduced bool   // cookie has been sent to an introduction point
+}
+
+// establishRendezvous builds a circuit to a random relay and makes that relay a
+// rendezvous point.
+func establishRendezvous(builder CircuitBuilder, logger *slog.Logger) (*rendezvous, error) {
+	logger.Info("building rendezvous circuit")
+	built, err := builder.BuildCircuit(nil)
 	if err != nil {
-		return fmt.Errorf("build intro circuit: %w", err)
+		return nil, fmt.Errorf("build rendezvous circuit: %w", err)
 	}
-	defer func() { _ = introBuilt.LinkCloser.Close() }()
+	rend := &rendezvous{BuiltCircuit: built}
+	if err := rend.establish(logger); err != nil {
+		_ = built.LinkCloser.Close()
+		return nil, err
+	}
+	return rend, nil
+}
 
+func (r *rendezvous) establish(logger *slog.Logger) error {
+	var err error
+	if r.cookie, err = GenerateRendezvousCookie(); err != nil {
+		return fmt.Errorf("generate cookie: %w", err)
+	}
+	r.linkSpecs, err = BuildRendLinkSpecs(r.LastHop.NodeID, r.LastHop.Address, r.LastHop.ORPort, r.LastHop.Ed25519ID)
+	if err != nil {
+		return fmt.Errorf("build rend link specs: %w", err)
+	}
+
+	logger.Info("sending ESTABLISH_RENDEZVOUS")
+	if err := r.Circuit.SendRelay(circuit.RelayEstablishRendezvous, 0, r.cookie[:]); err != nil {
+		return fmt.Errorf("send ESTABLISH_RENDEZVOUS: %w", err)
+	}
+	_, relayCmd, _, _, err := r.Circuit.ReceiveRelaySetup(rendEstablishedTimeout)
+	if err != nil {
+		return fmt.Errorf("receive RENDEZVOUS_ESTABLISHED: %w", err)
+	}
+	if relayCmd != circuit.RelayRendezvousEstablished {
+		return fmt.Errorf("expected RENDEZVOUS_ESTABLISHED (39), got %d", relayCmd)
+	}
+	logger.Info("rendezvous established")
+	return nil
+}
+
+func tryIntroPoint(
+	ip IntroPoint,
+	relay *descriptor.RelayInfo,
+	subcred [32]byte,
+	rend *rendezvous,
+	builder CircuitBuilder,
+	logger *slog.Logger,
+) error {
 	// Build the INTRODUCE1 payload.
 	// authKey: the intro point's auth key certificate (contains the ed25519 key)
 	// encKey: the service's encryption key (from descriptor)
@@ -308,20 +457,29 @@ func tryIntroPoint(
 	// rendCookie: the cookie we sent in ESTABLISH_RENDEZVOUS
 	// rendNodeOnionKey: the rend point's ntor key
 	// rendLinkSpecs: the rend point's link specifiers
-	logger.Info("sending INTRODUCE1")
 	introduce1, hsState, err := BuildINTRODUCE1(
 		ip.AuthKey[:],
 		ip.EncKey,
-		result.Subcred,
-		cookie,
-		rendBuilt.LastHop.NtorOnionKey,
-		rendLinkSpecs,
+		subcred,
+		rend.cookie,
+		rend.LastHop.NtorOnionKey,
+		rend.linkSpecs,
 	)
 	if err != nil {
 		return fmt.Errorf("build INTRODUCE1: %w", err)
 	}
 
+	// Build a 3-hop circuit to the introduction point.
+	logger.Info("building intro circuit", "target", relay.Address)
+	introBuilt, err := builder.BuildCircuit(relay)
+	if err != nil {
+		return fmt.Errorf("build intro circuit: %w", err)
+	}
+	defer func() { _ = introBuilt.LinkCloser.Close() }()
+
 	// Send INTRODUCE1 on the intro circuit.
+	logger.Info("sending INTRODUCE1")
+	rend.introduced = true
 	if err := introBuilt.Circuit.SendRelay(circuit.RelayIntroduce1, 0, introduce1); err != nil {
 		return fmt.Errorf("send INTRODUCE1: %w", err)
 	}
@@ -345,7 +503,7 @@ func tryIntroPoint(
 
 	// Wait for RENDEZVOUS2 on the rendezvous circuit.
 	logger.Info("waiting for RENDEZVOUS2")
-	_, relayCmd, _, rend2Data, err := rendBuilt.Circuit.ReceiveRelaySetup(rendezvous2Timeout)
+	_, relayCmd, _, rend2Data, err := rend.Circuit.ReceiveRelaySetup(rendezvous2Timeout)
 	if err != nil {
 		return fmt.Errorf("receive RENDEZVOUS2: %w", err)
 	}
@@ -366,7 +524,7 @@ func tryIntroPoint(
 	if err != nil {
 		return fmt.Errorf("init onion hop: %w", err)
 	}
-	rendBuilt.Circuit.AddHop(hop)
+	rend.Circuit.AddHop(hop)
 	logger.Info("onion service virtual hop added")
 
 	return nil

@@ -17,6 +17,7 @@ const (
 	RelayEnd                   uint8 = 3
 	RelayConnected             uint8 = 4
 	RelaySendMe                uint8 = 5
+	RelayTruncated             uint8 = 9
 	RelayBeginDir              uint8 = 13
 	RelayExtend2               uint8 = 14
 	RelayExtended2             uint8 = 15
@@ -155,10 +156,13 @@ func (c *Circuit) decryptRelayLocked(incoming cell.Cell) (hopIdx int, relayCmd u
 			return i, relayCmd, streamID, data, nil
 		}
 
-		// False recognized==0 - restore Db state and continue
+		// False recognized==0 (1 cell in 65536 at each hop). The cell is for a later
+		// hop, so put back both the Db state and the digest bytes zeroed above: they
+		// are still encrypted for that hop.
 		if err := hop.db.(encoding.BinaryUnmarshaler).UnmarshalBinary(dbState); err != nil {
 			return 0, 0, 0, nil, fmt.Errorf("restore digest state: %w", err)
 		}
+		copy(payload[relayDigestOff:], savedDigest[:])
 	}
 
 	return 0, 0, 0, nil, fmt.Errorf("relay cell not recognized at any hop")
