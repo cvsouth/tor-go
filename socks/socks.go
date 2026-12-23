@@ -1,12 +1,14 @@
 // Package socks implements a SOCKS5 proxy that sends connections through Tor. The
 // example is a complete program that uses one.
 //
-// The only command is CONNECT. There is no authentication: with an Assigner, usernames
-// and passwords choose which connections may share a circuit.
+// The commands are CONNECT and RESOLVE, Tor's extension that looks up a name. There is
+// no authentication: with an Assigner, usernames and passwords choose which connections
+// may share a circuit.
 package socks
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +33,34 @@ var maxConns = 1024 // Changed by tests
 // lingerTimeout is how long an application gets to close its side after the
 // destination has closed.
 const lingerTimeout = 5 * time.Second
+
+// Commands in a request.
+const (
+	cmdConnect = 0x01
+	cmdResolve = 0xF0 // Tor's extension: look up the address of a name
+)
+
+// Types of addresses.
+const (
+	addrIPv4 = 0x01
+	addrName = 0x03
+	addrIPv6 = 0x04
+)
+
+// Replies to a request (RFC 1928, section 6).
+const (
+	replySuccess         = 0x00
+	replyFailure         = 0x01 // general failure
+	replyNotAllowed      = 0x02
+	replyHostUnreachable = 0x04
+	replyRefused         = 0x05
+	replyExpired         = 0x06 // TTL expired; stands for a timeout
+	replyBadCommand      = 0x07
+)
+
+// maxEarlyData is how much an application can send before it has a reply, without the
+// server losing sight of whether it is still there.
+const maxEarlyData = 16 << 10
 
 // OnionHandler is called when a .onion address is requested. It should
 // establish the full onion service connection and return a ReadWriteCloser
@@ -220,17 +251,20 @@ func (s *Server) handleConn(conn net.Conn) {
 		return
 	}
 
-	// SOCKS5 CONNECT request
-	target, err := s.readConnect(conn)
+	cmd, target, err := s.readRequest(conn)
 	if err != nil {
-		s.Logger.Debug("connect request failed", "error", err)
+		s.Logger.Debug("request failed", "error", err)
+		return
+	}
+	host, port := splitHostPort(target)
+	if cmd == cmdResolve {
+		s.handleResolve(conn, circpool.Request{Host: host, Isolation: isolation})
 		return
 	}
 
 	s.Logger.Debug("SOCKS5 CONNECT")
 
 	// A .onion address must never reach an exit relay, which would learn the name.
-	host, port := splitHostPort(target)
 	req := circpool.Request{Host: host, Port: port, Isolation: isolation}
 	if onion.IsOnionAddress(host) {
 		req.Host = strings.TrimRight(host, ".")
@@ -238,25 +272,46 @@ func (s *Server) handleConn(conn net.Conn) {
 		return
 	}
 
-	if s.Assigner == nil && s.GetCirc == nil {
-		s.Logger.Error("no circuits: the server has neither an Assigner nor GetCirc")
-		sendReply(conn, 0x01) // General failure
-		return
-	}
-	torStream, reply, err := s.openStream(req, target)
+	gone, stopWatching := watch(conn)
+	torStream, reply, err := s.openStream(gone, req, target)
+	early := stopWatching()
 	if err != nil {
-		s.Logger.Error("connect failed", "error", err)
+		s.logFailure("connect failed", err)
 		sendReply(conn, reply)
 		return
 	}
 
 	// Send success reply
-	sendReply(conn, 0x00)
+	sendReply(conn, replySuccess)
 
 	// Clear deadline for data relay phase (streams have their own timeouts)
 	_ = conn.SetDeadline(time.Time{})
 
+	if len(early) > 0 {
+		_, _ = torStream.Write(early) // relay finds out if this fails
+	}
 	s.logEnd(relay(conn, torStream))
+}
+
+// watch reads from the connection of an application that waits for its reply, which is
+// how to notice that it has gone. The context is done then. The caller has to call stop
+// before it uses conn again. That returns what the application has sent in the meantime.
+func watch(conn net.Conn) (gone context.Context, stop func() []byte) {
+	gone, cancel := context.WithCancel(context.Background())
+	var early bytes.Buffer
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		_, err := io.CopyN(&early, conn, maxEarlyData)
+		if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+			cancel()
+		}
+	}()
+	return gone, func() []byte {
+		_ = conn.SetReadDeadline(time.Unix(1, 0)) // makes the read return
+		<-stopped
+		return early.Bytes()
+	}
 }
 
 // relay copies data in both directions until one side closes, then passes the
@@ -359,65 +414,65 @@ func (s *Server) doHandshake(conn net.Conn) (isolation string, err error) {
 	}
 }
 
-func (s *Server) readConnect(conn net.Conn) (string, error) {
+func (s *Server) readRequest(conn net.Conn) (cmd byte, target string, err error) {
 	// Read: VER(1) CMD(1) RSV(1) ATYP(1)
 	var hdr [4]byte
 	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
-		return "", fmt.Errorf("read request header: %w", err)
+		return 0, "", fmt.Errorf("read request header: %w", err)
 	}
 	if hdr[0] != 0x05 {
-		return "", fmt.Errorf("bad version: %d", hdr[0])
+		return 0, "", fmt.Errorf("bad version: %d", hdr[0])
 	}
-	if hdr[1] != 0x01 { // CONNECT
-		sendReply(conn, 0x07) // Command not supported
-		return "", fmt.Errorf("unsupported command: %d", hdr[1])
-	}
-
 	var host string
 	switch hdr[3] {
-	case 0x01: // IPv4
+	case addrIPv4:
 		var addr [4]byte
 		if _, err := io.ReadFull(conn, addr[:]); err != nil {
-			return "", err
+			return 0, "", err
 		}
 		host = net.IP(addr[:]).String()
-	case 0x03: // Domain name
+	case addrName:
 		var lenBuf [1]byte
 		if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
-			return "", err
+			return 0, "", err
 		}
 		domain := make([]byte, lenBuf[0])
 		if _, err := io.ReadFull(conn, domain); err != nil {
-			return "", err
+			return 0, "", err
 		}
 		host = string(domain)
 		if host == "" {
-			return "", fmt.Errorf("empty domain name")
+			return 0, "", fmt.Errorf("empty domain name")
 		}
-	case 0x04: // IPv6
+	case addrIPv6:
 		var addr [16]byte
 		if _, err := io.ReadFull(conn, addr[:]); err != nil {
-			return "", err
+			return 0, "", err
 		}
 		host = netip.AddrFrom16(addr).String()
 	default:
-		return "", fmt.Errorf("unknown address type: %d", hdr[3])
+		return 0, "", fmt.Errorf("unknown address type: %d", hdr[3])
 	}
 
 	// Read port (2 bytes, big endian)
 	var portBuf [2]byte
 	if _, err := io.ReadFull(conn, portBuf[:]); err != nil {
-		return "", err
+		return 0, "", err
 	}
 	port := binary.BigEndian.Uint16(portBuf[:])
 
-	host, err := checkHost(host)
+	// Only now, because closing a connection with unread data can destroy the reply.
+	if cmd = hdr[1]; cmd != cmdConnect && cmd != cmdResolve {
+		sendReply(conn, replyBadCommand)
+		return 0, "", fmt.Errorf("unsupported command: %d", cmd)
+	}
+	host, err = checkHost(host)
 	if err != nil {
-		sendReply(conn, 0x01) // General failure, as C Tor answers
-		return "", err
+		sendReply(conn, replyFailure) // as C Tor answers
+		return 0, "", err
 	}
 
-	return fmt.Sprintf("%s:%d", host, port), nil
+	return cmd, fmt.Sprintf("%s:%d", host, port), nil
 }
 
 func (s *Server) handleOnion(conn net.Conn, req circpool.Request) {
@@ -429,17 +484,17 @@ func (s *Server) handleOnion(conn net.Conn, req circpool.Request) {
 	}
 	if dial == nil {
 		s.Logger.Error("no handler for .onion addresses")
-		sendReply(conn, 0x04) // Host unreachable
+		sendReply(conn, replyHostUnreachable)
 		return
 	}
 	rwc, err := dial(req)
 	if err != nil {
 		s.Logger.Error("onion connect failed", "error", err)
-		sendReply(conn, 0x04) // Host unreachable
+		sendReply(conn, failureReply(err))
 		return
 	}
 
-	sendReply(conn, 0x00)
+	sendReply(conn, replySuccess)
 
 	// Clear deadline for data relay phase
 	_ = conn.SetDeadline(time.Time{})

@@ -2,6 +2,7 @@ package socks
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha1"
 	"encoding/binary"
 	"errors"
@@ -98,6 +99,8 @@ type fakeNetwork struct {
 	// connect says what exit number n does with a connection to target: a
 	// RELAY_END reason, 0 to accept it, or one of the constants below.
 	connect func(n int, target string) int
+	// resolve returns the body of exit number n's answer to RESOLVE.
+	resolve func(n int, name string) []byte
 	// respond, if not nil, replaces the usual response to "GET\n".
 	respond func(e *fakeExit, streamID uint16)
 
@@ -147,6 +150,10 @@ func (n *fakeNetwork) receive(e *fakeExit, cmd uint8, streamID uint16, data []by
 		default:
 			e.send(circuit.RelayEnd, streamID, []byte{byte(reason)})
 		}
+	case circuit.RelayResolve:
+		name := string(data[:bytes.IndexByte(data, 0)])
+		n.begins = append(n.begins, begin{e.number, name})
+		e.send(circuit.RelayResolved, streamID, n.resolve(e.number, name))
 	case circuit.RelayData:
 		n.received = append(n.received, data...)
 		if !bytes.HasSuffix(n.received, []byte("GET\n")) {
@@ -457,16 +464,18 @@ func TestRetriesAreLimited(t *testing.T) {
 		name   string
 		reason int
 		asked  int
+		reply  byte
 	}{
-		{"every exit refuses", 4, maxAttempts},
-		{"destination refuses", 3, 1},
-		{"host does not exist", 2, maxAttempts},
+		{"every exit refuses", 4, maxAttempts, replyNotAllowed},
+		{"destination refuses", 3, 1, replyRefused},
+		{"host does not exist", 2, maxAttempts, replyHostUnreachable},
+		{"destination does not answer", 7, maxAttempts, replyExpired},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			n := newFakeNetwork(func(int, string) int { return tt.reason })
 			proxy := startProxy(t, n, circpool.PoolConfig{Size: 2})
-			if _, reply := connect(t, proxy, nil, "a.example", 25); reply != 4 {
-				t.Errorf("reply %d, want 4", reply)
+			if _, reply := connect(t, proxy, nil, "a.example", 25); reply != tt.reply {
+				t.Errorf("reply %d, want %d", reply, tt.reply)
 			}
 			if exits := n.exits("a.example:25"); len(exits) != tt.asked {
 				t.Errorf("exits asked: %v, want %d", exits, tt.asked)
@@ -634,7 +643,7 @@ func TestRetryWithoutAssigner(t *testing.T) {
 		circ, _, err := n.Build()
 		return circ, err
 	}}
-	if _, _, err := s.openStream(circpool.Request{Host: "a.example", Port: 80}, "a.example:80"); err != nil {
+	if _, _, err := s.openStream(context.Background(), circpool.Request{Host: "a.example", Port: 80}, "a.example:80"); err != nil {
 		t.Errorf("the second exit works, but: %v", err)
 	}
 }

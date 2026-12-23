@@ -11,8 +11,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/cvsouth/tor-go/descriptor"
+	"github.com/cvsouth/tor-go/directory"
 )
 
 // captureLogs runs f with the client's logger and returns the normal output and the
@@ -90,6 +93,38 @@ func TestNormalOutputNamesNoRelay(t *testing.T) {
 	}
 	if strings.Contains(normal, "0.0.0.0") || !strings.Contains(debug, downAddr) {
 		t.Errorf("want the guard's address only in the debug log. Normal output:\n%s\nDebug log:\n%s", normal, debug)
+	}
+}
+
+// TestFailedAttemptsDoNotFillLog verifies that the reason why circuits cannot be built is
+// in the normal output at once and then once a minute, whichever guard was tried, and
+// that the debug log has every attempt.
+func TestFailedAttemptsDoNotFillLog(t *testing.T) {
+	const message = "circuit build attempt failed"
+	normal, debug := captureLogs(t, func(logger *slog.Logger) {
+		synctest.Test(t, func(t *testing.T) {
+			cb := &circuitBuilder{logger: logger, consensus: latestConsensus()}
+			cb.consensus.Relays = []directory.Relay{pathRelay(1, "10.1.0.1", directory.RelayFlags{Exit: true}), pathRelay(2, "10.2.0.1", directory.RelayFlags{})}
+			for i := range 20 {
+				// Connecting to an address with two ports fails at once, without a network.
+				guard := pathRelay(byte(10+i), fmt.Sprintf("192.0.2.%d:1", i), directory.RelayFlags{Guard: true})
+				cb.consensus.Relays = append(cb.consensus.Relays, guard)
+			}
+			for start := time.Now(); time.Since(start) < 10*time.Minute; time.Sleep(time.Second) {
+				if _, err := cb.BuildCircuit(nil); err == nil {
+					t.Fatal("built a circuit")
+				}
+			}
+		})
+	})
+	if n := strings.Count(normal, message); n < 9 || n > 10 {
+		t.Errorf("%d warnings in 10 minutes, want one a minute:\n%s", n, normal)
+	}
+	if first, _, _ := strings.Cut(normal, "\n"); !strings.Contains(first, message) || !strings.Contains(first, "too many colons") {
+		t.Errorf("the first line does not say what went wrong: %s", first)
+	}
+	if n := strings.Count(debug, message); n < 50 {
+		t.Errorf("the debug log has %d failed attempts, want all", n)
 	}
 }
 

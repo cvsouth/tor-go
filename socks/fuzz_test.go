@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -15,16 +16,25 @@ import (
 	"github.com/cvsouth/tor-go/circuit"
 )
 
-// fuzzConn is a connection on which in arrives and then EOF.
+// fuzzConn is a connection on which in arrives and then nothing more. It does not end,
+// because the server would not ask for a circuit if the application were gone.
 type fuzzConn struct {
 	net.Conn
 	in io.Reader
 }
 
-func (c fuzzConn) Read(p []byte) (int, error)    { return c.in.Read(p) }
-func (c fuzzConn) Write(p []byte) (int, error)   { return len(p), nil }
-func (c fuzzConn) SetDeadline(_ time.Time) error { return nil }
-func (c fuzzConn) Close() error                  { return nil }
+func (c fuzzConn) Read(p []byte) (int, error) {
+	n, err := c.in.Read(p)
+	if err == io.EOF {
+		err = os.ErrDeadlineExceeded
+	}
+	return n, err
+}
+
+func (c fuzzConn) Write(p []byte) (int, error)       { return len(p), nil }
+func (c fuzzConn) SetDeadline(_ time.Time) error     { return nil }
+func (c fuzzConn) SetReadDeadline(_ time.Time) error { return nil }
+func (c fuzzConn) Close() error                      { return nil }
 
 func FuzzHandleConn(f *testing.F) {
 	request := func(address string) []byte { return []byte("\x05\x01\x00\x05\x01\x00" + address + "\x00\x50") }
@@ -41,6 +51,10 @@ func FuzzHandleConn(f *testing.F) {
 	f.Add(request("\x03\x0fname.onion\x00.com"))
 	f.Add(request("\x03\x0dname.onion:99"))
 	f.Add(request("\x03\x0e::1%name.onion"))
+
+	// Seeds: RESOLVE
+	f.Add([]byte("\x05\x01\x00\x05\xf0\x00\x03\x0bexample.com\x00\x00"))
+	f.Add([]byte("\x05\x01\x00\x05\xf0\x00\x03\x0aname.onion\x00\x00"))
 
 	// Seed: no acceptable authentication method
 	f.Add([]byte("\x05\x01\x02"))
