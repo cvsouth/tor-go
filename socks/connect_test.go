@@ -5,10 +5,12 @@ import (
 	"crypto/sha1"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -356,8 +358,11 @@ func TestRefusedStreamIsTriedOnAnotherCircuit(t *testing.T) {
 		name   string
 		answer int
 	}{
+		{"miscellaneous", 1},
+		{"resolver does not work", 2},
 		{"exit policy", 4},
 		{"timeout", 7},
+		{"no route", 8},
 		{"hibernating", 9},
 		{"resource limit", 11},
 		{"circuit dies", destroyCircuit},
@@ -403,7 +408,7 @@ func TestRetriesAreLimited(t *testing.T) {
 	}{
 		{"every exit refuses", 4, maxAttempts},
 		{"destination refuses", 3, 1},
-		{"host does not exist", 2, 1},
+		{"host does not exist", 2, maxAttempts},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			n := newFakeNetwork(func(int, string) int { return tt.reason })
@@ -415,6 +420,61 @@ func TestRetriesAreLimited(t *testing.T) {
 				t.Errorf("exits asked: %v, want %d", exits, tt.asked)
 			}
 		})
+	}
+}
+
+func TestNameThatDoesNotExistMovesNobody(t *testing.T) {
+	n := newFakeNetwork(func(_ int, target string) int {
+		if strings.HasPrefix(target, "missing.") {
+			return 2
+		}
+		return 0
+	})
+	proxy := startProxy(t, n, circpool.PoolConfig{Size: 1})
+	for _, auth := range []*login{nil, {"alice", "1"}} {
+		for range 4 {
+			// The hosts come first, so that they are on a circuit they could be
+			// moved from.
+			for i := range 3 {
+				if _, reply := connect(t, proxy, auth, fmt.Sprintf("host%d.example", i), 443); reply != 0 {
+					t.Errorf("reply %d for a host that exists", reply)
+				}
+			}
+			if _, reply := connect(t, proxy, auth, "missing.example", 443); reply != 4 {
+				t.Errorf("reply %d, want 4", reply)
+			}
+		}
+	}
+
+	seen := make(map[int]bool)
+	for i := range 3 {
+		for _, exit := range n.exits(fmt.Sprintf("host%d.example:443", i)) {
+			seen[exit] = true
+		}
+	}
+	if len(seen) != 2 { // one without credentials, one for alice
+		t.Errorf("hosts that exist were reached through exits %v, want two", seen)
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.built > 7 { // three for each, and one that is ready
+		t.Errorf("built %d circuits for a name that does not exist", n.built)
+	}
+}
+
+func TestRetryWithoutAssigner(t *testing.T) {
+	n := newFakeNetwork(func(exit int, _ string) int {
+		if exit == 1 {
+			return 2
+		}
+		return 0
+	})
+	s := &Server{Logger: slog.New(slog.DiscardHandler), GetCirc: func(string) (*circuit.Circuit, error) {
+		circ, _, err := n.Build()
+		return circ, err
+	}}
+	if _, _, err := s.openStream(circpool.Request{Host: "a.example", Port: 80}, "a.example:80"); err != nil {
+		t.Errorf("the second exit works, but: %v", err)
 	}
 }
 

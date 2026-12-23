@@ -21,10 +21,14 @@ const (
 )
 
 // Reasons in a RELAY_END message for which another exit may still be able to
-// make the connection (tor-spec, "Closing streams").
+// make the connection (tor-spec, "Closing streams"). C Tor tries again for the
+// same ones, except for a timeout.
 const (
+	endReasonMisc          = 1
+	endReasonResolveFailed = 2
 	endReasonExitPolicy    = 4
 	endReasonTimeout       = 7
+	endReasonNoRoute       = 8
 	endReasonHibernating   = 9
 	endReasonResourceLimit = 11
 )
@@ -33,9 +37,8 @@ const (
 // it, openStream tries others. If it fails, it also returns the SOCKS reply.
 func (s *Server) openStream(req circpool.Request, target string) (*stream.Stream, byte, error) {
 	start := time.Now()
-	var tried []*circuit.Circuit
 	var lastErr error
-	for len(tried) < maxAttempts && time.Since(start) < retryWindow {
+	for len(req.Avoid) < maxAttempts && time.Since(start) < retryWindow {
 		circ, err := s.getCircuit(req)
 		if err != nil {
 			if lastErr == nil {
@@ -44,15 +47,19 @@ func (s *Server) openStream(req circpool.Request, target string) (*stream.Stream
 			lastErr = errors.Join(lastErr, err)
 			break
 		}
-		if slices.Contains(tried, circ) {
+		if slices.Contains(req.Avoid, circ) {
 			break
 		}
-		tried = append(tried, circ)
 
 		torStream, err := stream.Begin(circ, target)
 		if err == nil {
+			// So it was not the destination's fault that the others failed.
+			for _, failed := range req.Avoid {
+				s.refused(req, failed)
+			}
 			return torStream, 0x00, nil
 		}
+		req.Avoid = append(req.Avoid, circ)
 		lastErr = err
 		if !s.shouldRetry(req, circ, err) {
 			break
@@ -81,13 +88,23 @@ func (s *Server) shouldRetry(req circpool.Request, circ *circuit.Circuit, err er
 		return true
 	}
 	switch reason {
-	case endReasonExitPolicy, endReasonTimeout, endReasonHibernating, endReasonResourceLimit:
-		if s.Assigner != nil {
-			s.Assigner.Refused(req, circ)
-		}
+	case endReasonExitPolicy, endReasonHibernating, endReasonResourceLimit:
+		s.refused(req, circ)
+		return true
+	case endReasonMisc, endReasonResolveFailed, endReasonTimeout, endReasonNoRoute:
+		// This can be the exit's fault or the destination's: a name that does not
+		// exist looks like a resolver that does not work. openStream blames the
+		// exit if another one makes the connection.
 		return true
 	}
 	return false // the destination's own answer, such as "connection refused"
+}
+
+// refused tells the assigner that the exit of circ is no good for the destination.
+func (s *Server) refused(req circpool.Request, circ *circuit.Circuit) {
+	if s.Assigner != nil {
+		s.Assigner.Refused(req, circ)
+	}
 }
 
 // endReason returns the reason from the RELAY_END message that made stream.Begin

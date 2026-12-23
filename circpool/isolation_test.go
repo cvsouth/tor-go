@@ -3,6 +3,7 @@ package circpool
 import (
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -241,7 +242,7 @@ func TestRefusedHostMovesAndOthersStay(t *testing.T) {
 		t.Error("the circuit that refused a.com should still serve other hosts")
 	}
 
-	// With every circuit refusing it, one has to make way for a new one.
+	// With every circuit refusing it, it needs another one.
 	a.Refused(hostA, second)
 	third := assign(t, a, hostA)
 	if third == first || third == second {
@@ -256,23 +257,77 @@ func TestRefusedHostMovesAndOthersStay(t *testing.T) {
 	}
 }
 
+func TestRefusalConcernsOneDestination(t *testing.T) {
+	for _, isolation := range []string{"", "alice"} {
+		a := testAssigner(t, &mockBuilder{}, PoolConfig{Size: 1})
+		refused := Request{Host: "a.com", Port: 25, Isolation: isolation}
+		first := assign(t, a, refused)
+		for _, host := range []string{"b.com", "c.com"} {
+			assign(t, a, Request{Host: host, Port: 443, Isolation: isolation})
+		}
+
+		// There is no other circuit, so one is added. Nobody else moves to it.
+		a.Refused(refused, first)
+		second := assign(t, a, refused)
+		if second == first {
+			t.Errorf("isolation %q: the stream was put on the circuit again whose exit refused it", isolation)
+		}
+		for _, host := range []string{"a.com", "b.com", "c.com"} {
+			if assign(t, a, Request{Host: host, Port: 443, Isolation: isolation}) != first {
+				t.Errorf("isolation %q: %s:443 should stay where it was", isolation, host)
+			}
+		}
+		if assign(t, a, refused) != second {
+			t.Errorf("isolation %q: the refused destination should keep its new circuit", isolation)
+		}
+	}
+}
+
+func TestAvoidedCircuitsAreNotBlamed(t *testing.T) {
+	for _, isolation := range []string{"", "alice"} {
+		builder := &mockBuilder{}
+		a := testAssigner(t, builder, PoolConfig{Size: 1})
+		req := Request{Host: "a.com", Isolation: isolation}
+		first := assign(t, a, req)
+
+		// A name that fails everywhere is tried on three circuits, each time it is
+		// asked for. The circuits are the same ones.
+		for range 3 * addBurst {
+			retry := req
+			for range 3 {
+				circ := assign(t, a, retry)
+				if slices.Contains(retry.Avoid, circ) {
+					t.Fatalf("isolation %q: got a circuit that was to be avoided", isolation)
+				}
+				retry.Avoid = append(retry.Avoid, circ)
+			}
+		}
+		if assign(t, a, req) != first {
+			t.Errorf("isolation %q: a.com should stay where it was", isolation)
+		}
+		if n := builder.builtCount(); n > 5 { // three, one that is ready, one of the pool's own
+			t.Errorf("isolation %q: built %d circuits", isolation, n)
+		}
+	}
+}
+
 func TestRefusalsDoNotBuildCircuitsForEver(t *testing.T) {
 	for _, req := range []Request{{Host: "a.com"}, {Host: "a.com", Isolation: "alice"}} {
 		builder := &mockBuilder{}
 		a := testAssigner(t, builder, PoolConfig{Size: 1})
 		var circ *circuit.Circuit
 		var err error
-		for range 5 * replaceBurst {
+		for range 5 * addBurst {
 			if circ, err = a.Assign(req); err != nil {
 				break
 			}
 			a.Refused(req, circ)
 		}
 		if err == nil {
-			t.Errorf("%+v: %d circuits refused the host and there was no end to it", req, 5*replaceBurst)
+			t.Errorf("%+v: %d circuits refused the host and there was no end to it", req, 5*addBurst)
 		}
-		// Those replaced, the first one, and one that is ready.
-		if n := builder.builtCount(); n > replaceBurst+2 {
+		// Those added, the first one, and one that is ready.
+		if n := builder.builtCount(); n > addBurst+2 {
 			t.Errorf("%+v: built %d circuits", req, n)
 		}
 	}
