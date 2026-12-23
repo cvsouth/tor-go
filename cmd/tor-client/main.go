@@ -442,7 +442,11 @@ func askForMicrodescriptors(
 	}
 	for server := range inTurn(servers) {
 		if err := fetch(server, consensus.Relays); err != nil {
-			logger.Warn("microdescriptor fetch failed", "directory", server.name, "error", err)
+			level := slog.LevelWarn
+			if directory.PathFraction(consensus) >= consensus.MinPathFraction() {
+				level = slog.LevelInfo // The client can do without the rest, such as relays too new for this cache
+			}
+			logger.Log(context.Background(), level, "microdescriptor fetch failed", "directory", server.name, "error", err)
 			continue
 		}
 		logger.Info("fetched microdescriptors", "directory", server.name, "still_missing", countMissingNtorKeys(consensus.Relays))
@@ -598,6 +602,7 @@ func (cb *circuitBuilder) currentConsensus() *directory.Consensus {
 }
 
 func (cb *circuitBuilder) setConsensus(consensus *directory.Consensus) {
+	cb.links.SetParams(consensus.Params)
 	cb.consensusMu.Lock()
 	defer cb.consensusMu.Unlock()
 	cb.consensus = consensus

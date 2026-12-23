@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -273,6 +274,45 @@ func TestPagesOnStallingGuard(t *testing.T) {
 			if _, took := page(); took > 2*time.Second {
 				t.Errorf("a page took %v", took)
 			}
+		}
+	})
+}
+
+// TestIdleClientSendsPadding checks that the client pads the link to its guard, as the
+// consensus says, once it has made a circuit there that goes on to other relays.
+func TestIdleClientSendsPadding(t *testing.T) {
+	testWithStallNet(t, func(t *testing.T, n *stallNet) {
+		consensus := *n.cb.consensus
+		consensus.Params = map[string]int64{"nf_ito_low": 20000, "nf_ito_high": 20000}
+		n.cb.setConsensus(&consensus)
+		var padding atomic.Int32
+		for _, r := range n.relays {
+			onCell := r.onCell
+			r.onCell = func(conn int32, c cell.Cell) bool {
+				if c.Command() == cell.CmdPadding {
+					padding.Add(1)
+				}
+				return onCell(conn, c)
+			}
+		}
+
+		guard := &consensus.Relays[len(consensus.Relays)-1]
+		hop, err := n.cb.createFirstHop(guard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		if got := padding.Load(); got != 0 {
+			t.Errorf("client sent %d PADDING cells before it extended a circuit", got)
+		}
+		_ = hop.Close()
+
+		page := n.idleClient(t)
+		page()
+		padding.Store(0)
+		time.Sleep(20 * time.Minute)
+		if got := padding.Load(); got < 50 || got > 60 {
+			t.Errorf("client sent %d PADDING cells in 20 minutes, want at most one every 20 seconds", got)
 		}
 	})
 }

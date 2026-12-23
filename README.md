@@ -76,7 +76,9 @@ The client accepts SOCKS5 connections at `127.0.0.1:9050`, or at another loopbac
 - **Files:** The entry guards and the list of relays are kept in `~/.daphne/tor-cache`. Do not delete `guards.json` without need: the more guards a client uses, the more likely one of them is hostile.
 - **Debug log:** `-debug-log` writes one to a file. It names your guard and the other relays used, which can show which onion services you visited, so do not publish it.
 
-Tor hides where a connection comes from, not what an application says about you. For browsing the web, use [Tor Browser](https://www.torproject.org/download/).
+Where memory is limited, as in a container, allow at least 96 MB. With 64 MB, set the environment variable `GOMEMLIMIT=48MiB`, or the client may be killed when it renews the list of relays.
+
+Tor hides where a connection comes from, not what an application says about you. The relays you use can also tell this client from Tor's own, because it does not speak the newest parts of the protocol. As few people use it, that makes you stand out more. For browsing the web, use [Tor Browser](https://www.torproject.org/download/).
 
 ### Not supported
 
