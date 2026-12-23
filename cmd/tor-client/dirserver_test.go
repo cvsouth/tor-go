@@ -13,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/cvsouth/tor-go/cell"
 	"github.com/cvsouth/tor-go/circuit"
 	"github.com/cvsouth/tor-go/directory"
 )
@@ -252,6 +253,61 @@ func TestFetchDocumentsReusesKeyCerts(t *testing.T) {
 				t.Errorf("got %+v", data)
 			}
 		})
+	}
+}
+
+// TestDirectoryCacheCircuitsEnd verifies that requests to directory caches share
+// the connection to the guard, and that none leaves its circuit open.
+func TestDirectoryCacheCircuitsEnd(t *testing.T) {
+	relay := newLoopbackRelay(t)
+	relay.serveDir = func(string) string { return "a document" }
+	created, destroyed := make(chan uint32, 10), make(chan uint32, 10)
+	relay.onCell = func(_ int32, c cell.Cell) bool {
+		switch c.Command() {
+		case cell.CmdCreate2:
+			created <- c.CircID()
+		case cell.CmdDestroy:
+			destroyed <- c.CircID()
+		}
+		return false
+	}
+	cb := relay.circuitBuilder()
+	cache := pathRelay(4, "10.4.0.1", directory.RelayFlags{V2Dir: true})
+	cache.NtorOnionKey = [32]byte(relay.ntorPub)
+	consensus := hourlyConsensus(time.Now().Add(-time.Hour))
+	consensus.Relays = append(cb.consensus.Relays, cache)
+	cb.consensus = consensus
+
+	servers := directoryCaches(cb, 3)
+	if len(servers) != 3 {
+		t.Fatalf("got %d directory caches, want 3", len(servers))
+	}
+	for i, server := range servers {
+		failure := errors.New("the request failed")
+		err := server.request(func(circ *circuit.Circuit) error {
+			if _, err := directory.FetchConsensus(circ); err != nil {
+				t.Error(err)
+			}
+			if i == 0 {
+				return failure
+			}
+			return nil
+		})
+		if (i == 0) != errors.Is(err, failure) {
+			t.Errorf("request %d: %v", i, err)
+		}
+		id := <-created
+		select {
+		case got := <-destroyed:
+			if got != id {
+				t.Errorf("circuit %d ended, want %d", got, id)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("request %d left its circuit open", i)
+		}
+	}
+	if got := relay.conns.Load(); got != 1 || len(created) != 0 {
+		t.Errorf("%d connections and %d more circuits, want 1 and none", got, len(created))
 	}
 }
 
