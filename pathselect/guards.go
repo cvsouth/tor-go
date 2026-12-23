@@ -100,9 +100,9 @@ func (id *relayID) UnmarshalText(text []byte) error {
 	return err
 }
 
-// Select returns the guard for a new circuit that ends at lastHop. Report the
-// outcome of connecting to it with Failed or Succeeded. The error is ErrNoGuard if
-// there is no guard to try at this time.
+// Select returns the guard for a new circuit that ends at lastHop. If that is nil, the
+// last hop does not matter. Report the outcome of connecting to the guard with Failed
+// or Succeeded. The error is ErrNoGuard if there is no guard to try at this time.
 func (s *Guards) Select(consensus *directory.Consensus, lastHop *directory.Relay) (*directory.Relay, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -152,7 +152,7 @@ func (s *Guards) candidates(lastHop *directory.Relay, now time.Time) []*guard {
 			newGuards = newGuards && !known
 			continue
 		}
-		if conflict(g.relay, lastHop) {
+		if lastHop != nil && conflict(g.relay, lastHop) {
 			continue
 		}
 		if !known {
