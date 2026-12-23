@@ -246,20 +246,22 @@ func parseIntroPointLine(ip *IntroPoint, lines []string, i int, line string) (in
 		}
 		ip.EncKey = key
 	case line == "auth-key":
-		cert, end := extractCert(lines, i+1)
-		if cert != nil {
-			ip.AuthKeyCert = cert
-			if len(cert) >= 39 {
-				copy(ip.AuthKey[:], cert[7:39])
-			}
-			i = end
+		cert, end, err := extractCert(lines, i+1)
+		if err != nil {
+			return i, fmt.Errorf("auth-key: %w", err)
 		}
+		ip.AuthKeyCert = cert
+		if len(cert) >= 39 {
+			copy(ip.AuthKey[:], cert[7:39])
+		}
+		i = end
 	case line == "enc-key-cert":
-		cert, end := extractCert(lines, i+1)
-		if cert != nil {
-			ip.EncKeyCert = cert
-			i = end
+		cert, end, err := extractCert(lines, i+1)
+		if err != nil {
+			return i, fmt.Errorf("enc-key-cert: %w", err)
 		}
+		ip.EncKeyCert = cert
+		i = end
 	}
 	return i, nil
 }
@@ -292,14 +294,12 @@ func decodeKey32(b64, name string) ([32]byte, error) {
 	return key, nil
 }
 
-// extractCert extracts a PEM-like certificate block starting at the given line index.
-func extractCert(lines []string, start int) ([]byte, int) {
-	if start >= len(lines) {
-		return nil, start
-	}
-
-	if lines[start] != "-----BEGIN ED25519 CERT-----" {
-		return nil, start
+// extractCert decodes the PEM-like certificate block that starts at the given line
+// index, and returns the index of its last line. The caller must stop at an error:
+// going on from the next line could search the same lines again for every keyword.
+func extractCert(lines []string, start int) ([]byte, int, error) {
+	if start >= len(lines) || lines[start] != "-----BEGIN ED25519 CERT-----" {
+		return nil, start, fmt.Errorf("no certificate")
 	}
 
 	var certLines []string
@@ -308,11 +308,11 @@ func extractCert(lines []string, start int) ([]byte, int) {
 			blob := strings.Join(certLines, "")
 			decoded, err := base64.StdEncoding.DecodeString(blob)
 			if err != nil {
-				return nil, i
+				return nil, i, fmt.Errorf("decode certificate: %w", err)
 			}
-			return decoded, i
+			return decoded, i, nil
 		}
 		certLines = append(certLines, lines[i])
 	}
-	return nil, start
+	return nil, start, fmt.Errorf("certificate has no end")
 }
