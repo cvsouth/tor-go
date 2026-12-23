@@ -21,35 +21,6 @@ import (
 	"github.com/cvsouth/tor-go/ntor"
 )
 
-// nextStreamID is the global atomic counter for stream ID allocation.
-// Both the stream package and onion package use NextStreamID() to avoid
-// circular imports - the allocator lives here because circuit is imported by both.
-var nextStreamID atomic.Uint32
-
-func init() {
-	nextStreamID.Store(1)
-}
-
-// NextStreamID allocates a unique non-zero stream ID (uint16).
-// It is safe for concurrent use from multiple goroutines.
-func NextStreamID() uint16 {
-	for {
-		raw := nextStreamID.Add(1) - 1
-		id := uint16(raw)
-		if id != 0 {
-			return id
-		}
-		// Wrapped to 0 - skip it. The uint32 counter will naturally
-		// wrap at 2^32, which covers ~65535 full uint16 cycles.
-	}
-}
-
-// ResetNextStreamID sets the stream ID counter to the given value.
-// This is exported for use in tests only.
-func ResetNextStreamID(v uint32) {
-	nextStreamID.Store(v)
-}
-
 // Hop holds the encryption state for one circuit hop.
 type Hop struct {
 	kf cipher.Stream // Forward AES-128-CTR (client→relay)
@@ -68,6 +39,11 @@ const (
 	sendMeVersion    = 1    // SENDME v1 version byte
 )
 
+// streamQueueLen is the capacity of a stream's cell queue: CONNECTED, the 500 DATA
+// cells of a full stream window and END. Only reading makes the relay's window grow
+// again, so a relay that keeps to it can never overflow the queue.
+const streamQueueLen = 502
+
 // CellReader abstracts cell reading so the circuit can be tested without real TLS.
 type CellReader interface {
 	ReadCell() (cell.Cell, error)
@@ -84,10 +60,18 @@ type RelayCell struct {
 
 // StreamReceiver receives relay cells for a single stream.
 // Cells is never closed, because the read loop may be sending on it at any time.
-// Consumers must select on Done to notice that the stream or circuit is gone.
+// Consumers must select on Done, which is closed when no more cells will come: the
+// relay sent END, the stream was unregistered or the circuit is gone. Cells queued
+// before that, including the END, are still in Cells.
 type StreamReceiver struct {
-	Cells    chan RelayCell
-	Done     <-chan struct{}
+	Cells chan RelayCell
+	Done  <-chan struct{}
+
+	// OnSendMe, if set, is called for each stream-level SENDME instead of putting it
+	// in Cells. It runs in the read loop, so it must not block, and an error from it
+	// closes the circuit.
+	OnSendMe func() error
+
 	done     chan struct{} // writable; Done is read-only alias
 	doneOnce sync.Once
 	hop      int // index of the hop the stream ends at; only its cells are accepted
@@ -111,6 +95,7 @@ type Circuit struct {
 
 	// Stream dispatch table
 	streams         map[uint16]*StreamReceiver
+	nextStreamID    uint16 // where OpenStream starts looking for a free ID; guarded by streamsMu
 	streamsMu       sync.RWMutex
 	done            chan struct{}  // signals circuit death
 	readLoopOnce    sync.Once      // ensures read loop starts only once
@@ -239,6 +224,7 @@ func CreateWithin(timeout time.Duration, l *link.Link, relayInfo *descriptor.Rel
 		streams:          make(map[uint16]*StreamReceiver),
 		done:             make(chan struct{}),
 		circWindow:       initCircWindow,
+		nextStreamID:     randomStreamID(),
 		circWindowSignal: make(chan struct{}, 1),
 		cellReader:       linkRecv,
 	}, nil
@@ -248,6 +234,12 @@ func CreateWithin(timeout time.Duration, l *link.Link, relayInfo *descriptor.Rel
 // The encrypt and write are atomic to prevent interleaving of cipher stream state.
 func (c *Circuit) SendRelay(relayCmd uint8, streamID uint16, data []byte) error {
 	c.wmu.Lock()
+	select {
+	case <-c.done:
+		c.wmu.Unlock()
+		return fmt.Errorf("circuit is destroyed")
+	default:
+	}
 	relayCell, err := c.encryptRelayLocked(relayCmd, streamID, data)
 	if err != nil {
 		c.wmu.Unlock()
@@ -435,33 +427,77 @@ func (c *Circuit) lastHop() int {
 	return len(c.Hops) - 1
 }
 
-// RegisterStream creates and stores a StreamReceiver for the given stream ID.
-// The stream ends at the current last hop, and only that hop may send cells on it.
-// Returns an error if the ID is already registered or the circuit is destroyed.
-func (c *Circuit) RegisterStream(id uint16) (*StreamReceiver, error) {
-	doneCh := make(chan struct{})
-	sr := &StreamReceiver{
-		Cells: make(chan RelayCell, 64),
-		Done:  doneCh,
-		done:  doneCh,
-		hop:   c.lastHop(),
-	}
+// randomStreamID picks where a circuit's stream IDs start. A fixed start, or one
+// counter for all circuits, would let relays recognize circuits of the same client.
+func randomStreamID() uint16 {
+	var buf [2]byte
+	_, _ = rand.Read(buf[:]) // never fails (see crypto/rand)
+	return binary.BigEndian.Uint16(buf[:])
+}
+
+// OpenStream registers a stream under an ID that is not in use on this circuit.
+// See StreamReceiver for onSendMe.
+func (c *Circuit) OpenStream(onSendMe func() error) (uint16, *StreamReceiver, error) {
+	sr := c.newStreamReceiver()
+	sr.OnSendMe = onSendMe
 
 	c.streamsMu.Lock()
 	defer c.streamsMu.Unlock()
 
+	for range 1 << 16 {
+		id := c.nextStreamID
+		c.nextStreamID++
+		if _, exists := c.streams[id]; id == 0 || exists {
+			continue
+		}
+		if err := c.addStreamLocked(id, sr); err != nil {
+			return 0, nil, err
+		}
+		return id, sr, nil
+	}
+	return 0, nil, fmt.Errorf("all stream IDs are in use")
+}
+
+// RegisterStream creates and stores a StreamReceiver for the given stream ID.
+// Returns an error if the ID is already registered or the circuit is destroyed.
+func (c *Circuit) RegisterStream(id uint16) (*StreamReceiver, error) {
+	sr := c.newStreamReceiver()
+
+	c.streamsMu.Lock()
+	defer c.streamsMu.Unlock()
+
+	if err := c.addStreamLocked(id, sr); err != nil {
+		return nil, err
+	}
+	return sr, nil
+}
+
+// newStreamReceiver returns a receiver for a stream that ends at the current last
+// hop. Only that hop may send cells on it.
+func (c *Circuit) newStreamReceiver() *StreamReceiver {
+	doneCh := make(chan struct{})
+	return &StreamReceiver{
+		Cells: make(chan RelayCell, streamQueueLen),
+		Done:  doneCh,
+		done:  doneCh,
+		hop:   c.lastHop(),
+	}
+}
+
+// addStreamLocked puts sr in the dispatch table. Caller must hold c.streamsMu.
+func (c *Circuit) addStreamLocked(id uint16, sr *StreamReceiver) error {
 	// Check circuit death under the lock to prevent TOCTOU race with destroy().
 	select {
 	case <-c.done:
-		return nil, fmt.Errorf("circuit is destroyed")
+		return fmt.Errorf("circuit is destroyed")
 	default:
 	}
 
 	if _, exists := c.streams[id]; exists {
-		return nil, fmt.Errorf("stream ID %d already registered", id)
+		return fmt.Errorf("stream ID %d already registered", id)
 	}
 	c.streams[id] = sr
-	return sr, nil
+	return nil
 }
 
 // UnregisterStream removes a stream from the dispatch table and signals Done.
@@ -568,11 +604,31 @@ func (c *Circuit) handleStreamCell(rc RelayCell) error {
 	}
 
 	select {
-	case sr.Cells <- rc:
 	case <-sr.Done:
 		// Stream closed; discard the cell.
 		slog.Debug("discarding cell for closed stream", "streamID", rc.StreamID, "cmd", rc.Cmd)
-	case <-c.done:
+		return nil
+	default:
+	}
+	return sr.deliver(rc)
+}
+
+// deliver hands a cell to the stream. It never blocks, because the read loop
+// serves every stream on the circuit. An error means that the circuit must be closed.
+func (sr *StreamReceiver) deliver(rc RelayCell) error {
+	if rc.Cmd == RelaySendMe && sr.OnSendMe != nil {
+		if err := sr.OnSendMe(); err != nil {
+			return fmt.Errorf("stream %d: %w", rc.StreamID, err)
+		}
+		return nil
+	}
+	select {
+	case sr.Cells <- rc:
+	default:
+		return fmt.Errorf("stream %d: relay sent more than the stream window allows", rc.StreamID)
+	}
+	if rc.Cmd == RelayEnd {
+		sr.closeDone()
 	}
 	return nil
 }
@@ -587,8 +643,12 @@ func (c *Circuit) handleCircuitCell(rc RelayCell) error {
 			return fmt.Errorf("circuit SENDME came from hop %d, expected hop %d", rc.HopIdx, last)
 		}
 		c.streamsMu.Lock()
-		c.circWindow += circSendMeWindow
-		newWindow := c.circWindow
+		newWindow := c.circWindow + circSendMeWindow
+		if newWindow > initCircWindow {
+			c.streamsMu.Unlock()
+			return fmt.Errorf("circuit SENDME for DATA that was not sent (window would be %d)", newWindow)
+		}
+		c.circWindow = newWindow
 		c.streamsMu.Unlock()
 		// Signal any writers waiting on circuit window (non-blocking)
 		select {
@@ -613,7 +673,8 @@ func (c *Circuit) CircuitWindow() int {
 const circuitWindowTimeout = 30 * time.Second
 
 // WaitCircuitWindow blocks until circWindow > 0 or the circuit/stream dies or times out.
-func (c *Circuit) WaitCircuitWindow(done <-chan struct{}) error {
+// closed is closed when we close the stream, and ended when the relay ends it.
+func (c *Circuit) WaitCircuitWindow(closed, ended <-chan struct{}) error {
 	timer := time.NewTimer(circuitWindowTimeout)
 	defer timer.Stop()
 
@@ -639,8 +700,10 @@ func (c *Circuit) WaitCircuitWindow(done <-chan struct{}) error {
 			continue
 		case <-c.done:
 			return fmt.Errorf("circuit died while waiting for circuit window")
-		case <-done:
+		case <-closed:
 			return fmt.Errorf("stream closed while waiting for circuit window")
+		case <-ended:
+			return fmt.Errorf("stream ended while waiting for circuit window")
 		case <-timer.C:
 			return fmt.Errorf("timeout waiting for circuit window")
 		}
@@ -678,6 +741,13 @@ func (c *Circuit) RestoreCircuitWindow() {
 // Done returns the circuit's done channel for external consumers to detect circuit death.
 func (c *Circuit) Done() <-chan struct{} {
 	return c.done
+}
+
+// SetNextStreamIDForTest sets the ID that OpenStream tries next (for testing only).
+func (c *Circuit) SetNextStreamIDForTest(id uint16) {
+	c.streamsMu.Lock()
+	c.nextStreamID = id
+	c.streamsMu.Unlock()
 }
 
 // SetCircuitWindowForTest sets the circuit window to a specific value (for testing only).
@@ -764,6 +834,7 @@ func NewTestCircuit(id uint32, cr CellReader) *Circuit {
 		streams:          make(map[uint16]*StreamReceiver),
 		done:             make(chan struct{}),
 		circWindow:       initCircWindow,
+		nextStreamID:     randomStreamID(),
 		circWindowSignal: make(chan struct{}, 1),
 	}
 }

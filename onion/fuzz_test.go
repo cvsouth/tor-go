@@ -3,6 +3,7 @@ package onion
 import (
 	"encoding/base64"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -50,8 +51,22 @@ func FuzzDecodeOnion(f *testing.F) {
 	f.Add("short.onion")
 	f.Add("")
 
+	// With a line break, which the base32 decoder skips
+	f.Add("pg6mmjiyjmcrsslvykfwnntlaru7\np5svn6y2ymmju6nubxndf4pscryd.onion")
+
+	// With labels before it, a trailing dot and capitals
+	f.Add("www.example.PG6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.Onion.")
+
 	f.Fuzz(func(t *testing.T, address string) {
-		_, _ = DecodeOnion(address)
+		pubkey, err := DecodeOnion(address)
+		if err != nil {
+			return
+		}
+		// The key must be the one that the last label before .onion spells out.
+		labels := strings.Split(strings.TrimSuffix(strings.ToLower(strings.TrimSuffix(address, ".")), ".onion"), ".")
+		if got := labels[len(labels)-1] + ".onion"; got != encodeOnion(pubkey[:]) {
+			t.Fatalf("%q gave the key of %s", address, encodeOnion(pubkey[:]))
+		}
 	})
 }
 
@@ -84,5 +99,120 @@ func FuzzParseDescriptorOuter(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, text string) {
 		_, _ = ParseDescriptorOuter(text, [32]byte{}, time.Now())
+	})
+}
+
+// checkIntroPoints fails the test unless every introduction point is usable.
+func checkIntroPoints(t *testing.T, points []IntroPoint) {
+	t.Helper()
+	if len(points) > maxIntroPoints {
+		t.Fatalf("got %d introduction points", len(points))
+	}
+	var unset [32]byte
+	for _, p := range points {
+		if p.OnionKey == unset || p.AuthKey == unset || p.EncKey == unset {
+			t.Fatalf("introduction point without a key: %+v", p)
+		}
+		if _, err := ParseLinkSpecifiers(p.LinkSpecifiers); err != nil {
+			t.Fatalf("introduction point with bad link specifiers: %v", err)
+		}
+	}
+}
+
+func FuzzParseIntroPoints(f *testing.F) {
+	// Seed: valid introduction points
+	f.Add("create2-formats 2\n" + testIntroPoint(1) + testIntroPoint(2))
+
+	// Seed: too many
+	f.Add(strings.Repeat(testIntroPoint(1), maxIntroPoints+1))
+
+	// Seed: certificate with no end
+	f.Add(strings.Replace(testIntroPoint(1), "-----END ED25519 CERT-----\n", "", 1))
+
+	// Seed: empty
+	f.Add("")
+
+	f.Fuzz(func(t *testing.T, text string) {
+		points, err := parseIntroPoints(text)
+		if err != nil {
+			return
+		}
+		checkIntroPoints(t, points)
+		if entries := strings.Count(text, introPointPrefix); len(points) > entries {
+			t.Fatalf("got %d introduction points from %d entries", len(points), entries)
+		}
+	})
+}
+
+// FuzzDescriptorLayers encrypts and signs the fuzzed text of the two inner layers.
+func FuzzDescriptorLayers(f *testing.F) {
+	svc := newSimService(f, 1, "10.2.0.1")
+	inner := svc.introText()
+
+	// Seeds: valid descriptors
+	f.Add("", inner, "")
+	f.Add("desc-auth-type x25519\n", inner, "")
+
+	// Seed: padding
+	f.Add("", inner, "\x00\x00\x00")
+
+	// Seed: message markers around the inner layer
+	f.Add("-----BEGIN MESSAGE-----\n", inner, "-----END MESSAGE-----\n")
+
+	// Seed: nothing in the inner layer
+	f.Add("", "create2-formats 2\n", "")
+
+	f.Fuzz(func(t *testing.T, before, text, after string) {
+		middle := before + "encrypted\n" + svc.encryptLayer(t, text, "hsdir-encrypted-data") + after
+		result, err := openDescriptor(svc.signDescriptor(svc.outerLayer(t, svc.signingCert(), middle)), svc.blinded, svc.subcred)
+		if err != nil {
+			if before+after == "" && text == inner {
+				t.Fatalf("valid descriptor: %v", err)
+			}
+			return
+		}
+		if len(result.IntroPoints) == 0 {
+			t.Fatal("no introduction points and no error")
+		}
+		checkIntroPoints(t, result.IntroPoints)
+	})
+}
+
+// FuzzParseSignedDescriptorOuter puts a valid certificate in the place of certHere in
+// the fuzzed text and signs the result.
+func FuzzParseSignedDescriptorOuter(f *testing.F) {
+	const certHere = "<certificate>\n"
+	const valid = "hs-descriptor 3\ndescriptor-lifetime 180\ndescriptor-signing-key-cert\n" + certHere +
+		"revision-counter 42\nsuperencrypted\n-----BEGIN MESSAGE-----\nAAAA\n-----END MESSAGE-----\n"
+	svc := newSimService(f, 1)
+	cert := simPEM(svc.signingCert())
+
+	// Seed: valid descriptor
+	f.Add(valid, "")
+
+	// Seed: unsigned text after the signature
+	f.Add(valid, "revision-counter 43\n")
+
+	// Seed: signature line inside the signed text
+	f.Add(valid+"signature AAAA\n", "")
+
+	// Seed: number out of range
+	f.Add(strings.Replace(valid, "revision-counter 42", "revision-counter -1", 1), "")
+
+	f.Fuzz(func(t *testing.T, text, after string) {
+		signed := strings.Replace(text, certHere, cert, 1)
+		d, err := ParseDescriptorOuter(svc.signDescriptor(signed)+after, svc.blinded, time.Now())
+		if err != nil {
+			if text == valid && after == "" {
+				t.Fatalf("valid descriptor: %v", err)
+			}
+			return
+		}
+		if after != "" {
+			t.Fatalf("accepted unsigned text %q", after)
+		}
+		if len(d.Superencrypted) > len(text) {
+			t.Fatalf("superencrypted layer of %d bytes from %d bytes", len(d.Superencrypted), len(text))
+		}
 	})
 }

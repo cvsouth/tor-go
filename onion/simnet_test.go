@@ -48,7 +48,7 @@ type simIntro struct {
 	encEd    ed25519.PublicKey // encPub as an Ed25519 key, for enc-key-cert
 }
 
-func newSimIntro(t *testing.T, ip string) simIntro {
+func newSimIntro(t testing.TB, ip string) simIntro {
 	t.Helper()
 	in := simIntro{ip: ip}
 	in.authKey, _ = simKey(t)
@@ -63,7 +63,7 @@ func newSimIntro(t *testing.T, ip string) simIntro {
 	return in
 }
 
-func simKey(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
+func simKey(t testing.TB) (ed25519.PublicKey, ed25519.PrivateKey) {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -82,7 +82,7 @@ type simService struct {
 	intros      []simIntro
 }
 
-func newSimService(t *testing.T, period int64, introIPs ...string) *simService {
+func newSimService(t testing.TB, period int64, introIPs ...string) *simService {
 	t.Helper()
 	pub, priv := simKey(t)
 	var id [32]byte
@@ -177,17 +177,26 @@ func (s *simService) signDescriptor(text string) string {
 
 func (s *simService) unsignedDescriptor(t *testing.T, cert simCert) string {
 	t.Helper()
-	const revision = 42
-	encrypt := func(text, purpose string) string {
-		blob, err := encryptDescriptorLayer([]byte(text), s.blinded[:], s.subcred[:], revision, purpose)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(pem.EncodeToMemory(&pem.Block{Type: "MESSAGE", Bytes: blob}))
-	}
-	middle := "desc-auth-type x25519\nencrypted\n" + encrypt(s.introText(), "hsdir-encrypted-data")
+	middle := "desc-auth-type x25519\nencrypted\n" + s.encryptLayer(t, s.introText(), "hsdir-encrypted-data")
+	return s.outerLayer(t, cert, middle)
+}
+
+// outerLayer returns an unsigned descriptor with the given text in its middle layer.
+func (s *simService) outerLayer(t testing.TB, cert simCert, middle string) string {
+	t.Helper()
 	return "hs-descriptor 3\ndescriptor-lifetime 180\ndescriptor-signing-key-cert\n" + simPEM(cert) +
-		fmt.Sprintf("revision-counter %d\nsuperencrypted\n", revision) + encrypt(middle, "hsdir-superencrypted-data")
+		fmt.Sprintf("revision-counter %d\nsuperencrypted\n", simRevision) + s.encryptLayer(t, middle, "hsdir-superencrypted-data")
+}
+
+const simRevision = 42
+
+func (s *simService) encryptLayer(t testing.TB, text, purpose string) string {
+	t.Helper()
+	blob, err := encryptDescriptorLayer([]byte(text), s.blinded[:], s.subcred[:], simRevision, purpose)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "MESSAGE", Bytes: blob}))
 }
 
 func (s *simService) introText() string {
@@ -273,6 +282,9 @@ type simNet struct {
 	// introduce returns what becomes of the nth introduction (from 1). If nil,
 	// all are delivered.
 	introduce func(n int) simDelivery
+	// respond, if not nil, is what the service does with each DATA message
+	// instead of echoing it.
+	respond func(p *simPeer, m simMessage)
 	// build, if not nil, runs before each circuit is built. An error from it
 	// fails the build.
 	build func(addr string) error
@@ -493,7 +505,11 @@ func (n *simNet) serveRendezvous(p *simPeer) error {
 			n.mu.Unlock()
 			p.send(circuit.RelayConnected, m.streamID, nil)
 		case circuit.RelayData:
-			p.send(circuit.RelayData, m.streamID, m.data)
+			if n.respond != nil {
+				n.respond(p, m)
+			} else {
+				p.send(circuit.RelayData, m.streamID, m.data)
+			}
 		}
 	}
 	return nil
@@ -549,7 +565,7 @@ type simMessage struct {
 // closed the circuit.
 func (p *simPeer) recv() (simMessage, bool) {
 	c, err := p.r.ReadCell()
-	if err != nil {
+	if err != nil || c.Command() == cell.CmdDestroy {
 		return simMessage{}, false
 	}
 	b := slices.Clone(c.Payload())

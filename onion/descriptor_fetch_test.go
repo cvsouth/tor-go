@@ -118,9 +118,13 @@ func waitForStream(circ *circuit.Circuit, timeout time.Duration) (uint16, error)
 }
 
 func TestDescriptorFetchAllocatesUniqueStreamID(t *testing.T) {
-	// Two consecutive calls to NextStreamID should return different non-zero IDs.
-	id1 := circuit.NextStreamID()
-	id2 := circuit.NextStreamID()
+	// Two streams on one circuit should get different non-zero IDs.
+	circ := circuit.NewTestCircuit(0x80000001, nil)
+	id1, _, err1 := circ.OpenStream(nil)
+	id2, _, err2 := circ.OpenStream(nil)
+	if err1 != nil || err2 != nil {
+		t.Fatalf("OpenStream: %v, %v", err1, err2)
+	}
 	if id1 == id2 {
 		t.Fatalf("stream IDs not unique: both %d", id1)
 	}
