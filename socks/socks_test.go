@@ -22,7 +22,8 @@ func TestDoHandshakeValid(t *testing.T) {
 	errCh := make(chan error, 1)
 
 	go func() {
-		errCh <- s.doHandshake(server)
+		_, err := s.doHandshake(server)
+		errCh <- err
 	}()
 
 	// Send valid SOCKS5 handshake: version 5, 1 method, no-auth
@@ -51,7 +52,8 @@ func TestDoHandshakeNoAuthNotOffered(t *testing.T) {
 	errCh := make(chan error, 1)
 
 	go func() {
-		errCh <- s.doHandshake(server)
+		_, err := s.doHandshake(server)
+		errCh <- err
 	}()
 
 	// Send SOCKS5 handshake with only username/password auth (0x02)
@@ -79,7 +81,8 @@ func TestDoHandshakeWrongVersion(t *testing.T) {
 	errCh := make(chan error, 1)
 
 	go func() {
-		errCh <- s.doHandshake(server)
+		_, err := s.doHandshake(server)
+		errCh <- err
 	}()
 
 	// Write in goroutine since server may close before reading all bytes
