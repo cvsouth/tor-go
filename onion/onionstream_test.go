@@ -3,6 +3,7 @@ package onion
 import (
 	"errors"
 	"io"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,19 +36,27 @@ func TestOnionStreamEnd(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			svc, network, consensus := simulate(t)
 			const cells = 120
+			var once sync.Once
 			network.respond = func(p *simPeer, m simMessage) {
-				for range cells {
-					p.send(circuit.RelayData, m.streamID, make([]byte, 100))
-				}
-				tc.finish(p, m.streamID)
+				once.Do(func() {
+					for range cells {
+						p.send(circuit.RelayData, m.streamID, make([]byte, 100))
+					}
+					tc.finish(p, m.streamID)
+				})
 			}
 			conn, err := ConnectOnionService(svc.addr, 80, consensus, network, simLogger)
 			if err != nil {
 				t.Fatalf("ConnectOnionService: %v", err)
 			}
 			defer func() { _ = conn.Close() }()
-			if _, err := conn.Write([]byte("request")); err != nil {
-				t.Fatalf("Write: %v", err)
+			// Keep sending until the service has ended the stream. The error tells the
+			// SOCKS proxy that it must still read, and not close, the stream.
+			for err == nil {
+				_, err = conn.Write([]byte("request"))
+			}
+			if !errors.Is(err, io.ErrClosedPipe) {
+				t.Errorf("Write on the ended stream = %v, want io.ErrClosedPipe", err)
 			}
 
 			data, err := readAll(t, conn)

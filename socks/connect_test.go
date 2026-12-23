@@ -93,6 +93,8 @@ type fakeNetwork struct {
 	// connect says what exit number n does with a connection to target: a
 	// RELAY_END reason, 0 to accept it, or one of the constants below.
 	connect func(n int, target string) int
+	// respond, if not nil, replaces the usual response to "GET\n".
+	respond func(e *fakeExit, streamID uint16)
 
 	mu       sync.Mutex
 	built    int
@@ -114,7 +116,7 @@ func (n *fakeNetwork) Build() (*circuit.Circuit, io.Closer, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.built++
-	e := &fakeExit{network: n, number: n.built, digest: sha1.New(), toUs: make(chan cell.Cell, 100)}
+	e := &fakeExit{network: n, number: n.built, digest: sha1.New(), toUs: make(chan cell.Cell, 1000)}
 	e.circ = circuit.NewTestCircuit(0x80000000|uint32(n.built), e)
 	e.circ.Link = &link.Link{Writer: cell.NewWriter(e)}
 	e.circ.AddHop(circuit.NewHop(plain{}, plain{}, sha1.New(), sha1.New()))
@@ -141,7 +143,12 @@ func (n *fakeNetwork) receive(e *fakeExit, cmd uint8, streamID uint16, data []by
 		}
 	case circuit.RelayData:
 		n.received = append(n.received, data...)
-		if bytes.HasSuffix(n.received, []byte("GET\n")) {
+		if !bytes.HasSuffix(n.received, []byte("GET\n")) {
+			break
+		}
+		if n.respond != nil {
+			n.respond(e, streamID)
+		} else {
 			e.send(circuit.RelayData, streamID, []byte("the response"))
 			e.send(circuit.RelayEnd, streamID, []byte{6})
 		}

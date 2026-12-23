@@ -3,6 +3,7 @@ package socks
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -171,7 +172,14 @@ func relay(conn net.Conn, remote io.ReadWriteCloser) {
 	closeRemote := sync.OnceFunc(func() { _ = remote.Close() })
 
 	go func() {
-		_, _ = io.Copy(remote, conn)
+		if _, err := io.Copy(remote, conn); errors.Is(err, io.ErrClosedPipe) {
+			// The relay has ended the stream, but the end of the response may still
+			// be waiting to be read, and closing the stream would discard it. Leave
+			// that to the code below, which sees the end too. Until then, take what
+			// the application sends: it may not read before it has sent everything.
+			_, _ = io.Copy(io.Discard, conn)
+			return
+		}
 		// The application closed, and all it sent has been passed on. Tor
 		// streams have no half-close, so end the stream, as C Tor does.
 		closeRemote()
