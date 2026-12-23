@@ -1,6 +1,9 @@
 package onion
 
 import (
+	"bytes"
+	"net/netip"
+	"slices"
 	"testing"
 )
 
@@ -16,7 +19,7 @@ func TestBuildINTRODUCE1(t *testing.T) {
 	var rendOnionKey [32]byte
 	rendOnionKey[0] = 0xCC
 
-	rendLinkSpecs, err := BuildRendLinkSpecs([20]byte{0x01}, "127.0.0.1", 9001, [32]byte{0x02})
+	rendLinkSpecs, err := BuildRendLinkSpecs([20]byte{0x01}, "127.0.0.1", 9001, [32]byte{0x02}, netip.AddrPort{})
 	if err != nil {
 		t.Fatalf("BuildRendLinkSpecs: %v", err)
 	}
@@ -29,8 +32,9 @@ func TestBuildINTRODUCE1(t *testing.T) {
 	if state == nil {
 		t.Fatal("expected non-nil state")
 	}
-	if len(payload) == 0 {
-		t.Fatal("expected non-empty payload")
+	// C Tor makes the message 246 bytes long, not counting CLIENT_PK and the MAC.
+	if want := 246 + 32 + 32; len(payload) != want {
+		t.Fatalf("payload has %d bytes, want %d", len(payload), want)
 	}
 
 	// Header should start with 20 zero bytes (LEGACY_KEY_ID).
@@ -47,7 +51,7 @@ func TestBuildINTRODUCE1(t *testing.T) {
 }
 
 func TestBuildRendLinkSpecs(t *testing.T) {
-	specs, err := BuildRendLinkSpecs([20]byte{0x01}, "192.168.1.1", 443, [32]byte{0x02})
+	specs, err := BuildRendLinkSpecs([20]byte{0x01}, "192.168.1.1", 443, [32]byte{0x02}, netip.AddrPort{})
 	if err != nil {
 		t.Fatalf("BuildRendLinkSpecs: %v", err)
 	}
@@ -71,12 +75,35 @@ func TestBuildRendLinkSpecs(t *testing.T) {
 }
 
 func TestBuildRendLinkSpecsNoEd25519(t *testing.T) {
-	specs, err := BuildRendLinkSpecs([20]byte{0x01}, "10.0.0.1", 9001, [32]byte{})
+	specs, err := BuildRendLinkSpecs([20]byte{0x01}, "10.0.0.1", 9001, [32]byte{}, netip.AddrPort{})
 	if err != nil {
 		t.Fatalf("BuildRendLinkSpecs: %v", err)
 	}
 	if specs[0] != 2 {
 		t.Fatalf("NSPEC without ed25519: got %d, want 2", specs[0])
+	}
+}
+
+// TestBuildRendLinkSpecsLikeCTor checks that a relay is described with everything
+// that C Tor includes, in the same order.
+func TestBuildRendLinkSpecsLikeCTor(t *testing.T) {
+	identity, ed25519ID := [20]byte{0x01}, [32]byte{0x02}
+	ipv6 := netip.MustParseAddrPort("[2001:db8::1]:9002")
+	specs, err := BuildRendLinkSpecs(identity, "192.168.1.1", 443, ed25519ID, ipv6)
+	if err != nil {
+		t.Fatalf("BuildRendLinkSpecs: %v", err)
+	}
+	ip := ipv6.Addr().As16()
+	want := slices.Concat([]byte{4},
+		[]byte{0, 6, 192, 168, 1, 1, 0x01, 0xBB},
+		[]byte{2, 20}, identity[:],
+		[]byte{3, 32}, ed25519ID[:],
+		[]byte{1, 18}, ip[:], []byte{0x23, 0x2A})
+	if !bytes.Equal(specs, want) {
+		t.Errorf("got  %x\nwant %x", specs, want)
+	}
+	if parsed, err := ParseLinkSpecifiers(specs); err != nil || parsed.Address != "192.168.1.1" || parsed.ORPort != 443 {
+		t.Errorf("parsed as %+v, %v", parsed, err)
 	}
 }
 

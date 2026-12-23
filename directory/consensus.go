@@ -324,7 +324,7 @@ func parseIPv6Address(relay *Relay, line string) {
 	}
 	// "::" means no address.
 	if ip := addrPort.Addr().Unmap(); ip.Is6() && !ip.IsUnspecified() {
-		relay.IPv6 = ip
+		relay.IPv6, relay.IPv6ORPort = ip, addrPort.Port()
 	}
 }
 
