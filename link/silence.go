@@ -75,11 +75,12 @@ func (l *Link) ExpectAnswer() {
 			select {
 			case <-w.silent: // It was silent before, and then recovered
 			default:
-				w.logger.Info("relay does not answer, using a new link from now on", "addr", l.RelayAddr)
+				w.logger.Debug("relay does not answer", "addr", l.RelayAddr)
+				w.logger.Info("relay does not answer, using a new link from now on")
 				close(w.silent)
 			}
 			l.unlessHeard(deadAfter, func() {
-				w.logger.Info("relay still does not answer, closing the link", "addr", l.RelayAddr)
+				w.logger.Info("relay still does not answer, closing the link")
 				go func() { _ = l.Close() }()
 			})
 		})
