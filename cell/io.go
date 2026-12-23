@@ -66,6 +66,11 @@ func (cr *Reader) ReadVersionsCell() (Cell, error) {
 		return nil, fmt.Errorf("expected VERSIONS (7), got command %d", hdr[2])
 	}
 	pLen := binary.BigEndian.Uint16(hdr[3:5])
+	if pLen%2 != 0 {
+		// Versions are two bytes each, and tor-spec requires closing the
+		// connection if the body has an odd length.
+		return nil, fmt.Errorf("malformed VERSIONS cell: odd payload length %d", pLen)
+	}
 	c := make(Cell, 5+int(pLen))
 	copy(c[0:5], hdr)
 	if pLen > 0 {

@@ -3,9 +3,23 @@ package onion
 import (
 	"crypto/sha3"
 	"encoding/base32"
+	"encoding/hex"
 	"strings"
 	"testing"
+
+	"filippo.io/edwards25519"
 )
+
+// encodeOnion is the inverse of DecodeOnion. It does not check the key.
+func encodeOnion(pubkey []byte) string {
+	h := sha3.New256()
+	_, _ = h.Write([]byte(".onion checksum"))
+	_, _ = h.Write(pubkey)
+	_, _ = h.Write([]byte{0x03})
+	buf := append(append([]byte{}, pubkey...), h.Sum(nil)[:2]...)
+	buf = append(buf, 0x03)
+	return strings.ToLower(base32.StdEncoding.EncodeToString(buf)) + ".onion"
+}
 
 func TestDecodeOnionKnownAddresses(t *testing.T) {
 	// Known valid v3 .onion addresses from rend-spec-v3
@@ -85,6 +99,89 @@ func TestDecodeOnionWithoutSuffix(t *testing.T) {
 	_, err := DecodeOnion(addr)
 	if err != nil {
 		t.Fatalf("DecodeOnion without .onion suffix: %v", err)
+	}
+}
+
+func TestDecodeOnionHostnameForms(t *testing.T) {
+	const label = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd"
+	want, err := DecodeOnion(label + ".onion")
+	if err != nil {
+		t.Fatalf("DecodeOnion: %v", err)
+	}
+
+	for _, addr := range []string{
+		"www." + label + ".onion",
+		"a.b.c." + label + ".onion",
+		"WWW." + strings.ToUpper(label) + ".ONION",
+		label + ".Onion",
+		label + ".onion.",
+		"www." + label + ".onion.",
+	} {
+		got, err := DecodeOnion(addr)
+		if err != nil {
+			t.Errorf("DecodeOnion(%q): %v", addr, err)
+		} else if got != want {
+			t.Errorf("DecodeOnion(%q) = %x, want %x", addr, got, want)
+		}
+	}
+
+	for _, addr := range []string{
+		"",
+		".",
+		".onion",
+		"www.onion",
+		"." + label + ".onion",
+		label + "..onion",
+		label + ".onion..",
+		label + ".www.onion",
+		label + ".example.com",
+		label[:10] + "\n" + label[10:] + ".onion",
+		strings.Replace(label, "s", "\u017f", 1) + ".onion", // long s, upper case S
+		strings.Replace(label, "i", "\u0131", 1) + ".onion", // dotless i, upper case I
+		strings.Replace(label, "k", "\u212a", 1) + ".onion", // Kelvin sign, lower case k
+	} {
+		if _, err := DecodeOnion(addr); err == nil {
+			t.Errorf("DecodeOnion(%q) succeeded, want an error", addr)
+		}
+	}
+}
+
+func TestDecodeOnionTorsion(t *testing.T) {
+	key, err := DecodeOnion("pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion")
+	if err != nil {
+		t.Fatalf("DecodeOnion: %v", err)
+	}
+	point, err := new(edwards25519.Point).SetBytes(key[:])
+	if err != nil {
+		t.Fatalf("SetBytes: %v", err)
+	}
+
+	// A generator of the 8-element torsion subgroup.
+	enc, _ := hex.DecodeString("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a")
+	generator, err := new(edwards25519.Point).SetBytes(enc)
+	if err != nil {
+		t.Fatalf("SetBytes: %v", err)
+	}
+
+	torsion := edwards25519.NewIdentityPoint()
+	for i := range 8 {
+		// The torsion point alone, which for i == 0 is the identity.
+		if _, err := DecodeOnion(encodeOnion(torsion.Bytes())); err == nil {
+			t.Errorf("accepted small-order key %d", i)
+		}
+		// A real key plus the torsion point, which for i == 0 is the real key.
+		sum := new(edwards25519.Point).Add(point, torsion)
+		_, err := DecodeOnion(encodeOnion(sum.Bytes()))
+		if i == 0 && err != nil {
+			t.Errorf("rejected a key without torsion: %v", err)
+		}
+		if i != 0 && err == nil {
+			t.Errorf("accepted a key with torsion component %d", i)
+		}
+		torsion.Add(torsion, generator)
+	}
+	if torsion.Equal(edwards25519.NewIdentityPoint()) != 1 {
+		t.Fatal("test torsion point does not have order 8")
 	}
 }
 
