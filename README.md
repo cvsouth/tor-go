@@ -10,7 +10,7 @@ A complete Tor client implementation written in pure Go.
 - Tor v3 client protocol (link handshake, circuit building, stream multiplexing)
 - 3-hop onion-routed circuits with ntor key exchange
 - v3 onion service client (.onion address resolution and connection)
-- SOCKS5 proxy server for transparent traffic routing
+- SOCKS5 proxy server for applications, which can keep their connections apart from each other
 - Directory authority consensus fetching with cryptographic signature validation
 - Bandwidth-weighted relay selection (guard, middle, exit)
 - Persistent entry guards, so that few relays ever see the client's address
@@ -32,15 +32,39 @@ curl --socks5-hostname 127.0.0.1:9050 https://check.torproject.org/api/ip
 # {"IsTor":true,"IP":"..."}
 ```
 
-## Installation
+## Using the proxy
+
+The client accepts SOCKS5 connections at `127.0.0.1:9050`, or at another loopback address with `-socks-addr`. Only applications that are set to use this proxy go through Tor.
+
+- **Names:** Have the application send names to the proxy. With `curl --socks5`, curl looks them up itself, and your DNS server learns which sites you visit. `curl --socks5-hostname` does not do that.
+- **Isolation:** Connections with different SOCKS usernames or passwords never share a circuit. Any values will do, for example `curl --proxy socks5h://alice:1@127.0.0.1:9050`.
+- **Files:** The entry guards and the list of relays are kept in `~/.daphne/tor-cache`. Do not delete `guards.json` without need: the more guards a client uses, the more likely one of them is hostile.
+- **Debug log:** `-debug-log` writes one to a file. It names your guard and the other relays used, which can show which onion services you visited, so do not publish it.
+
+Tor hides where a connection comes from, not what an application says about you. For browsing the web, use [Tor Browser](https://www.torproject.org/download/).
+
+### Not supported
+
+- SOCKS4, HTTP proxy requests, UDP, and Tor's RESOLVE command, which `torsocks` needs
+- Bridges and pluggable transports, so the client does not work where access to Tor is blocked
+- Networks without IPv4 (destinations with IPv6 addresses do work)
+- Onion services that ask for client authorization
+- Hosting onion services, and running a relay
+
+## Using the packages
 
 ```sh
 go get github.com/cvsouth/tor-go
 ```
 
-## Documentation
+The [example in package `socks`](socks/example_test.go) is a complete program that fetches a page through Tor. Start from it: the packages are building blocks, and some protections exist only if a program puts them together as the example does.
 
-See the [API reference on pkg.go.dev](https://pkg.go.dev/github.com/cvsouth/tor-go) and [`cmd/tor-client`](cmd/tor-client) for a complete working example.
+- **Entry guards** come from `pathselect.Guards`. `pathselect.SelectPath` draws a new guard for every circuit.
+- **The identity of the guard** is checked by `link.Links` and `link.HandshakeWithPinning`, but not by `link.Handshake`.
+- **The consensus** has to be checked with `directory.ValidateSignatures` and `directory.ValidateFreshness`.
+- **Isolation** comes from `circpool.Assigner`.
+
+See the [API reference](https://pkg.go.dev/github.com/cvsouth/tor-go) for the rest, and [`cmd/tor-client`](cmd/tor-client) for a client that also renews the consensus and connects to onion services.
 
 ## Security
 

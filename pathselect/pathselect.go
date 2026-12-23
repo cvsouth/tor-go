@@ -1,3 +1,5 @@
+// Package pathselect chooses the relays for circuits. Use Guards for the first one: it
+// keeps to the same few relays, on which the anonymity of a client depends.
 package pathselect
 
 import (
@@ -17,7 +19,9 @@ type Path struct {
 	Exit   directory.Relay
 }
 
-// SelectPath selects a 3-hop path from the consensus.
+// SelectPath selects a 3-hop path from the consensus. Each call draws a new guard, so a
+// client that uses it for its circuits soon shows its address to a hostile one. Use
+// Guards, SelectExit and SelectMiddle instead.
 func SelectPath(consensus *directory.Consensus) (*Path, error) {
 	exit, err := SelectExit(consensus)
 	if err != nil {
