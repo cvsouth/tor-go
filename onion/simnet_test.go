@@ -79,19 +79,36 @@ type simService struct {
 	subcred     [32]byte
 	blindedPriv *edwards25519.Scalar
 	descKey     ed25519.PrivateKey // descriptor signing key
+	revision    uint64             // of its descriptor
 	intros      []simIntro
+
+	identity ed25519.PrivateKey
 }
 
 func newSimService(t testing.TB, period int64, introIPs ...string) *simService {
 	t.Helper()
 	pub, priv := simKey(t)
-	var id [32]byte
-	copy(id[:], pub)
-
 	checksum := sha3.Sum256(append(append([]byte(".onion checksum"), pub...), 3))
 	raw := append(append(slices.Clone(pub), checksum[:2]...), 3)
-	s := &simService{addr: strings.ToLower(base32.StdEncoding.EncodeToString(raw)) + ".onion"}
+	s := &simService{
+		addr:     strings.ToLower(base32.StdEncoding.EncodeToString(raw)) + ".onion",
+		revision: 42,
+		identity: priv,
+	}
+	s.enterPeriod(t, period)
 
+	_, s.descKey = simKey(t)
+	for _, ip := range introIPs {
+		s.intros = append(s.intros, newSimIntro(t, ip))
+	}
+	return s
+}
+
+// enterPeriod derives the service's keys for a time period.
+func (s *simService) enterPeriod(t testing.TB, period int64) {
+	t.Helper()
+	pub := s.identity.Public().(ed25519.PublicKey)
+	id := [32]byte(pub)
 	var err error
 	if s.blinded, err = BlindPublicKey(id, period, defaultTimePeriodLength); err != nil {
 		t.Fatal(err)
@@ -107,18 +124,12 @@ func newSimService(t testing.TB, period int64, introIPs ...string) *simService {
 	if err != nil {
 		t.Fatal(err)
 	}
-	expanded := sha512.Sum512(priv.Seed())
+	expanded := sha512.Sum512(s.identity.Seed())
 	a, err := new(edwards25519.Scalar).SetBytesWithClamping(expanded[:32])
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.blindedPriv = new(edwards25519.Scalar).Multiply(hScalar, a)
-
-	_, s.descKey = simKey(t)
-	for _, ip := range introIPs {
-		s.intros = append(s.intros, newSimIntro(t, ip))
-	}
-	return s
 }
 
 // signBlinded signs with the blinded private key. That is a bare scalar without
@@ -185,14 +196,12 @@ func (s *simService) unsignedDescriptor(t *testing.T, cert simCert) string {
 func (s *simService) outerLayer(t testing.TB, cert simCert, middle string) string {
 	t.Helper()
 	return "hs-descriptor 3\ndescriptor-lifetime 180\ndescriptor-signing-key-cert\n" + simPEM(cert) +
-		fmt.Sprintf("revision-counter %d\nsuperencrypted\n", simRevision) + s.encryptLayer(t, middle, "hsdir-superencrypted-data")
+		fmt.Sprintf("revision-counter %d\nsuperencrypted\n", s.revision) + s.encryptLayer(t, middle, "hsdir-superencrypted-data")
 }
-
-const simRevision = 42
 
 func (s *simService) encryptLayer(t testing.TB, text, purpose string) string {
 	t.Helper()
-	blob, err := encryptDescriptorLayer([]byte(text), s.blinded[:], s.subcred[:], simRevision, purpose)
+	blob, err := encryptDescriptorLayer([]byte(text), s.blinded[:], s.subcred[:], s.revision, purpose)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,6 +291,9 @@ type simNet struct {
 	// introduce returns what becomes of the nth introduction (from 1). If nil,
 	// all are delivered.
 	introduce func(n int) simDelivery
+	// begin returns the service's reply to the nth BEGIN (from 1): RELAY_CONNECTED,
+	// RELAY_END, or 0 for none. If nil, all streams are connected.
+	begin func(n int) uint8
 	// respond, if not nil, is what the service does with each DATA message
 	// instead of echoing it.
 	respond func(p *simPeer, m simMessage)
@@ -335,6 +347,19 @@ func (n *simNet) openCircuits() int {
 		}
 	}
 	return open
+}
+
+// destroyCircuits has a relay end every circuit that the client has not closed.
+func (n *simNet) destroyCircuits() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, p := range n.peers {
+		select {
+		case <-p.done:
+		default:
+			p.toClient <- cell.NewFixedCell(p.id, cell.CmdDestroy)
+		}
+	}
 }
 
 func (n *simNet) BuildCircuit(target *descriptor.RelayInfo) (*BuiltCircuit, error) {
@@ -502,8 +527,15 @@ func (n *simNet) serveRendezvous(p *simPeer) error {
 		case circuit.RelayBegin:
 			n.mu.Lock()
 			n.begins = append(n.begins, m.data)
+			nth := len(n.begins)
 			n.mu.Unlock()
-			p.send(circuit.RelayConnected, m.streamID, nil)
+			reply := uint8(circuit.RelayConnected)
+			if n.begin != nil {
+				reply = n.begin(nth)
+			}
+			if reply != 0 {
+				p.send(reply, m.streamID, nil)
+			}
 		case circuit.RelayData:
 			if n.respond != nil {
 				n.respond(p, m)

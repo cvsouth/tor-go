@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -61,7 +62,7 @@ func TestFetchDescriptorFromHSDirsAllFail(t *testing.T) {
 	}
 	var blindedKey [32]byte
 	cb := &errCircuitBuilder{err: fmt.Errorf("cannot connect")}
-	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, [32]byte{}, cb)
+	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, [32]byte{}, 0, cb)
 	if err == nil {
 		t.Fatal("expected error when all HSDirs fail")
 	}
@@ -72,7 +73,7 @@ func TestFetchDescriptorFromHSDirsNilBuilder(t *testing.T) {
 		{Address: "1.2.3.4", ORPort: 9001},
 	}
 	var blindedKey [32]byte
-	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, [32]byte{}, nil)
+	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, [32]byte{}, 0, nil)
 	if err == nil {
 		t.Fatal("expected error with nil builder")
 	}
@@ -82,7 +83,7 @@ func TestFetchDescriptorFromHSDirsEmptyList(t *testing.T) {
 	var relays []*directory.Relay
 	var blindedKey [32]byte
 	cb := &errCircuitBuilder{err: fmt.Errorf("should not be called")}
-	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, [32]byte{}, cb)
+	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, [32]byte{}, 0, cb)
 	if err == nil {
 		t.Fatal("expected error with empty relay list")
 	}
@@ -155,7 +156,7 @@ func TestFetchDescriptorFromHSDirsTriesAllRelays(t *testing.T) {
 		err:       fmt.Errorf("always fail"),
 		callCount: &callCount,
 	}
-	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, [32]byte{}, cb)
+	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, [32]byte{}, 0, cb)
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -438,6 +439,38 @@ func TestConnectOnionServiceLostRendezvous(t *testing.T) {
 	})
 }
 
+// TestConnectOnionServiceSilentTargets checks that an HSDir and an introduction
+// point that no circuit can be built to do not hold up the others for long.
+func TestConnectOnionServiceSilentTargets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, network, consensus := simulateIntros(t, 3)
+		var hsdirs, intros atomic.Int32
+		network.build = func(addr string) error {
+			targets := &hsdirs
+			if strings.HasPrefix(addr, "10.2.") {
+				targets = &intros
+			}
+			if addr != "" && targets.Add(1) == 1 { // The first of each
+				time.Sleep(time.Minute)
+			}
+			return nil
+		}
+		start := time.Now()
+		conn, err := ConnectOnionService(svc.addr, 80, consensus, network, simLogger)
+		if err != nil {
+			t.Fatalf("ConnectOnionService: %v", err)
+		}
+		_ = conn.Close()
+		if took := time.Since(start); took != 2*targetTimeout {
+			t.Errorf("connected after %v, want %v", took, 2*targetTimeout)
+		}
+		time.Sleep(circuitLinger + time.Second) // until the circuit is closed too
+		if n := network.openCircuits(); n != 0 {
+			t.Errorf("%d circuits left open", n)
+		}
+	})
+}
+
 func TestConnectOnionServiceLimitsAttempts(t *testing.T) {
 	const intros = 20 // the most a descriptor may list
 	svc, network, consensus := simulateIntros(t, intros)
@@ -461,8 +494,13 @@ func TestConnectOnionServiceTimeout(t *testing.T) {
 	tests := map[string]func(n *simNet){
 		"every rendezvous lost": func(n *simNet) { n.introduce = func(int) simDelivery { return simLost } },
 		"every HSDir stalls":    func(n *simNet) { n.hsdir = func(int) string { return simStall } },
-		"circuit builds hang": func(n *simNet) {
-			n.build = func(string) error { time.Sleep(time.Hour); return nil }
+		"rendezvous circuit builds hang": func(n *simNet) {
+			n.build = func(addr string) error {
+				if addr == "" {
+					time.Sleep(time.Hour)
+				}
+				return nil
+			}
 		},
 	}
 	for name, breakNetwork := range tests {
@@ -526,7 +564,7 @@ func TestMeetOnionServiceSkipsUnusable(t *testing.T) {
 			ip := usable
 			alter(&ip)
 			_, network, _ := simulate(t)
-			_, err := meetOnionService(&ConnectResult{IntroPoints: []IntroPoint{ip}}, network, simLogger)
+			_, err := meetOnionService(&ConnectResult{IntroPoints: []IntroPoint{ip}}, maxIntroAttempts, network, simLogger)
 			if err == nil {
 				t.Error("no error")
 			}

@@ -387,12 +387,13 @@ func runSOCKSProxy(pool *circpool.Pool, assigner *circpool.Assigner, cb *circuit
 	socksAddr := "127.0.0.1:9050"
 	fmt.Printf("\nStarting SOCKS5 proxy on %s...\n", socksAddr)
 
+	onions := onion.NewClient(cb, cb.currentConsensus, logger)
 	srv := &socks.Server{
 		Addr:     socksAddr,
 		Logger:   logger,
 		Assigner: assigner,
-		OnionHandler: func(onionAddr string, port uint16) (io.ReadWriteCloser, error) {
-			return onion.ConnectOnionService(onionAddr, port, cb.currentConsensus(), cb, logger)
+		OnionDialer: func(req circpool.Request) (io.ReadWriteCloser, error) {
+			return onions.Connect(req.Host, req.Port, req.Isolation)
 		},
 	}
 
