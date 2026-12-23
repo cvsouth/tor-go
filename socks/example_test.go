@@ -41,6 +41,8 @@ func Example() {
 
 	builder := &circuitBuilder{consensus: consensus}
 	builder.guards.Dir = state
+	// Otherwise a guard that keeps going silent would never count as failing.
+	builder.links.OnSilent = func(relay link.Relay, opened time.Time) { builder.guards.Silent(relay.Identity, opened) }
 	pool := circpool.NewPool(builder, circpool.PoolConfig{})
 	defer pool.Close()
 

@@ -395,8 +395,11 @@ func TestDebugLogIsPrivate(t *testing.T) {
 			}
 		})
 	}
+}
 
-	// Not an ordinary file, so it stays as it is.
+// TestDebugLogToDevice verifies that the client does not change the mode of something
+// that is not an ordinary file.
+func TestDebugLogToDevice(t *testing.T) {
 	before, err := os.Stat(os.DevNull)
 	if err != nil {
 		t.Fatal(err)

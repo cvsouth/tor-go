@@ -11,7 +11,7 @@ type refusal string
 func (r refusal) Error() string { return string(r) }
 
 const (
-	errHTTP     refusal = "this is no HTTP proxy: set the application to use it as a SOCKS5 proxy"
+	errHTTP     refusal = "this is not an HTTP proxy: set the application to use it as a SOCKS5 proxy"
 	errSOCKS4   refusal = "SOCKS4 is not supported: set the application to use SOCKS5"
 	errProtocol refusal = "it is not a valid SOCKS5 request"
 	errNoMethod refusal = "the application offers no supported authentication method"
