@@ -63,6 +63,8 @@ func (r *Relay) applyMicrodescriptor(text string) bool {
 			r.FamilyIDs = strings.Fields(args)
 		case "p":
 			r.ExitPolicy = args
+		case "p6":
+			r.IPv6Policy = args
 		}
 	}
 	return true

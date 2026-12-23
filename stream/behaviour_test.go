@@ -1,6 +1,7 @@
 package stream_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -413,7 +414,7 @@ func TestBeginTimeoutSendsEnd(t *testing.T) {
 	c, fc := openCircuit(t)
 	fc.silent.Store(true)
 	stream.SetBeginTimeout(t, 20*time.Millisecond)
-	if _, err := stream.Begin(c, "slow.example:80"); err == nil || !strings.Contains(err.Error(), "timeout") {
+	if _, err := stream.Begin(c, "slow.example:80"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Begin = %v, want a timeout", err)
 	}
 	id := fc.next(t, circuit.RelayBegin).streamID
@@ -429,6 +430,71 @@ func TestBeginTimeoutSendsEnd(t *testing.T) {
 	fc.send(exit, circuit.RelayConnected, id, nil)
 	fc.silent.Store(false)
 	fc.sync(t, c)
+}
+
+// The context is for the wait only. A stream that is open does not end with it.
+func TestBeginContext(t *testing.T) {
+	c, fc := openCircuit(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	s, err := stream.BeginContext(ctx, c, "example.com:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	fc.send(exit, circuit.RelayData, s.ID, []byte("still open"))
+	fc.send(exit, circuit.RelayEnd, s.ID, []byte{reasonDone})
+	if got, err := io.ReadAll(s); string(got) != "still open" || err != nil {
+		t.Errorf("read %q, %v", got, err)
+	}
+
+	fc.silent.Store(true)
+	for what, ask := range map[string]func() error{
+		"BeginContext":   func() error { _, err := stream.BeginContext(ctx, c, "example.com:80"); return err },
+		"ResolveContext": func() error { _, err := stream.ResolveContext(ctx, c, "example.com"); return err },
+	} {
+		if err := within(t, what, ask); !errors.Is(err, context.Canceled) {
+			t.Errorf("%s = %v, want context.Canceled", what, err)
+		}
+	}
+}
+
+// TestBeginMessage checks what an exit gets, which should be the same as from C Tor.
+func TestBeginMessage(t *testing.T) {
+	only443 := func(port uint16) bool { return port == 443 }
+	for _, tt := range []struct {
+		target string
+		ipv6   func(uint16) bool
+		flags  string
+	}{
+		{"example.com:443", only443, "\x00\x00\x00\x01"},
+		{"example.com:80", only443, ""},
+		{"192.0.2.1:443", only443, ""},
+		{"[2001:db8::1]:443", only443, "\x00\x00\x00\x03"},
+		{"[2001:db8::1]:80", only443, "\x00\x00\x00\x02"},
+		{"example.com:80", nil, "\x00\x00\x00\x01"}, // as most exits have it
+		{"example.com:65616", func(uint16) bool { return true }, ""},
+		{":80", nil, ""}, // an onion service
+		{":443", only443, ""},
+	} {
+		c, fc := openCircuit(t)
+		c.ExitAllowsIPv6 = tt.ipv6
+		if _, err := stream.Begin(c, tt.target); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := string(fc.next(t, circuit.RelayBegin).data), tt.target+"\x00"+tt.flags; got != want {
+			t.Errorf("BEGIN message %q, want %q", got, want)
+		}
+	}
+}
+
+func TestEndErrorNamesReason(t *testing.T) {
+	for reason, want := range map[uint8]string{
+		2: "reason=2 (RESOLVEFAILED)", 14: "reason=14 (NOTDIRECTORY)", 15: "reason=15 (unknown)", 255: "reason=255 (unknown)",
+	} {
+		if got := (&stream.EndError{Reason: reason}).Error(); !strings.HasSuffix(got, want) {
+			t.Errorf("%q does not end with %q", got, want)
+		}
+	}
 }
 
 // The END that refuses a stream also marks it as over. Begin must report the reason

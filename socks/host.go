@@ -28,7 +28,8 @@ var internalPrefixes = []netip.Prefix{
 }
 
 // checkHost returns the host of a request in the form to use from here on, or an
-// error, which does not contain the host, if it must not be sent into Tor.
+// error, which does not contain the host, if it must not be sent into Tor. Names are
+// in lower case, as from C Tor, so that the exit cannot tell applications apart by it.
 //
 // An exit relay reads the host up to a NUL, and may read it up to other characters
 // too. So a .onion name followed by one would not look like a .onion name here, but
@@ -48,7 +49,8 @@ func checkHost(host string) (string, error) {
 	if !hostName.MatchString(host) {
 		return "", errBadHost
 	}
-	name := "." + strings.ToLower(strings.TrimRight(host, "."))
+	host = strings.ToLower(host)
+	name := "." + strings.TrimRight(host, ".")
 	if strings.HasSuffix(name, ".localhost") || strings.HasSuffix(name, ".local") {
 		return "", errInternalHost
 	}

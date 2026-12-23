@@ -99,7 +99,7 @@ type fakeNetwork struct {
 	// connect says what exit number n does with a connection to target: a
 	// RELAY_END reason, 0 to accept it, or one of the constants below.
 	connect func(n int, target string) int
-	// resolve returns the body of exit number n's answer to RESOLVE.
+	// resolve returns the body of exit number n's answer to RESOLVE, nil for none.
 	resolve func(n int, name string) []byte
 	// respond, if not nil, replaces the usual response to "GET\n".
 	respond func(e *fakeExit, streamID uint16)
@@ -116,7 +116,10 @@ const (
 	destroyCircuit = -1
 	sendNonsense   = -2 // answer something that is neither yes nor no
 	noAnswer       = -3
+	answerLate     = -4 // accept it, but only after lateAnswer
 )
+
+const lateAnswer = 12 * time.Second
 
 func newFakeNetwork(connect func(n int, target string) int) *fakeNetwork {
 	return &fakeNetwork{connect: connect, ended: make(chan struct{}, 100)}
@@ -147,6 +150,8 @@ func (n *fakeNetwork) receive(e *fakeExit, cmd uint8, streamID uint16, data []by
 		case destroyCircuit:
 			e.Close()
 		case noAnswer:
+		case answerLate:
+			time.AfterFunc(lateAnswer, func() { e.send(circuit.RelayConnected, streamID, nil) })
 		case sendNonsense:
 			e.send(circuit.RelaySendMe, streamID, nil)
 		default:
@@ -155,7 +160,9 @@ func (n *fakeNetwork) receive(e *fakeExit, cmd uint8, streamID uint16, data []by
 	case circuit.RelayResolve:
 		name := string(data[:bytes.IndexByte(data, 0)])
 		n.begins = append(n.begins, begin{e.number, name})
-		e.send(circuit.RelayResolved, streamID, n.resolve(e.number, name))
+		if answer := n.resolve(e.number, name); answer != nil {
+			e.send(circuit.RelayResolved, streamID, answer)
+		}
 	case circuit.RelayData:
 		n.received = append(n.received, data...)
 		if !bytes.HasSuffix(n.received, []byte("GET\n")) {
@@ -631,6 +638,30 @@ func TestNamesThatDoNotExistMoveNobody(t *testing.T) {
 	slices.Sort(exits)
 	if exits = slices.Compact(exits); len(exits) != 2 { // one without credentials, one for alice
 		t.Errorf("a host that exists was reached through exits %v, want two", exits)
+	}
+}
+
+// TestIPv6AddressNeedsExitThatAllowsIt checks that an exit whose policy refuses IPv6
+// addresses is not asked for one, but still used for names.
+func TestIPv6AddressNeedsExitThatAllowsIt(t *testing.T) {
+	n := newFakeNetwork(acceptAll)
+	built := 0
+	s := &Server{Logger: slog.New(slog.DiscardHandler), GetCirc: func(string) (*circuit.Circuit, error) {
+		circ, _, err := n.Build()
+		built++
+		allowed := built%2 == 0
+		circ.ExitAllowsIPv6 = func(port uint16) bool { return port == 443 && allowed }
+		return circ, err
+	}}
+	for host, want := range map[string]int{"[2001:db8::1]": 2, "a.example": 1, "192.0.2.1": 1} {
+		built = 0
+		target := host + ":443"
+		if _, _, err := s.openStream(context.Background(), circpool.Request{Host: host, Port: 443}, target); err != nil {
+			t.Errorf("%s: %v", host, err)
+		}
+		if exits := n.exits(target); len(exits) != 1 || built != want {
+			t.Errorf("%s: %d exits were asked and %d circuits used, want 1 and %d", host, len(exits), built, want)
+		}
 	}
 }
 

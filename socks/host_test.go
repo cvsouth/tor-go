@@ -20,7 +20,7 @@ func TestCheckHost(t *testing.T) {
 		err  error
 	}{
 		{"example.com", "example.com", nil},
-		{"EXAMPLE.com.", "EXAMPLE.com.", nil},
+		{"EXAMPLE.com.", "example.com.", nil},
 		{"my_host-1.3com.example", "my_host-1.3com.example", nil},
 		{"1.2.3.4.example", "1.2.3.4.example", nil},
 		{"xn--bcher-kva.example", "xn--bcher-kva.example", nil},
@@ -28,7 +28,7 @@ func TestCheckHost(t *testing.T) {
 		{"local.example", "local.example", nil},
 		{"notlocal", "notlocal", nil},
 		{"name.onion", "name.onion", nil},
-		{"www.Name.Onion.", "www.Name.Onion.", nil},
+		{"www.Name.Onion.", "www.name.onion.", nil},
 
 		// The terminator of a C string
 		{"example.com\x00", "example.com", nil},

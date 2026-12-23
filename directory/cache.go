@@ -42,8 +42,8 @@ type cachedConsensus struct {
 
 // microdescriptorCacheVersion must change when cachedRelay gains a field that
 // has to be read from the microdescriptor again. Version 2 added the families
-// and the exit policy; the format before it had no version.
-const microdescriptorCacheVersion = 2
+// and the exit policy, version 3 the policy for IPv6; the first format had no version.
+const microdescriptorCacheVersion = 3
 
 // cachedMicrodescriptors is the on-disk format for cached microdescriptor data.
 type cachedMicrodescriptors struct {
@@ -60,6 +60,7 @@ type cachedRelay struct {
 	Family       []string `json:"family,omitempty"`
 	FamilyIDs    []string `json:"family_ids,omitempty"`
 	ExitPolicy   string   `json:"exit_policy"`
+	IPv6Policy   string   `json:"ipv6_policy,omitempty"`
 }
 
 // LoadConsensus attempts to load a cached consensus. Returns the consensus text
@@ -184,6 +185,7 @@ func applyCached(relays []Relay, cached map[string]cachedRelay) int {
 		relays[i].Family = cr.Family
 		relays[i].FamilyIDs = cr.FamilyIDs
 		relays[i].ExitPolicy = cr.ExitPolicy
+		relays[i].IPv6Policy = cr.IPv6Policy
 		count++
 	}
 	return count
@@ -225,6 +227,7 @@ func relaysToCache(relays []Relay) map[string]cachedRelay {
 			Family:       r.Family,
 			FamilyIDs:    r.FamilyIDs,
 			ExitPolicy:   r.ExitPolicy,
+			IPv6Policy:   r.IPv6Policy,
 		}
 	}
 	return cached

@@ -384,6 +384,29 @@ func TestClientSilentCircuit(t *testing.T) {
 	})
 }
 
+// TestClientSlowService checks how long the client waits for a service that is slow to
+// answer: on the first circuit until there is still time for another, then to the end.
+func TestClientSlowService(t *testing.T) {
+	testClient(t, 3, func(c *clientTest) {
+		var took []time.Duration
+		start := time.Now()
+		c.network.begin = func(int) uint8 {
+			c.network.mu.Lock()
+			defer c.network.mu.Unlock()
+			took = append(took, time.Since(start))
+			return 0
+		}
+		if _, err := c.Connect(c.svc.addr, 80, ""); err == nil {
+			t.Error("connected although the service did not answer")
+		}
+		c.network.mu.Lock()
+		defer c.network.mu.Unlock()
+		if len(took) != 2 || took[0] != 0 || took[1] != beginTimeout || time.Since(start) != connectTimeout {
+			t.Errorf("asked after %v, gave up after %v; want %v and %v", took, time.Since(start), []time.Duration{0, beginTimeout}, connectTimeout)
+		}
+	})
+}
+
 // TestClientGivesUp checks that a connection whose time is up while it waits for the
 // service's answer does not start anything new, and leaves the circuit to others.
 func TestClientGivesUp(t *testing.T) {
