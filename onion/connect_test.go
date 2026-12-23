@@ -389,6 +389,7 @@ func TestConnectOnionServiceRetry(t *testing.T) {
 					t.Errorf("%d circuits left open, want only the connection's", n)
 				}
 				_ = conn.Close()
+				time.Sleep(circuitLinger) // until the circuit is closed too
 			})
 		})
 	}
