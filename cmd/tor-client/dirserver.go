@@ -199,7 +199,7 @@ func fetchDocuments(
 		if data.consensusText, err = directory.FetchNewerConsensus(circ, held); err != nil {
 			return fmt.Errorf("fetch consensus: %w", err)
 		}
-		fmt.Printf("  Fetched consensus from directory %s (%d bytes)\n", server.name, len(data.consensusText))
+		fmt.Printf("  Fetched consensus from directory %s (%d bytes in full)\n", server.name, len(data.consensusText))
 		needCerts = verify(data.consensusText, data.keyCerts) != nil
 		if needCerts && !server.oneRequest {
 			needCerts = false

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"regexp"
 	"runtime"
 	"slices"
@@ -133,6 +134,7 @@ func TestApplyConsensusDiff(t *testing.T) {
 		{"empty command", replaceSignature + "\n1d\n", ""},
 		{"no dot", replaceSignature + "1a\nx\n", ""},
 		{"no new lines", replaceSignature + "1a\n.\n", ""},
+		{"no new lines before another command", replaceSignature + "2a\n.\n1c\nx\n.\n", ""},
 		{"nothing after a command", replaceSignature + "1a\n", ""},
 		{"no line break at the end", replaceSignature + "1d", ""},
 		{"no line break after the dot", replaceSignature + "1a\nx\n.", ""},
@@ -142,6 +144,11 @@ func TestApplyConsensusDiff(t *testing.T) {
 			model, ok := modelEdScript(base+"\n\n", tc.commands)
 			if ok != (tc.want != "") || model != tc.want {
 				t.Fatalf("the test's own model returns %q, %t; want %q", model, ok, tc.want)
+			}
+			// A directory can make the hash of the result match, so the commands have to be
+			// refused on their own.
+			if got, err := applyEdScript(base+"\n\n", tc.commands); got != tc.want || (err == nil) != ok {
+				t.Errorf("the commands give %q, %v; want %q", got, err, tc.want)
 			}
 			got, err := applyConsensusDiff(base, makeDiff(base, tc.want, tc.commands))
 			if got != tc.want || (err == nil) != (tc.want != "") || err != nil && !errors.Is(err, ErrBadDiff) {
@@ -187,6 +194,23 @@ func TestApplyConsensusDiffSize(t *testing.T) {
 		if (err == nil) != ok || ok && got != want {
 			t.Errorf("%d bytes more: got %d bytes, %v", size, len(got), err)
 		}
+	}
+}
+
+// TestApplyConsensusDiffFromTor applies a diff made by a C Tor 0.4.9.18 authority of a
+// test network. The result has to be what the same authority sent as a whole.
+func TestApplyConsensusDiffFromTor(t *testing.T) {
+	text := make(map[string]string)
+	for _, name := range []string{"base", "diff", "full"} {
+		data, err := os.ReadFile("testdata/consdiff-" + name + ".txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		text[name] = string(data)
+	}
+	signed, _ := signedContent(text["base"])
+	if got, err := applyConsensusDiff(signed, text["diff"]); got != text["full"] || err != nil {
+		t.Errorf("got %d bytes, %v; want %d bytes", len(got), err, len(text["full"]))
 	}
 }
 
@@ -274,11 +298,15 @@ func FuzzApplyConsensusDiff(f *testing.F) {
 			checkResultHash(t, got, commands)
 		}
 
-		// With the right hashes, the result is that of the model.
+		// The commands alone, and with the right hashes, give the result of the model.
 		want, ok := modelEdScript(signed+"\n\n", commands)
-		got, err := applyConsensusDiff(signed, makeDiff(signed, want, commands))
+		got, err := applyEdScript(signed+"\n\n", commands)
 		if ok != (err == nil) || got != want {
 			t.Fatalf("got %q, %v; want %q, %t", got, err, want, ok)
+		}
+		got, err = applyConsensusDiff(signed, makeDiff(signed, want, commands))
+		if ok != (err == nil) || got != want {
+			t.Fatalf("with hashes: got %q, %v; want %q, %t", got, err, want, ok)
 		}
 		if ok {
 			checkResultHash(t, got, makeDiff(signed, want, commands))
