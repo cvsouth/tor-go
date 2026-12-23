@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -45,10 +46,13 @@ func main() {
 
 	fmt.Println("\nStarting circuit pool...")
 	cb := &circuitBuilder{consensus: consensus, logger: logger}
+	go refreshConsensus(context.Background(), cb, func() (*directory.Consensus, error) {
+		return fetchConsensus(cache, logger)
+	})
 	pool := circpool.NewPool(&poolBuilder{cb: cb}, circpool.PoolConfig{Size: 3})
 	assigner := circpool.NewAssigner(pool)
 
-	runSOCKSProxy(consensus, pool, assigner, cb, logger)
+	runSOCKSProxy(pool, assigner, cb, logger)
 }
 
 // setupLogging logs to stdout and, if debugLog is not empty, in more detail to
@@ -80,10 +84,20 @@ type bootstrapData struct {
 func bootstrap(cache *directory.Cache, logger *slog.Logger) (*directory.Consensus, error) {
 	consensus := consensusFromCache(cache, logger)
 	if consensus == nil {
-		var err error
-		if consensus, err = fetchFromAuthorities(bootstrapFromAuthority, cache, logger); err != nil {
-			return nil, err
-		}
+		return fetchConsensus(cache, logger)
+	}
+	if err := populateMicrodescriptors(consensus, cache, logger); err != nil {
+		return nil, err
+	}
+	return consensus, nil
+}
+
+// fetchConsensus fetches a consensus from the directory authorities, and those
+// of its microdescriptors that are not in the cache.
+func fetchConsensus(cache *directory.Cache, logger *slog.Logger) (*directory.Consensus, error) {
+	consensus, err := fetchFromAuthorities(bootstrapFromAuthority, cache, logger)
+	if err != nil {
+		return nil, err
 	}
 	if err := populateMicrodescriptors(consensus, cache, logger); err != nil {
 		return nil, err
@@ -321,7 +335,7 @@ func countNtorKeys(relays []directory.Relay) int {
 	return count
 }
 
-func runSOCKSProxy(consensus *directory.Consensus, pool *circpool.Pool, assigner *circpool.Assigner, cb *circuitBuilder, logger *slog.Logger) {
+func runSOCKSProxy(pool *circpool.Pool, assigner *circpool.Assigner, cb *circuitBuilder, logger *slog.Logger) {
 	socksAddr := "127.0.0.1:9050"
 	fmt.Printf("\nStarting SOCKS5 proxy on %s...\n", socksAddr)
 
@@ -332,7 +346,7 @@ func runSOCKSProxy(consensus *directory.Consensus, pool *circpool.Pool, assigner
 			return assigner.AssignCircuit(target)
 		},
 		OnionHandler: func(onionAddr string, port uint16) (io.ReadWriteCloser, error) {
-			return onion.ConnectOnionService(onionAddr, port, consensus, cb, logger)
+			return onion.ConnectOnionService(onionAddr, port, cb.currentConsensus(), cb, logger)
 		},
 	}
 
@@ -380,11 +394,27 @@ func (pb *poolBuilder) Build() (*circuit.Circuit, io.Closer, error) {
 // circuitBuilder implements onion.CircuitBuilder. It leaves starting the read
 // loop to the caller, as that interface requires.
 type circuitBuilder struct {
-	consensus *directory.Consensus
-	logger    *slog.Logger
+	consensusMu sync.RWMutex
+	consensus   *directory.Consensus // replaced by refreshConsensus, so read it with currentConsensus
+	logger      *slog.Logger
+}
+
+func (cb *circuitBuilder) currentConsensus() *directory.Consensus {
+	cb.consensusMu.RLock()
+	defer cb.consensusMu.RUnlock()
+	return cb.consensus
+}
+
+func (cb *circuitBuilder) setConsensus(consensus *directory.Consensus) {
+	cb.consensusMu.Lock()
+	defer cb.consensusMu.Unlock()
+	cb.consensus = consensus
 }
 
 func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
+	if validUntil := cb.currentConsensus().ValidUntil; time.Since(validUntil) > maxConsensusExpired {
+		return nil, fmt.Errorf("not building circuits from a consensus that expired at %s", validUntil.Format(time.RFC3339))
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		built, err := cb.tryBuildCircuit(target)
 		if err != nil {
@@ -397,7 +427,7 @@ func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.Bui
 }
 
 func (cb *circuitBuilder) tryBuildCircuit(target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
-	path, err := selectPath(cb.consensus, target)
+	path, err := selectPath(cb.currentConsensus(), target)
 	if err != nil {
 		return nil, fmt.Errorf("select path: %w", err)
 	}
