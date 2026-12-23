@@ -57,7 +57,7 @@ func TestFetchDescriptorFromHSDirsAllFail(t *testing.T) {
 	}
 	var blindedKey [32]byte
 	cb := &errCircuitBuilder{err: fmt.Errorf("cannot connect")}
-	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, cb)
+	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, [32]byte{}, cb)
 	if err == nil {
 		t.Fatal("expected error when all HSDirs fail")
 	}
@@ -68,7 +68,7 @@ func TestFetchDescriptorFromHSDirsNilBuilder(t *testing.T) {
 		{Address: "1.2.3.4", ORPort: 9001},
 	}
 	var blindedKey [32]byte
-	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, nil)
+	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, [32]byte{}, nil)
 	if err == nil {
 		t.Fatal("expected error with nil builder")
 	}
@@ -78,7 +78,7 @@ func TestFetchDescriptorFromHSDirsEmptyList(t *testing.T) {
 	var relays []*directory.Relay
 	var blindedKey [32]byte
 	cb := &errCircuitBuilder{err: fmt.Errorf("should not be called")}
-	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, cb)
+	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, [32]byte{}, cb)
 	if err == nil {
 		t.Fatal("expected error with empty relay list")
 	}
@@ -151,7 +151,7 @@ func TestFetchDescriptorFromHSDirsTriesAllRelays(t *testing.T) {
 		err:       fmt.Errorf("always fail"),
 		callCount: &callCount,
 	}
-	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, cb)
+	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, [32]byte{}, cb)
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -224,4 +224,117 @@ type countingCircuitBuilder struct {
 func (c *countingCircuitBuilder) BuildCircuit(_ *descriptor.RelayInfo) (*BuiltCircuit, error) {
 	*c.callCount++
 	return nil, c.err
+}
+
+// simulate returns a service with one introduction point at 10.2.0.1, the
+// network it is on, and that network's consensus.
+func simulate(t *testing.T) (*simService, *simNet, *directory.Consensus) {
+	t.Helper()
+	consensus := simConsensus(12)
+	svc := newSimService(t, TimePeriodFromConsensus(consensus), "10.2.0.1")
+	return svc, &simNet{t: t, svc: svc}, consensus
+}
+
+// forgeDescriptor returns the descriptor that an attacker who knows only the
+// service's address would serve: encrypted correctly, listing the attacker's own
+// introduction point at 10.6.6.6, and signed with keys of the attacker's.
+func forgeDescriptor(t *testing.T, svc *simService) string {
+	t.Helper()
+	forger := newSimService(t, 1, "10.6.6.6")
+	forger.blinded, forger.subcred = svc.blinded, svc.subcred
+	return forger.descriptor(t)
+}
+
+func TestConnectOnionService(t *testing.T) {
+	svc, network, consensus := simulate(t)
+	conn, err := ConnectOnionService(svc.addr, 80, consensus, network, simLogger)
+	if err != nil {
+		t.Fatalf("ConnectOnionService: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.Write([]byte("hello")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "hello" {
+		t.Fatalf("read %q, %v; want the service's echo", buf, err)
+	}
+}
+
+// TestConnectOnionServiceForgedDescriptor checks that HSDirs cannot impersonate
+// a service: a client that is only offered forgeries must not go near the
+// introduction point they name.
+func TestConnectOnionServiceForgedDescriptor(t *testing.T) {
+	svc, network, consensus := simulate(t)
+	forged := forgeDescriptor(t, svc)
+	network.hsdir = func(int) string { return forged }
+
+	conn, err := ConnectOnionService(svc.addr, 80, consensus, network, simLogger)
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("connected to a forged service")
+	}
+	if !strings.Contains(err.Error(), "not signed by the blinded key") {
+		t.Errorf("unexpected error: %v", err)
+	}
+	if n := network.builtTo("10.6.6.6"); n != 0 {
+		t.Errorf("built %d circuits to the forger's introduction point", n)
+	}
+	if network.hsdirs != hsdirNReplicas*hsdirSpreadFetch {
+		t.Errorf("asked %d HSDirs, want %d", network.hsdirs, hsdirNReplicas*hsdirSpreadFetch)
+	}
+}
+
+// TestResolveOnionServiceBadHSDir checks that a bad reply from one HSDir leads
+// to asking the next one.
+func TestResolveOnionServiceBadHSDir(t *testing.T) {
+	for name, reply := range map[string]func(*testing.T, *simService) string{
+		"not found": func(*testing.T, *simService) string { return "" },
+		"garbage":   func(*testing.T, *simService) string { return "hs-descriptor 3\nsignature AAAA\n" },
+		"forged":    forgeDescriptor,
+		"no introduction points": func(t *testing.T, svc *simService) string {
+			empty := *svc
+			empty.intros = nil
+			return empty.descriptor(t)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc, network, consensus := simulate(t)
+			bad, good := reply(t, svc), svc.descriptor(t)
+			network.hsdir = func(n int) string {
+				if n < 3 {
+					return bad
+				}
+				return good
+			}
+			result, err := ResolveOnionService(svc.addr, consensus, network)
+			if err != nil {
+				t.Fatalf("ResolveOnionService: %v", err)
+			}
+			if len(result.IntroPoints) != 1 || [32]byte(svc.intros[0].authKey) != result.IntroPoints[0].AuthKey {
+				t.Errorf("wrong introduction points: %+v", result.IntroPoints)
+			}
+			if network.hsdirs != 3 {
+				t.Errorf("asked %d HSDirs, want 3", network.hsdirs)
+			}
+		})
+	}
+}
+
+func TestResolveOnionServiceRandomHSDir(t *testing.T) {
+	svc, _, consensus := simulate(t)
+	desc := svc.descriptor(t)
+	first := make(map[string]bool)
+	// Six HSDirs are responsible, so 40 lookups all but certainly differ.
+	for range 40 {
+		network := &simNet{t: t, svc: svc, hsdir: func(int) string { return desc }}
+		if _, err := ResolveOnionService(svc.addr, consensus, network); err != nil {
+			t.Fatalf("ResolveOnionService: %v", err)
+		}
+		first[network.built[0]] = true
+	}
+	if len(first) < 2 {
+		t.Errorf("every lookup asked the same HSDir first: %v", first)
+	}
 }
