@@ -2,6 +2,7 @@
 package circpool
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
@@ -22,8 +23,15 @@ type CircuitBuilder interface {
 // PoolConfig configures the circuit pool.
 type PoolConfig struct {
 	Size       int           // Number of ready circuits to maintain (default 3)
-	MaxAge     time.Duration // Max circuit lifetime (default 10 minutes)
+	MaxAge     time.Duration // Max time a circuit waits in the pool, or is given new streams by an Assigner (default 10 minutes)
 	GetTimeout time.Duration // Max time to wait for a circuit (default 30s)
+
+	// MaxExtra limits the circuits an Assigner uses on top of Size (default 64).
+	// Those are the circuits of isolated streams, and circuits that take no new
+	// streams any more but still have some.
+	MaxExtra int
+
+	Logger *slog.Logger // default slog.Default()
 }
 
 func (c *PoolConfig) defaults() {
@@ -35,6 +43,12 @@ func (c *PoolConfig) defaults() {
 	}
 	if c.GetTimeout <= 0 {
 		c.GetTimeout = 30 * time.Second
+	}
+	if c.MaxExtra <= 0 {
+		c.MaxExtra = 64
+	}
+	if c.Logger == nil {
+		c.Logger = slog.Default()
 	}
 }
 
@@ -94,11 +108,18 @@ type Pool struct {
 	cond         *sync.Cond
 	ready        []*poolEntry
 	inUse        map[*circuit.Circuit]*poolEntry
+	extra        map[*circuit.Circuit]*poolEntry // checked out, but not counted towards Size
+	extraWaiting int                             // calls waiting for an extra circuit
+	buildErr     error                           // why the last build failed, nil if it did not
 	closed       bool
 	fillerSignal chan struct{}
 	done         chan struct{}
 	closeOnce    sync.Once
 	wg           sync.WaitGroup
+
+	// Only used by the filler.
+	warnedAt time.Time // when a failed build was last logged as a warning
+	warned   bool      // whether that was after the last successful build
 }
 
 // NewPool creates and starts a circuit pool. A background goroutine fills
@@ -110,6 +131,7 @@ func NewPool(builder CircuitBuilder, config PoolConfig) *Pool {
 		config:       config,
 		ready:        make([]*poolEntry, 0, config.Size),
 		inUse:        make(map[*circuit.Circuit]*poolEntry),
+		extra:        make(map[*circuit.Circuit]*poolEntry),
 		fillerSignal: make(chan struct{}, 1),
 		done:         make(chan struct{}),
 	}
@@ -126,13 +148,19 @@ func NewPool(builder CircuitBuilder, config PoolConfig) *Pool {
 // Get returns an available circuit, blocking up to GetTimeout if none are
 // ready. Returns an error if the pool is closed or the timeout expires.
 func (p *Pool) Get() (*circuit.Circuit, error) {
-	return p.getBefore(time.Now().Add(p.config.GetTimeout))
+	return p.getBefore(time.Now().Add(p.config.GetTimeout), false)
 }
 
-// getBefore is Get with an explicit deadline.
-func (p *Pool) getBefore(deadline time.Time) (*circuit.Circuit, error) {
+// getBefore is Get with an explicit deadline. An extra circuit does not count
+// towards Size: the pool builds one more to take its place.
+func (p *Pool) getBefore(deadline time.Time, extra bool) (*circuit.Circuit, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	if extra {
+		p.extraWaiting++
+		defer func() { p.extraWaiting-- }()
+	}
 
 	for {
 		// Try to pop a healthy circuit from the ready slice.
@@ -142,7 +170,12 @@ func (p *Pool) getBefore(deadline time.Time) (*circuit.Circuit, error) {
 			p.ready = p.ready[:last]
 
 			if entry.isHealthy(p.config.MaxAge) {
-				p.inUse[entry.circ] = entry
+				if extra {
+					p.extra[entry.circ] = entry
+					p.signalFiller()
+				} else {
+					p.inUse[entry.circ] = entry
+				}
 				return entry.circ, nil
 			}
 
@@ -159,7 +192,11 @@ func (p *Pool) getBefore(deadline time.Time) (*circuit.Circuit, error) {
 
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return nil, fmt.Errorf("timeout waiting for circuit")
+			return nil, timeoutError(p.buildErr)
+		}
+
+		if extra {
+			p.signalFiller() // the pool may be up to Size and still have none ready
 		}
 
 		// Wait with timeout using a timer that broadcasts on expiry.
@@ -169,6 +206,22 @@ func (p *Pool) getBefore(deadline time.Time) (*circuit.Circuit, error) {
 		p.cond.Wait()
 		timer.Stop()
 	}
+}
+
+// timeoutError returns the error for a call that waited for a circuit in vain.
+// buildErr is the reason for the last failed build, if any.
+func timeoutError(buildErr error) error {
+	if buildErr != nil {
+		return fmt.Errorf("timeout waiting for circuit, last build failed: %w", buildErr)
+	}
+	return fmt.Errorf("timeout waiting for circuit")
+}
+
+// lastBuildError returns why the last build failed, or nil if it succeeded.
+func (p *Pool) lastBuildError() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.buildErr
 }
 
 // Return gives a circuit back to the pool. If the circuit is still healthy
@@ -194,12 +247,28 @@ func (p *Pool) Return(circ *circuit.Circuit) {
 	}
 }
 
+// detach stops counting a checked-out circuit towards Size, so that the filler
+// builds a replacement while the circuit is still in use.
+func (p *Pool) detach(circ *circuit.Circuit) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if entry, ok := p.inUse[circ]; ok {
+		delete(p.inUse, circ)
+		p.extra[circ] = entry
+		p.signalFiller()
+	}
+}
+
 // discard destroys a checked-out circuit, whatever its state, and has the
-// filler build a replacement.
+// filler build a replacement if needed.
 func (p *Pool) discard(circ *circuit.Circuit) {
 	p.mu.Lock()
 	entry, ok := p.inUse[circ]
+	if !ok {
+		entry, ok = p.extra[circ]
+	}
 	delete(p.inUse, circ)
+	delete(p.extra, circ)
 	p.mu.Unlock()
 
 	if ok {
@@ -217,15 +286,17 @@ func (p *Pool) Close() {
 		close(p.done)
 		p.wg.Wait()
 
-		// Take all circuits, ready and in use. We keep the map allocated to
+		// Take all circuits, ready and in use. We keep the maps allocated to
 		// avoid races with concurrent Return calls after Close.
 		p.mu.Lock()
 		p.closed = true
 		entries := p.ready
 		p.ready = nil
-		for circ, entry := range p.inUse {
-			entries = append(entries, entry)
-			delete(p.inUse, circ)
+		for _, m := range []map[*circuit.Circuit]*poolEntry{p.inUse, p.extra} {
+			for circ, entry := range m {
+				entries = append(entries, entry)
+				delete(m, circ)
+			}
 		}
 		p.cond.Broadcast()
 		p.mu.Unlock()
@@ -292,7 +363,7 @@ func (p *Pool) fillOnce(retryInterval time.Duration) {
 
 		// Calculate need under the mutex.
 		p.mu.Lock()
-		need := p.config.Size - len(p.ready) - len(p.inUse)
+		need := max(p.config.Size-len(p.inUse), p.extraWaiting) - len(p.ready)
 		p.mu.Unlock()
 
 		if need <= 0 {
@@ -301,8 +372,8 @@ func (p *Pool) fillOnce(retryInterval time.Duration) {
 
 		// Build one circuit at a time (keeps the loop responsive to shutdown).
 		circ, closer, err := p.builder.Build()
+		p.noteBuild(err)
 		if err != nil {
-			slog.Debug("pool: build failed", "err", err)
 			select {
 			case <-p.done:
 				return
@@ -327,6 +398,32 @@ func (p *Pool) fillOnce(retryInterval time.Duration) {
 		p.cond.Signal()
 		p.mu.Unlock()
 	}
+}
+
+// buildWarnInterval is how often a failed build is logged as a warning. Without a
+// network every build fails, and they are retried all the time.
+const buildWarnInterval = time.Minute
+
+// noteBuild records and logs the outcome of a build.
+func (p *Pool) noteBuild(err error) {
+	p.mu.Lock()
+	p.buildErr = err
+	p.mu.Unlock()
+
+	if err == nil {
+		if p.warned {
+			p.warned = false
+			p.config.Logger.Info("pool: circuits can be built again")
+		}
+		return
+	}
+	level := slog.LevelDebug
+	if time.Since(p.warnedAt) >= buildWarnInterval {
+		level = slog.LevelWarn
+		p.warnedAt = time.Now()
+		p.warned = true
+	}
+	p.config.Logger.Log(context.Background(), level, "pool: build failed", "err", err)
 }
 
 // evictExpired removes and destroys expired circuits from the ready slice.
