@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"slices"
 	"sync"
 	"time"
@@ -36,6 +37,8 @@ type Client struct {
 	logger    *slog.Logger
 	reuse     time.Duration // circuitReuse, or 0 to give each stream a circuit of its own
 	slots     chan struct{} // Holds a value for each service that is being connected to
+	ctx       context.Context
+	cancel    context.CancelFunc // Called by Close, with mu held
 
 	mu       sync.Mutex
 	services map[serviceKey]*service
@@ -64,10 +67,10 @@ type sharedCircuit struct {
 	err     error
 
 	// Guarded by Client.mu.
-	streams int         // Those open and those waiting for the circuit
-	linger  bool        // The service may not have got all data of a stream yet
-	closing bool        // settle has closed it, or left that to lingering
-	expiry  *time.Timer // Calls settle again; nil until the circuit first had no streams
+	streams     int         // Those open and those waiting for the circuit
+	lingerUntil time.Time   // Until then, the service may not have got all data of a stream
+	closing     bool        // settle has closed it, or left that to lingering
+	expiry      *time.Timer // Calls settle again; nil until the circuit first had no streams
 }
 
 // NewClient returns a Client that builds its circuits with builder. It calls
@@ -76,7 +79,10 @@ func NewClient(builder CircuitBuilder, consensus func() *directory.Consensus, lo
 	if logger == nil {
 		logger = slog.Default()
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Client{
+		ctx:       ctx,
+		cancel:    cancel,
 		builder:   builder,
 		consensus: consensus,
 		logger:    logger,
@@ -86,16 +92,45 @@ func NewClient(builder CircuitBuilder, consensus func() *directory.Consensus, lo
 	}
 }
 
+// errClientClosed is what Connect returns after Close.
+var errClientClosed = fmt.Errorf("onion client is closed: %w", net.ErrClosed)
+
+// Close closes the circuits that no stream uses, and ends all calls of Connect with
+// an error that wraps net.ErrClosed. It does not wait.
+//
+// Streams that are open go on, and it is up to the caller to close them. A circuit is
+// closed with its last stream. But a circuit on which the caller closed a stream less
+// than 2 minutes ago stays open for another 2 minutes, because the service may not have
+// received all of an upload yet. If the program ends sooner, that can be lost.
+func (c *Client) Close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cancel()
+	for _, s := range c.services {
+		if s.circuit != nil {
+			c.settle(s.circuit)
+		}
+	}
+}
+
 // Connect opens a stream to a port of an onion service. Streams to the same
 // service share a circuit if they have the same isolation token. Those with
 // different tokens share nothing that would let the service link them.
 func (c *Client) Connect(address string, port uint16, isolation string) (io.ReadWriteCloser, error) {
+	conn, err := c.connectStream(address, port, isolation)
+	if err != nil && c.ctx.Err() != nil {
+		return nil, errClientClosed
+	}
+	return conn, err
+}
+
+func (c *Client) connectStream(address string, port uint16, isolation string) (io.ReadWriteCloser, error) {
 	pubkey, err := DecodeOnion(address)
 	if err != nil {
 		return nil, fmt.Errorf("decode .onion address: %w", err)
 	}
 	key := serviceKey{pubkey, isolation}
-	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
+	ctx, cancel := context.WithTimeout(c.ctx, connectTimeout)
 	defer cancel()
 
 	for retried := false; ; retried = true {
@@ -130,6 +165,10 @@ func (c *Client) Connect(address string, port uint16, isolation string) (io.Read
 // same new one.
 func (c *Client) circuit(ctx context.Context, key serviceKey) (*sharedCircuit, error) {
 	c.mu.Lock()
+	if c.ctx.Err() != nil {
+		c.mu.Unlock()
+		return nil, errClientClosed
+	}
 	s := c.services[key]
 	if s == nil {
 		s = &service{}
@@ -185,7 +224,9 @@ func (c *Client) release(circ *sharedCircuit, linger bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	circ.streams--
-	circ.linger = circ.linger || linger
+	if linger {
+		circ.lingerUntil = time.Now().Add(circuitLinger)
+	}
 	c.settle(circ)
 	c.forgetUnused()
 }
@@ -207,7 +248,7 @@ func (c *Client) settle(circ *sharedCircuit) {
 		return
 	}
 	if s := circ.service; s.circuit == circ {
-		if wait := time.Until(s.lastUse.Add(c.reuse)); wait > 0 {
+		if wait := time.Until(s.lastUse.Add(c.reuse)); wait > 0 && c.ctx.Err() == nil {
 			if circ.expiry != nil {
 				circ.expiry.Reset(wait)
 				return
@@ -226,7 +267,7 @@ func (c *Client) settle(circ *sharedCircuit) {
 	if circ.expiry != nil {
 		circ.expiry.Stop()
 	}
-	if circ.linger {
+	if time.Now().Before(circ.lingerUntil) {
 		lingering.add(circ.built)
 	} else {
 		go func() { _ = circ.built.LinkCloser.Close() }() // May block
@@ -263,7 +304,14 @@ func (c *Client) forgetUnused() {
 func (c *Client) rendezvous(pubkey [32]byte, known *ConnectResult) (*BuiltCircuit, *ConnectResult, error) {
 	ctx, giveUp := context.WithCancel(context.Background())
 	timer := time.AfterFunc(connectTimeout, giveUp)
+	// Not a child of c.ctx: once this has succeeded, ctx must not end, or the circuit
+	// would be closed under its streams.
+	detach := context.AfterFunc(c.ctx, giveUp)
 	built, desc, err := c.tryRendezvous(ctx, pubkey, known)
+	if !detach() {
+		timer.Stop()
+		return nil, nil, errClientClosed
+	}
 	if timer.Stop() {
 		return built, desc, err
 	}
