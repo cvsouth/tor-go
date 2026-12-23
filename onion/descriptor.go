@@ -131,9 +131,7 @@ func parseSignedDescriptor(text string) (*DescriptorOuter, error) {
 			}
 			if inSuperencrypted {
 				before := strings.TrimSpace(strings.TrimSuffix(line, "-----END MESSAGE-----"))
-				if before != "" {
-					superencryptedLines = append(superencryptedLines, before)
-				}
+				superencryptedLines = append(superencryptedLines, before)
 			}
 			inSuperencrypted = false
 			blob := strings.Join(superencryptedLines, "")
