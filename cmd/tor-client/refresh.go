@@ -25,14 +25,24 @@ const (
 // that is ready for use, with its microdescriptors. While fetch fails, the
 // builder keeps the consensus it has. If a few microdescriptors are missing from
 // the one in use, it asks for them again with fetchMissing.
+//
+// While there is no network connection, as reported by online, it calls fetch only once
+// every maxRefreshRetry, in case online is wrong. That way the wait after a failed
+// attempt does not grow, and the client gets a new consensus soon after the network is
+// back. The attempts that can reach a directory are as far apart as without an outage.
 func refreshConsensus(
 	ctx context.Context, cb *circuitBuilder,
 	fetch func() (*directory.Consensus, error), fetchMissing func(*directory.Consensus),
+	online func() bool,
 ) {
 	next := refreshTime(cb.currentConsensus())
 	completeConsensus(ctx, cb, next, fetchMissing)
 	var retry time.Duration
 	for waitUntil(ctx, next) {
+		connected := waitForChange(ctx, maxRefreshRetry, online)
+		if ctx.Err() != nil {
+			return
+		}
 		current := cb.currentConsensus()
 		if timeOfDay().Before(next) { // The clock was set back, so next is too late
 			next = refreshTime(current)
@@ -41,6 +51,11 @@ func refreshConsensus(
 		consensus, err := fetch()
 		if err == nil && !consensus.ValidAfter.After(current.ValidAfter) {
 			err = errors.New("there is no newer consensus")
+		}
+		if err != nil && !connected {
+			next = timeOfDay().Add(minRefreshRetry)
+			cb.logger.Warn("cannot refresh the consensus without a network connection", "current_valid_until", current.ValidUntil)
+			continue
 		}
 		if err != nil {
 			retry = refreshRetry(retry)

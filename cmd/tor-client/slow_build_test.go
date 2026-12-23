@@ -151,18 +151,18 @@ func TestFailedAttemptsAreLimited(t *testing.T) {
 	cb := relay.circuitBuilder()
 	cb.slowAttempt = 200 * time.Millisecond
 	failures := make(failureLog, 100)
-	cb.logger = slog.New(slog.NewTextHandler(failures, nil))
+	cb.logger = slog.New(slog.NewTextHandler(failures, &slog.HandlerOptions{Level: slog.LevelDebug})) // repeated ones are no warnings
 	relay.onCell = func(_ int32, c cell.Cell) bool {
 		if c.Command() != cell.CmdRelayEarly {
 			return false
 		}
-		// This attempt gets no answer, and all others fail for want of relays.
+		// This attempt gets no answer, and all others fail for want of exits.
 		live := *cb.currentConsensus()
-		live.Relays = []directory.Relay{}
+		live.Relays = live.Relays[:1]
 		cb.setConsensus(&live)
 		return true
 	}
-	go func() { _, _, _ = cb.buildOrdinaryCircuit(buildAttempts, pathselect.SelectExit) }()
+	go func() { _, _, _ = cb.buildOrdinaryCircuit(buildAttempts, anyExit) }()
 
 	for range buildFailures {
 		waitFor(t, "the attempts next to the slow one to fail", failures)
@@ -257,9 +257,13 @@ func TestCircuitHasPolicyOfItsExit(t *testing.T) {
 	}
 }
 
+func anyExit(consensus *directory.Consensus, guard *directory.Relay) (*directory.Relay, error) {
+	return pathselect.SelectExit(consensus, guard)
+}
+
 // tryBuildCircuit makes a single attempt to build a circuit to an exit.
 func (cb *circuitBuilder) tryBuildCircuit() (*onion.BuiltCircuit, error) {
-	c, err := cb.beginCircuit(cb.selectOrdinaryPath(pathselect.SelectExit))
+	c, err := cb.beginCircuit(cb.selectOrdinaryPath(anyExit))
 	if err != nil {
 		return nil, err
 	}

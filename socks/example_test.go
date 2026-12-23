@@ -142,11 +142,11 @@ type circuitBuilder struct {
 }
 
 func (b *circuitBuilder) Build() (*circuit.Circuit, io.Closer, error) {
-	exit, err := pathselect.SelectExit(b.consensus)
+	guard, err := b.guards.Select(b.consensus, nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	guard, err := b.guards.Select(b.consensus, exit)
+	exit, err := pathselect.SelectExit(b.consensus, guard)
 	if err != nil {
 		return nil, nil, err
 	}

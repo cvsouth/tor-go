@@ -1,6 +1,7 @@
 package pathselect
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/cvsouth/tor-go/directory"
 	"github.com/cvsouth/tor-go/internal/atomicfile"
+	"github.com/cvsouth/tor-go/internal/warnlimit"
 )
 
 // The values that guard-spec suggests, unless noted.
@@ -64,6 +66,7 @@ type Guards struct {
 	mu        sync.Mutex
 	loaded    bool
 	unsaved   bool
+	warnings  warnlimit.Limit      // about saving
 	sample    []*guard             // In order of preference: used guards first, then as sampled
 	consensus *directory.Consensus // The latest one that Select was given
 }
@@ -100,8 +103,9 @@ func (id *relayID) UnmarshalText(text []byte) error {
 	return err
 }
 
-// Select returns the guard for a new circuit that ends at lastHop. If that is nil, the
-// last hop does not matter. Report the outcome of connecting to the guard with Failed
+// Select returns the guard for a new circuit that ends at lastHop. A client should
+// pass nil and then select a last hop that suits the guard: otherwise it uses another
+// guard whenever the last hop is near the first one. Report the outcome of connecting to the guard with Failed
 // or Succeeded. The error is ErrNoGuard if there is no guard to try at this time.
 func (s *Guards) Select(consensus *directory.Consensus, lastHop *directory.Relay) (*directory.Relay, error) {
 	s.mu.Lock()
@@ -432,6 +436,11 @@ func (s *Guards) fill(consensus *directory.Consensus, listed map[relayID]*direct
 	return nil
 }
 
+// conflictAny reports whether a relay must not be on the same path as any of the others.
+func conflictAny(r *directory.Relay, others []*directory.Relay) bool {
+	return slices.ContainsFunc(others, func(other *directory.Relay) bool { return conflict(r, other) })
+}
+
 // conflict reports whether two relays must not be on the same path.
 func conflict(a, b *directory.Relay) bool {
 	return a.Identity == b.Identity || sameNetwork(a, b) || a.SameFamily(b)
@@ -519,11 +528,27 @@ func (s *Guards) save() {
 	if !s.unsaved || s.Dir == "" {
 		return
 	}
-	if err := s.write(); err != nil {
-		s.logger().Warn("cannot save entry guards", "error", err)
+	err := s.write()
+	if err == nil {
+		s.unsaved = false
 		return
 	}
-	s.unsaved = false
+	// As each circuit tries again, a reason is only a warning once a minute.
+	level := slog.LevelDebug
+	if s.warnings.Allow(rootCause(err).Error()) { // without the name of the temporary file
+		level = slog.LevelWarn
+	}
+	s.logger().Log(context.Background(), level, "cannot save entry guards", "error", err)
+}
+
+func rootCause(err error) error {
+	for {
+		cause := errors.Unwrap(err)
+		if cause == nil {
+			return err
+		}
+		err = cause
+	}
 }
 
 // write replaces the state file in one step, so that a crash leaves the old or the
