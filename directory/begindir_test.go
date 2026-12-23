@@ -2,8 +2,13 @@ package directory
 
 import (
 	"bufio"
+	"bytes"
+	"errors"
+	"io"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestFetchViaBeginDirNilCircuit(t *testing.T) {
@@ -346,5 +351,83 @@ func TestReadHTTPResponseZeroMaxBytes(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "maxResponseBytes must be positive") {
 		t.Fatalf("expected clear validation error, got: %v", err)
+	}
+}
+
+// A response is read through the time limits unchanged, even at a rate that
+// takes most of the time allowed.
+func TestFetchViaBeginDirSlowConsensus(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		want := bytes.Repeat([]byte("0123456789abcdef"), 4_000_000/16)
+		circ, _ := newFakeDirectory(t, func(_ string, w io.Writer) {
+			_, _ = io.WriteString(w, "HTTP/1.0 200 OK\r\n\r\n")
+			for rest := want; len(rest) > 0; { // 8 KB/s
+				time.Sleep(5 * time.Second)
+				n := min(len(rest), 40_000)
+				_, _ = w.Write(rest[:n])
+				rest = rest[n:]
+			}
+		})
+		got, err := FetchConsensus(circ)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != string(want) {
+			t.Fatalf("got %d bytes that differ from the %d sent", len(got), len(want))
+		}
+	})
+}
+
+func TestFetchViaBeginDirTimeLimits(t *testing.T) {
+	tests := []struct {
+		name  string
+		serve func(w io.Writer)
+		want  time.Duration
+	}{
+		{"no response", func(io.Writer) { time.Sleep(time.Hour) }, fetchIdleTimeout},
+		{"stops halfway", func(w io.Writer) {
+			_, _ = io.WriteString(w, "HTTP/1.0 200 OK\r\n\r\npartial")
+			time.Sleep(time.Hour)
+		}, fetchIdleTimeout},
+		{"trickles", func(w io.Writer) {
+			_, _ = io.WriteString(w, "HTTP/1.0 200 OK\r\n\r\n")
+			for range 1000 {
+				_, _ = io.WriteString(w, "x")
+				time.Sleep(fetchIdleTimeout / 2)
+			}
+		}, fetchTimeout},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				circ, _ := newFakeDirectory(t, func(_ string, w io.Writer) { tt.serve(w) })
+				start := time.Now()
+				body, err := FetchViaBeginDir(circ, "/test", 1024)
+				if !errors.Is(err, errFetchTimeout) {
+					t.Fatalf("got %q, error %v, want a timeout", body, err)
+				}
+				if took := time.Since(start); took != tt.want {
+					t.Fatalf("gave up after %v, want %v", took, tt.want)
+				}
+			})
+		})
+	}
+}
+
+func TestReadHTTPResponseUnboundedHeaders(t *testing.T) {
+	for name, header := range map[string]string{
+		"one long line": strings.Repeat("a", 10_000_000),
+		"many lines":    strings.Repeat("X-Filler: aaaaaaaaaaaaaaaa\r\n", 400_000),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := strings.NewReader("HTTP/1.0 200 OK\r\n" + header)
+			size := r.Len()
+			if _, err := readHTTPResponse(bufio.NewReader(r), "/test", 1024); err == nil {
+				t.Fatal("expected an error")
+			}
+			if read := size - r.Len(); read > 2*maxHeaderBytes {
+				t.Fatalf("read %d bytes of headers", read)
+			}
+		})
 	}
 }

@@ -5,9 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
+	"io"
+	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestParseMicrodescriptor(t *testing.T) {
@@ -303,5 +308,157 @@ func TestSplitMicrodescriptorsMarkerOnly(t *testing.T) {
 	}
 	if entries[0] != "onion-key\n" {
 		t.Fatalf("unexpected entry content: %q", entries[0])
+	}
+}
+
+// testMicrodescRelays returns n relays and their microdescriptors, keyed by digest.
+func testMicrodescRelays(n int) ([]Relay, map[string]string) {
+	relays := make([]Relay, n)
+	microdescs := make(map[string]string, n)
+	for i := range relays {
+		key := sha256.Sum256(fmt.Appendf(nil, "key %d", i))
+		text := "onion-key\nntor-onion-key " + base64.RawStdEncoding.EncodeToString(key[:]) + "\n"
+		hash := sha256.Sum256([]byte(text))
+		relays[i].MicrodescDigest = base64.RawStdEncoding.EncodeToString(hash[:])
+		microdescs[relays[i].MicrodescDigest] = text
+	}
+	return relays, microdescs
+}
+
+// serveMicrodescs answers a request for the given microdescriptors.
+func serveMicrodescs(microdescs map[string]string) func(path string, w io.Writer) {
+	return func(path string, w io.Writer) {
+		_, _ = io.WriteString(w, "HTTP/1.0 200 OK\r\n\r\n")
+		for _, digest := range strings.Split(strings.TrimPrefix(path, "/tor/micro/d/"), "-") {
+			_, _ = io.WriteString(w, microdescs[digest])
+		}
+	}
+}
+
+// A second directory is asked only for what the first one left out.
+func TestUpdateRelaysWithMicrodescriptorsAsksOnlyForMissing(t *testing.T) {
+	relays, microdescs := testMicrodescRelays(200)
+	missing := []string{relays[7].MicrodescDigest, relays[150].MicrodescDigest}
+
+	partial := make(map[string]string)
+	for digest, text := range microdescs {
+		if !slices.Contains(missing, digest) {
+			partial[digest] = text
+		}
+	}
+	first, _ := newFakeDirectory(t, serveMicrodescs(partial))
+	if err := UpdateRelaysWithMicrodescriptors(first, relays); err != nil {
+		t.Fatal(err)
+	}
+	for i := range relays {
+		if want := i != 7 && i != 150; relays[i].HasNtorKey != want {
+			t.Fatalf("relay %d: HasNtorKey = %v, want %v", i, relays[i].HasNtorKey, want)
+		}
+	}
+
+	second, dir := newFakeDirectory(t, serveMicrodescs(microdescs))
+	if err := UpdateRelaysWithMicrodescriptors(second, relays); err != nil {
+		t.Fatal(err)
+	}
+	if !relays[7].HasNtorKey || !relays[150].HasNtorKey {
+		t.Fatal("missing microdescriptors were not filled in")
+	}
+	if got, want := dir.requested(), []string{"/tor/micro/d/" + strings.Join(missing, "-")}; !slices.Equal(got, want) {
+		t.Fatalf("second directory was asked for %d resources, want only the 2 missing microdescriptors", len(got))
+	}
+}
+
+// The time limits hold for a whole set of microdescriptors, not for each batch.
+func TestUpdateRelaysWithMicrodescriptorsTimeLimits(t *testing.T) {
+	tests := []struct {
+		name  string
+		delay time.Duration // before each response
+		want  time.Duration
+		known int
+	}{
+		{"silent", time.Hour, fetchIdleTimeout, 0},
+		{"slow", 45 * time.Second, fetchTimeout, 13 * 92}, // 13 batches fit in 10 minutes
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				relays, microdescs := testMicrodescRelays(100 * 92)
+				serve := serveMicrodescs(microdescs)
+				circ, _ := newFakeDirectory(t, func(path string, w io.Writer) {
+					time.Sleep(tt.delay)
+					serve(path, w)
+				})
+				start := time.Now()
+				err := UpdateRelaysWithMicrodescriptors(circ, relays)
+				if (err == nil) != (tt.known > 0) {
+					t.Fatalf("error = %v", err)
+				}
+				if took := time.Since(start); took != tt.want {
+					t.Fatalf("took %v, want %v", took, tt.want)
+				}
+				known := 0
+				for _, r := range relays {
+					if r.HasNtorKey {
+						known++
+					}
+				}
+				if known != tt.known {
+					t.Fatalf("got %d microdescriptors, want %d", known, tt.known)
+				}
+			})
+		})
+	}
+}
+
+func TestPathFraction(t *testing.T) {
+	guard := RelayFlags{Running: true, Valid: true, Fast: true, Guard: true}
+	middle := RelayFlags{Running: true, Valid: true, Fast: true}
+	exit := RelayFlags{Running: true, Valid: true, Fast: true, Exit: true}
+	guardExit, badExit, stopped := guard, exit, guard
+	guardExit.Exit, badExit.BadExit, stopped.Running = true, true, false
+
+	relay := func(flags RelayFlags, bandwidth int64, known bool) Relay {
+		return Relay{Flags: flags, Bandwidth: bandwidth, HasNtorKey: known, HasEd25519: known}
+	}
+	noIdentity := Relay{Flags: guardExit, Bandwidth: 5, HasNtorKey: true}
+	noWeb := relay(exit, 5, true)
+	noWeb.ExitPolicy = "accept 443"
+	noEdConsensus := relay(guard, 5, false)
+	noEdConsensus.Flags.NoEdConsensus = true
+	tests := []struct {
+		name    string
+		weights map[string]int64
+		relays  []Relay
+		want    float64
+	}{
+		{"no relays", nil, nil, 0},
+		{"nothing known", nil, []Relay{relay(guard, 5, false), relay(middle, 5, false), relay(exit, 5, false)}, 0},
+		{"everything known", nil, []Relay{relay(guard, 5, true), relay(middle, 5, true), relay(exit, 5, true)}, 1},
+		{"no exits", nil, []Relay{relay(guard, 5, true), relay(middle, 5, true)}, 0},
+		{"bandwidth counts, not the number of relays", nil,
+			[]Relay{relay(guard, 1, true), relay(guard, 1, true), relay(guard, 98, false), relay(exit, 100, true)},
+			0.02 * 102 / 200},
+		{"product of the three positions", map[string]int64{"Wmg": 0, "Wme": 0},
+			[]Relay{relay(guard, 1, true), relay(guard, 1, false), relay(middle, 1, true), relay(middle, 1, false), relay(exit, 1, true), relay(exit, 1, false)},
+			0.125},
+		{"weights apply to each position", map[string]int64{"Wgd": 0, "Wmd": 0, "Wed": 5000, "Wmg": 0, "Wme": 0},
+			[]Relay{relay(guard, 10, true), relay(middle, 10, true), relay(exit, 10, true), relay(guardExit, 20, false)},
+			0.5},
+		{"no bandwidth listed: relays count equally", nil,
+			[]Relay{relay(guardExit, 0, true), relay(guardExit, 0, false)}, 0.125},
+		{"unusable relays do not count", map[string]int64{"Wme": 0},
+			[]Relay{relay(guardExit, 5, true), relay(badExit, 5, false), relay(stopped, 5, false)}, 1},
+		{"relays known not to qualify do not count", map[string]int64{"Wmg": 0},
+			[]Relay{relay(guard, 5, true), relay(exit, 5, true), noIdentity, noWeb, noEdConsensus}, 1},
+		{"no guard has an identity", nil, []Relay{noIdentity, relay(exit, 5, true)}, 0},
+		{"no exit allows the web ports", nil, []Relay{relay(guard, 5, true), noWeb}, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := PathFraction(&Consensus{BandwidthWeights: tt.weights, Relays: tt.relays})
+			if math.Abs(got-tt.want) > 1e-9 {
+				t.Fatalf("PathFraction = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }

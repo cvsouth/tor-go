@@ -2,22 +2,43 @@ package directory
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/cvsouth/tor-go/circuit"
 	"github.com/cvsouth/tor-go/stream"
 )
+
+// Limits on one directory request. A directory that stops sending is given up
+// on after fetchIdleTimeout. One that keeps sending has fetchTimeout in all,
+// which is enough for a 4 MB consensus at 7 KB/s.
+const (
+	fetchIdleTimeout = time.Minute
+	fetchTimeout     = 10 * time.Minute
+	maxHeaderBytes   = 64 * 1024
+)
+
+// errFetchTimeout reports that a directory request ran into one of the limits.
+var errFetchTimeout = errors.New("directory request timed out")
 
 // FetchViaBeginDir fetches a resource from a Tor relay's directory port using
 // a BEGIN_DIR stream over the given circuit. The circuit's last hop must support
 // directory requests (e.g., an HSDir relay or a directory authority).
 //
 // urlPath is the HTTP path to request (e.g., "/tor/status-vote/current/consensus-microdesc").
-// maxResponseBytes limits the response body size.
+// maxResponseBytes limits the response body size. The request fails if the
+// directory sends nothing for a minute or takes more than 10 minutes in all.
 func FetchViaBeginDir(circ *circuit.Circuit, urlPath string, maxResponseBytes int) ([]byte, error) {
+	return fetchViaBeginDir(circ, urlPath, maxResponseBytes, time.Now().Add(fetchTimeout))
+}
+
+func fetchViaBeginDir(circ *circuit.Circuit, urlPath string, maxResponseBytes int, deadline time.Time) ([]byte, error) {
 	if strings.ContainsAny(urlPath, "\r\n") {
 		return nil, fmt.Errorf("invalid URL path: contains CRLF")
 	}
@@ -32,6 +53,8 @@ func FetchViaBeginDir(circ *circuit.Circuit, urlPath string, maxResponseBytes in
 		return nil, fmt.Errorf("begin dir: %w", err)
 	}
 	defer func() { _ = s.Close() }()
+	r := newTimedReader(s, deadline)
+	defer r.timer.Stop()
 
 	// urlPath is used verbatim — callers are trusted to provide valid URL paths (no encoding is applied).
 	httpReq := fmt.Sprintf("GET %s HTTP/1.0\r\nHost: tor\r\nAccept-Encoding: identity\r\n\r\n", urlPath)
@@ -39,7 +62,40 @@ func FetchViaBeginDir(circ *circuit.Circuit, urlPath string, maxResponseBytes in
 		return nil, fmt.Errorf("write HTTP request: %w", err)
 	}
 
-	return readHTTPResponse(bufio.NewReader(s), urlPath, maxResponseBytes)
+	body, err := readHTTPResponse(bufio.NewReader(r), urlPath, maxResponseBytes)
+	if r.expired.Load() {
+		// A stream closed by the timer can read as a normal end of the response.
+		return nil, fmt.Errorf("%w: %s", errFetchTimeout, urlPath)
+	}
+	return body, err
+}
+
+// timedReader reads from a stream and closes it, which ends a blocked read,
+// when nothing arrives for fetchIdleTimeout or when the deadline passes.
+type timedReader struct {
+	s        io.ReadCloser
+	deadline time.Time
+	timer    *time.Timer
+	expired  atomic.Bool
+}
+
+func newTimedReader(s io.ReadCloser, deadline time.Time) *timedReader {
+	r := &timedReader{s: s, deadline: deadline}
+	r.timer = time.AfterFunc(r.wait(), func() {
+		r.expired.Store(true)
+		_ = s.Close()
+	})
+	return r
+}
+
+func (r *timedReader) wait() time.Duration {
+	return min(fetchIdleTimeout, time.Until(r.deadline))
+}
+
+func (r *timedReader) Read(p []byte) (int, error) {
+	n, err := r.s.Read(p)
+	r.timer.Reset(r.wait())
+	return n, err
 }
 
 // readHTTPResponse reads and validates an HTTP response from r.
@@ -52,11 +108,14 @@ func readHTTPResponse(r *bufio.Reader, urlPath string, maxResponseBytes int) ([]
 	if maxResponseBytes <= 0 {
 		return nil, fmt.Errorf("maxResponseBytes must be positive")
 	}
-	resp, err := http.ReadResponse(r, nil)
+	// http.ReadResponse puts no limit of its own on the size of the headers.
+	limited := &io.LimitedReader{R: r, N: maxHeaderBytes}
+	resp, err := http.ReadResponse(bufio.NewReader(limited), nil)
 	if err != nil {
 		return nil, fmt.Errorf("read HTTP response: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	limited.N = math.MaxInt64 // the body has its own limit below
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, urlPath)

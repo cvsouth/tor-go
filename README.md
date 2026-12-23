@@ -13,6 +13,7 @@ A complete Tor client implementation written in pure Go.
 - SOCKS5 proxy server for transparent traffic routing
 - Directory authority consensus fetching with cryptographic signature validation
 - Bandwidth-weighted relay selection (guard, middle, exit)
+- Persistent entry guards, so that few relays ever see the client's address
 - Minimal dependencies: `golang.org/x/crypto` and `filippo.io/edwards25519`
 
 ## Quick Start
