@@ -9,6 +9,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -173,6 +175,12 @@ func TestValidateSignaturesNilCertsReturnsError(t *testing.T) {
 // Returns the full consensus text and the list of KeyCerts.
 func buildSignedConsensus(t *testing.T, numSigners int) (string, []KeyCert) {
 	t.Helper()
+	return signConsensus(t, "network-status-version 3 microdesc\nvote-status consensus\nvalid-after 2025-01-15 12:00:00\n", numSigners)
+}
+
+// signConsensus signs the given preamble (everything before the signatures).
+func signConsensus(t *testing.T, preamble string, numSigners int) (string, []KeyCert) {
+	t.Helper()
 
 	// Collect authority fingerprints
 	var fps []string
@@ -209,9 +217,6 @@ func buildSignedConsensus(t *testing.T, numSigners int) (string, []KeyCert) {
 		certs = append(certs, kc)
 		signers = append(signers, signer{fp: fp, privKey: privKey, cert: kc})
 	}
-
-	// Build consensus body (everything before signatures)
-	preamble := "network-status-version 3 microdesc\nvote-status consensus\nvalid-after 2025-01-15 12:00:00\n"
 
 	// The signed content is: preamble + "\ndirectory-signature " (with leading newline before first sig)
 	// But the first directory-signature starts after the preamble, so the signed content is:
@@ -291,5 +296,114 @@ func TestParseConsensusEmpty(t *testing.T) {
 	}
 	if len(c.Relays) != 0 {
 		t.Fatalf("expected 0 relays, got %d", len(c.Relays))
+	}
+}
+
+func TestParseConsensusIgnoresUnsignedText(t *testing.T) {
+	signed, certs := buildSignedConsensus(t, 6)
+	want, err := ParseConsensus(signed)
+	if err != nil {
+		t.Fatalf("ParseConsensus: %v", err)
+	}
+	if want.ValidAfter.IsZero() {
+		t.Fatal("signed valid-after was not parsed")
+	}
+
+	unsigned := "valid-until 2099-01-01 00:00:00\n" +
+		"shared-rand-current-value 9 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n" +
+		"r Evil AAAAAAAAAAAAAAAAAAAAAAAAAAA 2038-01-01 00:00:00 6.6.6.6 443 0\n" +
+		"m eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\n" +
+		"s Exit Fast Guard HSDir Running Stable Valid\n" +
+		"w Bandwidth=900000000\n" +
+		"bandwidth-weights Wgg=1\n"
+	lastSig := strings.LastIndex(signed, "\ndirectory-signature ") + 1
+
+	for name, text := range map[string]string{
+		"after the signatures":   signed + unsigned,
+		"between the signatures": signed[:lastSig] + unsigned + signed[lastSig:],
+	} {
+		t.Run(name, func(t *testing.T) {
+			// The added lines do not affect the signatures, so the text still verifies.
+			if err := ValidateSignatures(text, certs); err != nil {
+				t.Fatalf("ValidateSignatures: %v", err)
+			}
+			got, err := ParseConsensus(text)
+			if err != nil {
+				t.Fatalf("ParseConsensus: %v", err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("unsigned lines changed the consensus:\ngot  %+v\nwant %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestValidateSignaturesRejectsOtherDocuments(t *testing.T) {
+	for name, firstLine := range map[string]string{
+		"plain consensus":         "network-status-version 3",
+		"ns flavor":               "network-status-version 3 ns",
+		"other version":           "network-status-version 4 microdesc",
+		"text before the version": "vote-status consensus\nnetwork-status-version 3 microdesc",
+	} {
+		t.Run(name, func(t *testing.T) {
+			text, certs := signConsensus(t, firstLine+"\nvalid-after 2025-01-15 12:00:00\n", 5)
+			if err := ValidateSignatures(text, certs); err == nil {
+				t.Fatal("expected an error for a signed document that is not a microdesc consensus")
+			}
+		})
+	}
+}
+
+func TestParseSignatureBlocksMalformed(t *testing.T) {
+	const (
+		begin = "-----BEGIN SIGNATURE-----\n"
+		end   = "-----END SIGNATURE-----\n"
+		good  = "directory-signature sha256 CC DD\n" + begin + "AAAA\n" + end
+	)
+	want := []signatureBlock{{algorithm: "sha256", identity: "CC", signingKeyDigest: "DD", signature: []byte{0, 0, 0}}}
+
+	// Each malformed block must be skipped on its own. If the search for its markers ran on
+	// into the next block, it would take that block's signature, and many such blocks would
+	// take quadratic time.
+	for name, bad := range map[string]string{
+		"end before begin": "directory-signature AA BB\n" + end + begin,
+		"no markers":       "directory-signature AA BB\n",
+		"no begin":         "directory-signature AA BB\nAAAA\n" + end,
+		"no end":           "directory-signature AA BB\n" + begin + "AAAA\n",
+		"bad base64":       "directory-signature AA BB\n" + begin + "!\n" + end,
+		"too few fields":   "directory-signature AA\n" + begin + "AAAA\n" + end,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := parseSignatureBlocks("network-status-version 3 microdesc\n" + bad + good)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("got %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+// Hashing the signed content again for every signature would let a hostile document of the
+// maximum size take minutes. That also copies the content each time, so count the bytes allocated,
+// which unlike the time taken does not vary with the load on the machine.
+func TestValidateSignaturesHashesContentOnce(t *testing.T) {
+	const contentSize, numSigs = 1 << 20, 100
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := DirAuthorities[0].V3Ident
+	certs := []KeyCert{{SigningKey: &key.PublicKey, IdentityFingerprint: fp, SigningKeyDigest: "BB"}}
+	text := "network-status-version 3 microdesc\n" + strings.Repeat("x", contentSize) + "\n" +
+		strings.Repeat("directory-signature sha256 "+fp+" BB\n-----BEGIN SIGNATURE-----\nAAAA\n-----END SIGNATURE-----\n", numSigs)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err = ValidateSignatures(text, certs)
+	runtime.ReadMemStats(&after)
+	if err == nil {
+		t.Fatal("expected an error for bad signatures")
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got > 10*contentSize {
+		t.Fatalf("allocated %d bytes for %d signatures over %d bytes of content", got, numSigs, contentSize)
 	}
 }
