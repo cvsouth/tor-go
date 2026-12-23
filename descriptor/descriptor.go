@@ -1,3 +1,4 @@
+// Package descriptor parses the server descriptors of relays.
 package descriptor
 
 import (
