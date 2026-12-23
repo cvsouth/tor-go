@@ -99,6 +99,8 @@ type fakeNetwork struct {
 	// connect says what exit number n does with a connection to target: a
 	// RELAY_END reason, 0 to accept it, or one of the constants below.
 	connect func(n int, target string) int
+	// resolve returns the body of exit number n's answer to RESOLVE.
+	resolve func(n int, name string) []byte
 	// respond, if not nil, replaces the usual response to "GET\n".
 	respond func(e *fakeExit, streamID uint16)
 
@@ -148,6 +150,10 @@ func (n *fakeNetwork) receive(e *fakeExit, cmd uint8, streamID uint16, data []by
 		default:
 			e.send(circuit.RelayEnd, streamID, []byte{byte(reason)})
 		}
+	case circuit.RelayResolve:
+		name := string(data[:bytes.IndexByte(data, 0)])
+		n.begins = append(n.begins, begin{e.number, name})
+		e.send(circuit.RelayResolved, streamID, n.resolve(e.number, name))
 	case circuit.RelayData:
 		n.received = append(n.received, data...)
 		if !bytes.HasSuffix(n.received, []byte("GET\n")) {
