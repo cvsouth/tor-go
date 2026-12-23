@@ -278,12 +278,12 @@ func TestLargeWriteWithoutReader(t *testing.T) {
 		done <- err
 	}()
 	for i := 1; i <= cells; i++ {
-		fc.next(t, circuit.RelayData)
+		m := fc.next(t, circuit.RelayData)
 		if i%50 == 0 {
 			fc.send(exit, circuit.RelaySendMe, s.ID, nil)
 		}
 		if i%100 == 0 {
-			fc.send(exit, circuit.RelaySendMe, 0, make([]byte, 23))
+			fc.send(exit, circuit.RelaySendMe, 0, m.sendMe())
 		}
 	}
 	if err := <-done; err != nil {
@@ -313,11 +313,15 @@ func TestSendMeForUnsentDataClosesCircuit(t *testing.T) {
 			if _, err := s.Write(make([]byte, tc.written*circuit.MaxRelayDataLen)); err != nil {
 				t.Fatalf("Write: %v", err)
 			}
+			last := fc.next(t, circuit.RelayBegin)
+			for range tc.written {
+				last = fc.next(t, circuit.RelayData)
+			}
 			id := uint16(0)
 			if tc.wantStreamID {
 				id = s.ID
 			}
-			fc.send(exit, circuit.RelaySendMe, id, make([]byte, 23))
+			fc.send(exit, circuit.RelaySendMe, id, last.sendMe())
 			if !tc.ok {
 				waitDone(t, c)
 				fc.expectDestroy(t)
@@ -420,5 +424,35 @@ func TestDirectoryFetchRejectsTruncatedResponse(t *testing.T) {
 				t.Fatalf("FetchViaBeginDir = %q, %v; want io.ErrUnexpectedEOF", body, err)
 			}
 		})
+	}
+}
+
+// TestDirectoryRequestBytes compares requests with what C Tor sends. A relay that
+// answers them must not be able to tell which client asks.
+func TestDirectoryRequestBytes(t *testing.T) {
+	const path = "/tor/status-vote/current/consensus-microdesc"
+	for hops, want := range map[int]string{
+		1: "GET " + path + " HTTP/1.0\r\nHost: 192.0.2.1:9001\r\nAccept-Encoding: deflate, gzip, identity\r\n\r\n",
+		3: "GET " + path + " HTTP/1.0\r\nHost: 192.0.2.1:9001\r\n\r\n",
+	} {
+		c, fc := newFakeNet(t).buildCircuit(t, hops)
+		c.StartReadLoop()
+		got := make(chan string, 1)
+		go func() {
+			for m := range fc.msgs {
+				if m.cmd == circuit.RelayData {
+					got <- string(m.data)
+					fc.send(hops-1, circuit.RelayData, m.streamID, []byte("HTTP/1.0 200 OK\r\n\r\nconsensus"))
+					fc.send(hops-1, circuit.RelayEnd, m.streamID, []byte{reasonDone})
+					return
+				}
+			}
+		}()
+		if body, err := directory.FetchConsensus(c); err != nil || body != "consensus" {
+			t.Fatalf("%d hops: FetchConsensus = %q, %v", hops, body, err)
+		}
+		if request := <-got; request != want {
+			t.Errorf("%d hops: client sent\n%q, want\n%q", hops, request, want)
+		}
 	}
 }

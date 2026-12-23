@@ -82,6 +82,9 @@ func (c *Circuit) encryptRelayLocked(relayCmd uint8, streamID uint16, data []byt
 	hop.df.Write(payload[:])
 	digest := hop.df.Sum(nil) // SHA-1 sum (doesn't reset state)
 	copy(payload[relayDigestOff:relayDigestOff+4], digest[:4])
+	if relayCmd == RelayData {
+		c.noteDataSentLocked(digest)
+	}
 
 	// Encrypt: from last hop to first (onion layering)
 	encrypted := payload[:]
