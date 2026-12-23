@@ -19,7 +19,7 @@ jobs:
 
       - name: Check version bump validity
         run: |
-          git fetch origin main --depth=1
+          git fetch origin main
 
           PR_VERSION=$(cat version | tr -d '\n')
           MAIN_VERSION=$(git show origin/main:version | tr -d '\n')
@@ -32,6 +32,12 @@ jobs:
           if [ "$BASE_VERSION" = "$PR_VERSION" ]; then
             echo "✓ Version unchanged ($PR_VERSION)"
             exit 0
+          fi
+
+          # The release workflow accepts nothing else
+          if ! echo "$PR_VERSION" | grep -E '^[0-9]+\.[0-9]+$' > /dev/null; then
+            echo "❌ The version file must contain a version like '0.1' or '1.0', got: '$PR_VERSION'"
+            exit 1
           fi
 
           # PR changed version - check if it's greater than main
