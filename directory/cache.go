@@ -1,9 +1,7 @@
 package directory
 
 import (
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -160,14 +158,14 @@ func (c *Cache) SaveMicrodescriptors(relays []Relay) error {
 }
 
 // cachedKeyCert is the on-disk format for a cached authority key certificate.
+// Only the certificate itself is stored, so that loading it verifies its
+// signatures again instead of trusting the contents of the cache.
 type cachedKeyCert struct {
-	IdentityFingerprint string    `json:"identity_fingerprint"`
-	SigningKeyDigest    string    `json:"signing_key_digest"`
-	SigningKeyPEM       string    `json:"signing_key_pem"`
-	Expires             time.Time `json:"expires"`
+	Text string `json:"text"`
 }
 
-// LoadKeyCerts loads cached authority key certificates.
+// LoadKeyCerts loads cached authority key certificates, applying the same
+// checks as ParseKeyCerts does to certificates from the network.
 func (c *Cache) LoadKeyCerts() ([]KeyCert, error) {
 	if c.Dir == "" {
 		return nil, fmt.Errorf("cache directory not set")
@@ -181,26 +179,13 @@ func (c *Cache) LoadKeyCerts() ([]KeyCert, error) {
 		return nil, err
 	}
 
-	now := time.Now()
 	var certs []KeyCert
 	for _, cc := range cached {
-		if now.After(cc.Expires) {
-			continue
-		}
-		block, _ := pem.Decode([]byte(cc.SigningKeyPEM))
-		if block == nil {
-			continue
-		}
-		pubKey, err := x509.ParsePKCS1PublicKey(block.Bytes)
+		parsed, err := ParseKeyCerts(cc.Text)
 		if err != nil {
 			continue
 		}
-		certs = append(certs, KeyCert{
-			IdentityFingerprint: cc.IdentityFingerprint,
-			SigningKeyDigest:    cc.SigningKeyDigest,
-			SigningKey:          pubKey,
-			Expires:             cc.Expires,
-		})
+		certs = append(certs, parsed...)
 	}
 	if len(certs) == 0 {
 		return nil, fmt.Errorf("no valid cached key certs")
@@ -219,17 +204,7 @@ func (c *Cache) SaveKeyCerts(certs []KeyCert) error {
 
 	var cached []cachedKeyCert
 	for _, kc := range certs {
-		derBytes := x509.MarshalPKCS1PublicKey(kc.SigningKey)
-		pemBytes := pem.EncodeToMemory(&pem.Block{
-			Type:  "RSA PUBLIC KEY",
-			Bytes: derBytes,
-		})
-		cached = append(cached, cachedKeyCert{
-			IdentityFingerprint: kc.IdentityFingerprint,
-			SigningKeyDigest:    kc.SigningKeyDigest,
-			SigningKeyPEM:       string(pemBytes),
-			Expires:             kc.Expires,
-		})
+		cached = append(cached, cachedKeyCert{Text: kc.Text})
 	}
 
 	data, err := json.Marshal(cached)
