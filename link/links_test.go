@@ -15,7 +15,7 @@ import (
 	"github.com/cvsouth/tor-go/cell"
 )
 
-// linkNet is a network of relays that accept every connection and then stay silent.
+// linkNet is a network of relays that accept every connection and then only send padding.
 type linkNet struct {
 	t         *testing.T
 	links     Links
@@ -23,8 +23,12 @@ type linkNet struct {
 	err       error         // Makes handshakes fail
 	mu        sync.Mutex
 	dialed    []*Link
-	relays    []net.Conn // The other ends of dialed
+	relays    []net.Conn    // The other ends of dialed
+	padding   []*time.Timer // Sends the next padding of each relay
 }
+
+// padAfter is the longest time after which relays send padding on a link without cells.
+const padAfter = 9500 * time.Millisecond
 
 func newLinkNet(t *testing.T) *linkNet {
 	n := &linkNet{t: t}
@@ -37,6 +41,15 @@ func newLinkNet(t *testing.T) *linkNet {
 		l.conn = tls.Client(client, &tls.Config{MinVersion: tls.VersionTLS12})
 		t.Cleanup(func() { _ = l.Close(); _ = server.Close() })
 		n.dialed, n.relays = append(n.dialed, l), append(n.relays, server)
+		var padding *time.Timer
+		padding = time.AfterFunc(padAfter, func() {
+			if cell.NewWriter(server).WriteCell(cell.NewFixedCell(0, cell.CmdPadding)) == nil {
+				n.mu.Lock()
+				defer n.mu.Unlock()
+				padding.Reset(padAfter)
+			}
+		})
+		n.padding = append(n.padding, padding)
 		if n.err != nil {
 			_ = l.Close()
 			return nil, n.err

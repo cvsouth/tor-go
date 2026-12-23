@@ -93,7 +93,7 @@ type guard struct {
 	failedAt     time.Time        // Last failure
 	retryDelay   time.Duration    // Wait after failedAt
 	networkWasUp bool             // Whether another guard worked around the last failure
-	silentAt     time.Time        // When a link to it last went silent
+	silentAt     time.Time        // When a link to it last went silent, by the wall clock
 	silentDelay  time.Duration    // retryDelay if that was a failure; Succeeded does not reset it
 }
 
@@ -124,9 +124,19 @@ func (s *Guards) Select(consensus *directory.Consensus, lastHop *directory.Relay
 		return nil, err
 	}
 
+	candidates := s.candidates(lastHop, now)
 	lastWorked := s.lastWorked(now)
+	if lastWorked.IsZero() {
+		// The client may just have made no circuits for a while. A guard that worked and
+		// has not failed since is no sign of an outage, so do not keep to it as in one.
+		for _, g := range candidates {
+			if g.workedAt.After(lastWorked) {
+				lastWorked = g.workedAt
+			}
+		}
+	}
 	var selected *guard
-	for _, g := range s.candidates(lastHop, now) {
+	for _, g := range candidates {
 		if !s.due(g, lastWorked, now) {
 			continue
 		}
@@ -210,8 +220,11 @@ func (s *Guards) Silent(identity [20]byte, opened time.Time) {
 		return
 	}
 	now := time.Now()
-	again := !opened.Before(g.silentAt) && now.Sub(g.silentAt) < g.silentDelay+silentAgain
-	g.silentAt = now
+	// The monotonic clock can stop while the computer is suspended. By that clock, links
+	// that died in different suspends could all have gone silent soon after each other.
+	wall := now.Round(0)
+	again := !opened.Before(g.silentAt) && wall.Sub(g.silentAt) < g.silentDelay+silentAgain
+	g.silentAt = wall
 	if !again {
 		g.silentDelay = 0
 		return

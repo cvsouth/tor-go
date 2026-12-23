@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"sync"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cvsouth/tor-go/cell"
+	"github.com/cvsouth/tor-go/circpool"
 	"github.com/cvsouth/tor-go/stream"
 )
 
@@ -233,6 +235,63 @@ func TestStallingGuardIsLeft(t *testing.T) {
 			})
 		})
 	}
+}
+
+// idleClient is a client with a pool that opens a page now and then.
+func (n *stallNet) idleClient(t *testing.T) (page func() (guard string, took time.Duration)) {
+	pool := circpool.NewPool(&poolBuilder{cb: n.cb}, circpool.PoolConfig{Logger: slog.New(slog.DiscardHandler)})
+	t.Cleanup(pool.Close)
+	return func() (string, time.Duration) {
+		t.Helper()
+		for start := time.Now(); ; {
+			circ, err := pool.Get()
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := stream.Begin(circ, "example.com:80")
+			if err == nil {
+				_ = s.Close()
+			}
+			pool.Return(circ)
+			if err == nil {
+				return circ.Link.RelayAddr, time.Since(start)
+			}
+		}
+	}
+}
+
+// TestPagesOnStallingGuard is about a guard that goes silent soon after each new link was
+// opened, and somebody who opens a page every few minutes. The client has to find out
+// between the pages that its link is dead, or each page has to wait for that.
+func TestPagesOnStallingGuard(t *testing.T) {
+	testWithStallNet(t, func(t *testing.T, n *stallNet) {
+		page := n.idleClient(t)
+		page()
+		n.stall(func(_ string, age time.Duration) bool { return age >= 3*time.Second })
+		for range 30 {
+			time.Sleep(3*time.Minute + 7*time.Second)
+			if _, took := page(); took > 2*time.Second {
+				t.Errorf("a page took %v", took)
+			}
+		}
+	})
+}
+
+// TestIdleClientInOutage checks that a client that nobody uses does nothing about an
+// outage, and goes on with the same link.
+func TestIdleClientInOutage(t *testing.T) {
+	testWithStallNet(t, func(t *testing.T, n *stallNet) {
+		page := n.idleClient(t)
+		first, _ := page()
+		n.pause(5 * time.Minute)
+		time.Sleep(6 * time.Minute)
+		if guard, took := page(); guard != first || took > 2*time.Second {
+			t.Errorf("after the outage, a page took %v on guard %s, want guard %s", took, guard, first)
+		}
+		if conns := n.relays[first].conns.Load(); conns != 1 || n.contacted() != 1 {
+			t.Errorf("client made %d connections to its guard and contacted %d guards, want one each", conns, n.contacted())
+		}
+	})
 }
 
 // TestSilenceIsNoticedBeforeTimeout checks that the guard has been blamed for a silent

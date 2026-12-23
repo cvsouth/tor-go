@@ -16,6 +16,12 @@ import (
 // for another circuit, it goes through these steps, each of which adds to the time of
 // the one before. Any cell that arrives takes it back to the start.
 const (
+	// quietAfter is when the relay is tested although no answer is due. If it does not
+	// answer, the link is given up as soon as somebody needs it, without another wait.
+	// Until then it is left alone, as it may recover. Relays send a client PADDING after
+	// at most 9.5 seconds without other cells, unless the consensus says otherwise
+	// (nf_ito_high), so a link that works is not tested.
+	quietAfter = 30 * time.Second
 	// testAfter is when the relay is asked for a sign of life. The answer that is
 	// due may have to come from further away, such as a website that is down.
 	testAfter = 5 * time.Second
@@ -34,8 +40,11 @@ type watch struct {
 	onSilent func()        // Called just before that, if set
 
 	mu      sync.Mutex
-	next    *time.Timer // Takes the next step; nil if no answer is due
+	next    *time.Timer // Takes the next step; nil if there is none
+	due     bool        // Whether an answer is due
 	testing bool        // Whether the relay still has to answer a test
+	quiet   bool        // Whether the relay has not answered one when no answer was due
+	last    time.Time   // When the last cell arrived; zero if that was the answer to a test
 }
 
 // Watch makes the link notice when it has died. Call it before StartReadLoop.
@@ -43,7 +52,31 @@ func (l *Link) Watch(logger *slog.Logger) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	l.watch = &watch{logger: logger, silent: make(chan struct{})}
+	l.watch = &watch{logger: logger, silent: make(chan struct{}), last: time.Now()}
+	time.AfterFunc(quietAfter, l.checkQuiet)
+}
+
+// checkQuiet tests the relay if nothing has arrived for quietAfter. It calls itself
+// again until the link is closed.
+func (l *Link) checkQuiet() {
+	w := l.watch
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	select {
+	case <-l.done:
+		return
+	default:
+	}
+	wait := quietAfter
+	// If the relay sent nothing after its answer to a test, it does not send padding.
+	// Then there is no point in testing it over and over.
+	if w.next == nil && !w.last.IsZero() {
+		if wait -= time.Since(w.last); wait <= 0 {
+			l.startTest()
+			wait = quietAfter
+		}
+	}
+	time.AfterFunc(wait, l.checkQuiet)
 }
 
 // Silent returns a channel that is closed once the link has not delivered anything
@@ -64,30 +97,49 @@ func (l *Link) ExpectAnswer() {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.next != nil {
+	if w.due {
 		return // Already waiting for one
 	}
-	l.unlessHeard(testAfter, func() {
-		if !w.testing {
-			w.testing = true
-			go l.test()
+	w.due = true
+	switch {
+	case w.quiet:
+		l.goSilent()
+	case w.next == nil: // Otherwise the relay is being tested already
+		l.unlessHeard(testAfter, l.startTest)
+	}
+}
+
+// startTest asks the relay for a sign of life. The caller must hold watch.mu.
+func (l *Link) startTest() {
+	if w := l.watch; !w.testing {
+		w.testing = true
+		go l.test()
+	}
+	l.unlessHeard(silentAfter, l.goSilent)
+}
+
+// goSilent ends the use of the link for new circuits and streams, unless nobody needs
+// an answer. The caller must hold watch.mu.
+func (l *Link) goSilent() {
+	w := l.watch
+	w.next = nil
+	w.quiet = !w.due
+	if w.quiet {
+		return
+	}
+	select {
+	case <-w.silent: // It was silent before, and then recovered
+	default:
+		w.logger.Debug("relay does not answer", "addr", l.RelayAddr)
+		w.logger.Info("relay does not answer, using a new link from now on")
+		if w.onSilent != nil {
+			w.onSilent()
 		}
-		l.unlessHeard(silentAfter, func() {
-			select {
-			case <-w.silent: // It was silent before, and then recovered
-			default:
-				w.logger.Debug("relay does not answer", "addr", l.RelayAddr)
-				w.logger.Info("relay does not answer, using a new link from now on")
-				if w.onSilent != nil {
-					w.onSilent()
-				}
-				close(w.silent)
-			}
-			l.unlessHeard(deadAfter, func() {
-				w.logger.Info("relay still does not answer, closing the link")
-				go func() { _ = l.Close() }()
-			})
-		})
+		close(w.silent)
+	}
+	l.unlessHeard(deadAfter, func() {
+		w.logger.Info("relay still does not answer, closing the link")
+		go func() { _ = l.Close() }()
 	})
 }
 
@@ -119,6 +171,11 @@ func (l *Link) heard() {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.last = time.Now()
+	if w.testing {
+		w.last = time.Time{}
+	}
+	w.due, w.quiet = false, false
 	if w.next != nil {
 		w.next.Stop()
 		w.next = nil
