@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -135,6 +136,68 @@ func TestCacheSaveAndLoadMicrodescriptors(t *testing.T) {
 	}
 	if freshRelays[2].HasNtorKey {
 		t.Fatal("relay 2 should not have been updated")
+	}
+}
+
+func TestCacheMicrodescriptorPathData(t *testing.T) {
+	cache := &Cache{Dir: t.TempDir()}
+	relay := Relay{
+		MicrodescDigest: "abc", HasNtorKey: true, HasEd25519: true, Ed25519ID: [32]byte{1},
+		Family: []string{"$AA"}, FamilyIDs: []string{"ed25519:x"}, ExitPolicy: "accept 80,443",
+	}
+	if err := cache.SaveMicrodescriptors([]Relay{relay}); err != nil {
+		t.Fatalf("SaveMicrodescriptors: %v", err)
+	}
+
+	loaded := []Relay{{MicrodescDigest: "abc"}}
+	if n := cache.LoadMicrodescriptors(loaded); n != 1 || !reflect.DeepEqual(loaded[0], relay) {
+		t.Errorf("loaded %d relays: %+v\nwant %+v", n, loaded[0], relay)
+	}
+}
+
+// TestCacheIgnoresOldMicrodescriptorFormat uses a file as written before families
+// and exit policies were cached. Using it would leave them unknown until the
+// relays publish new microdescriptors.
+func TestCacheIgnoresOldMicrodescriptorFormat(t *testing.T) {
+	cache := &Cache{Dir: t.TempDir()}
+	key := strings.Repeat("1,", 31) + "1"
+	old := `{"relays":{"abc":{"ntor_onion_key":[` + key + `],"ed25519_id":[` + key + `],"has_ntor_key":true,"has_ed25519":true}}}`
+	if err := os.WriteFile(filepath.Join(cache.Dir, "microdescriptors.json"), []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	relays := []Relay{{MicrodescDigest: "abc"}}
+	if n := cache.LoadMicrodescriptors(relays); n != 0 || relays[0].HasNtorKey {
+		t.Fatalf("loaded %d relays from the old format, want them fetched again", n)
+	}
+	relays[0].HasNtorKey = true
+	if err := cache.SaveMicrodescriptors(relays); err != nil {
+		t.Fatalf("SaveMicrodescriptors over the old format: %v", err)
+	}
+	if n := cache.LoadMicrodescriptors([]Relay{{MicrodescDigest: "abc"}}); n != 1 {
+		t.Fatalf("loaded %d relays after replacing the old format, want 1", n)
+	}
+}
+
+// TestCacheNoEdConsensus checks that the NoEdConsensus flag is applied from the
+// consensus at hand, not from the one that was current when the cache was written.
+func TestCacheNoEdConsensus(t *testing.T) {
+	cache := &Cache{Dir: t.TempDir()}
+	noEd := RelayFlags{NoEdConsensus: true}
+	err := cache.SaveMicrodescriptors([]Relay{
+		{MicrodescDigest: "known", HasNtorKey: true, HasEd25519: true},
+		{MicrodescDigest: "dropped", HasNtorKey: true, Flags: noEd},
+	})
+	if err != nil {
+		t.Fatalf("SaveMicrodescriptors: %v", err)
+	}
+	relays := []Relay{{MicrodescDigest: "known", Flags: noEd}, {MicrodescDigest: "dropped"}}
+	cache.LoadMicrodescriptors(relays)
+	if !relays[0].HasNtorKey || relays[0].HasEd25519 {
+		t.Error("the identity of a relay that now has the NoEdConsensus flag should be ignored")
+	}
+	if relays[1].HasNtorKey {
+		t.Error("a relay cached without its identity should be fetched again")
 	}
 }
 
