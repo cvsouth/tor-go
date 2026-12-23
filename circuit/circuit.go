@@ -262,7 +262,7 @@ func CreateWithin(timeout time.Duration, l *link.Link, relayInfo *descriptor.Rel
 // The encrypt and write are atomic to prevent interleaving of cipher stream state.
 func (c *Circuit) SendRelay(relayCmd uint8, streamID uint16, data []byte) error {
 	switch relayCmd {
-	case RelayBegin, RelayBeginDir, RelayEstablishRendezvous, RelayIntroduce1:
+	case RelayBegin, RelayBeginDir, RelayResolve, RelayEstablishRendezvous, RelayIntroduce1:
 		c.Link.ExpectAnswer()
 	}
 	c.wmu.Lock()

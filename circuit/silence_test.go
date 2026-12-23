@@ -47,7 +47,7 @@ func TestCellsThatNeedAnAnswer(t *testing.T) {
 		"EXTEND2": {func(c *Circuit) { _ = c.Extend(silentRelay, nil) }, true},
 	}
 	for cmd, want := range map[uint8]bool{
-		RelayBegin: true, RelayBeginDir: true, RelayEstablishRendezvous: true, RelayIntroduce1: true,
+		RelayBegin: true, RelayBeginDir: true, RelayResolve: true, RelayEstablishRendezvous: true, RelayIntroduce1: true,
 		RelayData: false, RelaySendMe: false, RelayEnd: false,
 	} {
 		tests[fmt.Sprintf("relay command %d", cmd)] = test{func(c *Circuit) { _ = c.SendRelay(cmd, 1, nil) }, want}
