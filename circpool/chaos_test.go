@@ -1,6 +1,7 @@
 package circpool
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -37,6 +38,7 @@ type chaosCircuit struct {
 	user     chaosUser // of its first stream
 	firstUse time.Time
 	lastUse  time.Time // when it was last assigned or a stream on it ended
+	ports    []uint16  // that its exit allows, nil for all
 	died     bool      // by itself; the client did not close it
 	closed   int       // how often its link was closed
 }
@@ -69,6 +71,29 @@ func (b *chaosBuilder) Build() (*circuit.Circuit, io.Closer, error) {
 	return circ, closerFunc(func() { b.closed(c) }), nil
 }
 
+// chaosExits is a chaosBuilder whose exits each allow some ports only.
+type chaosExits struct{ *chaosBuilder }
+
+func (b chaosExits) HasExit(port uint16) bool { return port != 6667 }
+
+func (b chaosExits) BuildExit(port uint16) (*circuit.Circuit, io.Closer, func(uint16) bool, error) {
+	circ, link, err := b.Build()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	allowed := []uint16{port}
+	if port == 0 || b.rng.IntN(2) == 0 {
+		allowed = append(allowed, 80, 443)
+	}
+	if b.rng.IntN(3) == 0 {
+		allowed = append(allowed, 22)
+	}
+	b.circuits[circ].ports = allowed
+	return circ, link, func(p uint16) bool { return slices.Contains(allowed, p) }, nil
+}
+
 type closerFunc func()
 
 func (f closerFunc) Close() error { f(); return nil }
@@ -96,8 +121,11 @@ func (b *chaosBuilder) assigned(req Request, circ *circuit.Circuit) {
 	if c.user != user {
 		b.t.Errorf("stream %+v was put on a circuit of %+v", req, c.user)
 	}
-	if age := time.Since(c.firstUse); req.Isolation == "" && age >= 10*time.Minute {
+	if age := time.Since(c.firstUse); age >= 10*time.Minute {
 		b.t.Errorf("new stream on a circuit that has been in use for %v", age)
+	}
+	if c.ports != nil && !user.onion && !slices.Contains(c.ports, req.Port) {
+		b.t.Errorf("stream to port %d was put on a circuit whose exit allows %v", req.Port, c.ports)
 	}
 	if slices.Contains(req.Avoid, circ) {
 		b.t.Error("stream was put on a circuit that it is to avoid")
@@ -140,26 +168,34 @@ func (b *chaosBuilder) stream(a *Assigner, rng *rand.Rand) {
 	hosts := []string{"a.example", "b.example", "c.example", "d.example", "x.onion", "Y.onion."}
 	req := Request{
 		Host:      hosts[rng.IntN(len(hosts))],
-		Port:      []uint16{80, 443}[rng.IntN(2)],
+		Port:      []uint16{80, 443, 22, 25, 6667}[rng.IntN(5)],
 		Isolation: []string{"", "", "", "one", "two", "x.onion"}[rng.IntN(6)],
 	}
 	for range 3 {
+		patience := a.pool.config.GetTimeout
+		if rng.IntN(4) == 0 {
+			patience = time.Duration(rng.IntN(5000)) * time.Millisecond
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), patience)
 		start := time.Now()
-		circ, err := a.Assign(req)
-		if d := time.Since(start); d > 30*time.Second {
-			b.t.Errorf("Assign took %v", d)
+		circ, err := a.AssignContext(ctx, req)
+		cancel()
+		if d := time.Since(start); d > patience {
+			b.t.Errorf("AssignContext took %v, want at most %v", d, patience)
 		}
 		if err != nil {
 			return
 		}
 		b.assigned(req, circ)
 
-		switch rng.IntN(12) {
+		switch rng.IntN(14) {
 		case 0:
 			a.Refused(req, circ)
 		case 1:
 			a.Retire(circ)
 		case 2: // failed for another reason
+		case 12, 13:
+			a.Unresolved(req, circ, rng.IntN(2) == 0)
 		case 3:
 			a.Release(req.Host)
 			return
@@ -186,7 +222,11 @@ func TestAssignerChaos(t *testing.T) {
 				grace = idleGrace
 			}
 			b := &chaosBuilder{t: t, grace: grace, rng: rand.New(rand.NewPCG(seed, 0)), circuits: make(map[*circuit.Circuit]*chaosCircuit)}
-			p := NewPool(b, PoolConfig{Size: size, MaxExtra: maxExtra, Logger: slog.New(slog.DiscardHandler)})
+			var builder CircuitBuilder = b
+			if seed%2 == 1 {
+				builder = chaosExits{b}
+			}
+			p := NewPool(builder, PoolConfig{Size: size, MaxExtra: maxExtra, Logger: slog.New(slog.DiscardHandler)})
 			a := NewAssigner(p)
 
 			var wg sync.WaitGroup
@@ -205,7 +245,7 @@ func TestAssignerChaos(t *testing.T) {
 			if n := b.open(); n > size {
 				t.Errorf("%d circuits are open long after the last stream, want at most %d", n, size)
 			}
-			for _, req := range []Request{{Host: "a.example"}, {Host: "x.onion"}, {Host: "a.example", Isolation: "one"}} {
+			for _, req := range []Request{{Host: "a.example", Port: 80}, {Host: "a.example", Port: 22}, {Host: "x.onion"}, {Host: "a.example", Port: 443, Isolation: "one"}} {
 				if _, err := a.Assign(req); err != nil {
 					t.Errorf("afterwards: %+v: %v", req, err)
 				}

@@ -1,6 +1,7 @@
 package circpool
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -24,6 +25,10 @@ const (
 	// sweepInterval is how often circuits are checked for being due to retire,
 	// or for having become unused.
 	sweepInterval = 5 * time.Second
+
+	// shareAfter is how long a stream to another host waits for a circuit of its own
+	// before it shares one, if there is one that takes it.
+	shareAfter = 30 * time.Second
 
 	// Circuits that are added because no exit at hand takes a destination are
 	// limited to addBurst at once and one per addInterval after that. Without a
@@ -140,10 +145,9 @@ func (u *assignment) idle(grace time.Duration) bool {
 // used on top of those, so that they do not take the place of the ones for the web.
 //
 // A circuit gets no new streams once the pool's MaxAge has passed since its
-// first use, so that a host does not see the same exit for ever. An isolated
-// circuit is one session of an application, which a change of exit could break,
-// so for those the time counts from the last use. In both cases the circuit is
-// destroyed only after its last stream has ended.
+// first use, so that a host does not see the same exit for ever. As in C Tor, that
+// includes isolated circuits. The circuit is destroyed only after its last stream
+// has ended.
 type Assigner struct {
 	pool     *Pool
 	grace    time.Duration // idleGrace, except in tests
@@ -198,10 +202,21 @@ func (a *Assigner) AssignCircuit(origin string) (*circuit.Circuit, error) {
 // It waits up to the pool's GetTimeout for a circuit, without holding up
 // requests for which there already is one.
 func (a *Assigner) Assign(req Request) (*circuit.Circuit, error) {
+	return a.AssignContext(context.Background(), req)
+}
+
+// AssignContext is Assign for a caller that may stop waiting sooner, when ctx is
+// done.
+func (a *Assigner) AssignContext(ctx context.Context, req Request) (*circuit.Circuit, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err // so that no circuit is set aside for nothing
+	}
 	if isOnion(req.Host) {
 		req.Port = 0 // no exit is involved
 	}
-	deadline := time.Now().Add(a.pool.config.GetTimeout)
+	a.pool.noteUse()
+	ctx, cancel := context.WithTimeout(ctx, a.pool.config.GetTimeout)
+	defer cancel()
 	for {
 		a.mu.Lock()
 		u, want, err := a.pick(req)
@@ -215,16 +230,21 @@ func (a *Assigner) Assign(req Request) (*circuit.Circuit, error) {
 			return u.circ, nil
 		}
 		if want != nil {
-			return a.fetch(req, *want, deadline)
+			circ, err := a.fetch(ctx, req, *want)
+			if errors.Is(err, errKeepWaiting) {
+				continue
+			}
+			return circ, err
 		}
 
 		// Another call is getting a circuit this stream may be able to use.
-		timer := time.NewTimer(time.Until(deadline))
 		select {
 		case <-changed:
-			timer.Stop()
-		case <-timer.C:
-			return nil, fmt.Errorf("no circuits available: %w", timeoutError(a.pool.lastBuildError(a.pool.poolPort(req.Port))))
+		case <-ctx.Done():
+			a.pool.mu.Lock()
+			err := a.pool.waitError(ctx.Err(), a.pool.poolPort(req.Port))
+			a.pool.mu.Unlock()
+			return nil, fmt.Errorf("no circuits available: %w", err)
 		}
 	}
 }
@@ -411,10 +431,19 @@ func (a *Assigner) makeRoom(req Request, limited bool) (*fetch, error) {
 	return &fetch{extra: true, port: a.pool.poolPort(req.Port)}, nil
 }
 
+// errKeepWaiting is returned by fetch if there is still time to get a circuit.
+var errKeepWaiting = errors.New("no circuit yet")
+
 // fetch gets a fresh circuit from the pool for a stream whose key pick has
 // marked as waiting. It must be called without a.mu, because it can block.
-func (a *Assigner) fetch(req Request, want fetch, deadline time.Time) (*circuit.Circuit, error) {
-	entry, err := a.pool.getBefore(deadline, want.extra, want.port)
+func (a *Assigner) fetch(ctx context.Context, req Request, want fetch) (*circuit.Circuit, error) {
+	wait := ctx
+	if !want.extra {
+		var cancel context.CancelFunc
+		wait, cancel = context.WithTimeout(ctx, shareAfter)
+		defer cancel()
+	}
+	entry, err := a.pool.getBefore(wait, want.extra, want.port)
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -428,10 +457,14 @@ func (a *Assigner) fetch(req Request, want fetch, deadline time.Time) (*circuit.
 	// Pool exhausted - fall back to least-loaded (reuse existing), unless the
 	// stream asked for isolation.
 	if req.Isolation == "" {
+		a.retireExpired()
 		if u := a.leastUsed(req); u != nil {
 			a.assign(req, u)
 			return u.circ, nil
 		}
+	}
+	if wait.Err() != nil && ctx.Err() == nil {
+		return nil, errKeepWaiting
 	}
 	return nil, fmt.Errorf("no circuits available: %w", err)
 }
@@ -565,13 +598,7 @@ func (a *Assigner) close(u *assignment) {
 func (a *Assigner) retireExpired() {
 	maxAge := a.pool.config.MaxAge
 	for u := range a.circuits {
-		if !isCircuitHealthy(u.circ) {
-			a.retire(u)
-		} else if u.isolated {
-			if u.circ.StreamCount() == 0 && time.Since(u.lastUse) >= maxAge {
-				a.retire(u)
-			}
-		} else if time.Since(u.firstUse) >= maxAge {
+		if !isCircuitHealthy(u.circ) || time.Since(u.firstUse) >= maxAge {
 			a.retire(u)
 		}
 	}

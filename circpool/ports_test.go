@@ -242,7 +242,7 @@ func TestCallsForDifferentPortsAllGetTheirs(t *testing.T) {
 	for i := range 40 {
 		port := []uint16{0, 22, 993, 6697}[i%4]
 		go func() {
-			entry, err := p.getBefore(time.Now().Add(10*time.Second), true, port)
+			entry, err := getWithin(p, 10*time.Second, true, port)
 			if err == nil && !entry.serves(port) {
 				err = errors.New("circuit does not allow the port")
 			}
@@ -274,7 +274,7 @@ func TestCircuitForAnotherPortDoesNotUseUpTheWakeup(t *testing.T) {
 		var wg sync.WaitGroup
 		for _, port := range []uint16{22, 993} { // in the order in which they wait
 			wg.Go(func() {
-				if _, err := p.getBefore(start.Add(20*time.Second), true, port); err != nil {
+				if _, err := getWithin(p, 20*time.Second, true, port); err != nil {
 					t.Errorf("port %d: the builder works, but: %v", port, err)
 				}
 				if d := time.Since(start); d != builder.delays[port] {
@@ -304,7 +304,7 @@ func TestLeftoverCircuitForAPortIsNoStockForTheWeb(t *testing.T) {
 	p.ready = append(p.ready, leftover)
 	p.mu.Unlock()
 
-	entry, err := p.getBefore(time.Now().Add(5*time.Second), true, 0)
+	entry, err := getWithin(p, 5*time.Second, true, 0)
 	if err != nil {
 		t.Fatalf("the builder works, but: %v", err)
 	}
@@ -320,9 +320,8 @@ func TestSilentExitsForOnePortLeaveRoomForOthers(t *testing.T) {
 		builder := &exitBuilder{silent: []uint16{22}}
 		p := NewPool(builder, PoolConfig{Size: 3})
 		defer p.Close()
-		deadline := time.Now().Add(p.config.GetTimeout)
 		for range 2 * maxBuilds {
-			go func() { _, _ = p.getBefore(deadline, true, 22) }()
+			go func() { _, _ = getWithin(p, p.config.GetTimeout, true, 22) }()
 		}
 		synctest.Wait()
 
@@ -330,7 +329,7 @@ func TestSilentExitsForOnePortLeaveRoomForOthers(t *testing.T) {
 		results := make(chan error)
 		for i := range 20 {
 			go func() {
-				_, err := p.getBefore(deadline, true, []uint16{0, 993}[i%2])
+				_, err := getWithin(p, p.config.GetTimeout, true, []uint16{0, 993}[i%2])
 				results <- err
 			}()
 		}
@@ -351,12 +350,12 @@ func TestSilentExitsForOnePortLeaveRoomForOthers(t *testing.T) {
 func TestFailingPortsAreRetriedInTurn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		builder := &exitBuilder{broken: []uint16{0, 22, 993}}
-		p := NewPool(builder, PoolConfig{Size: 3})
+		p := NewPool(builder, PoolConfig{Size: 3, GetTimeout: 30 * time.Second})
 		defer p.Close()
 		done := make(chan error)
 		for _, port := range []uint16{0, 22, 993} {
 			go func() {
-				_, err := p.getBefore(time.Now().Add(p.config.GetTimeout), true, port)
+				_, err := getWithin(p, p.config.GetTimeout, true, port)
 				done <- err
 			}()
 		}

@@ -3,9 +3,11 @@ package circpool
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"slices"
 	"sync"
 	"time"
@@ -39,7 +41,7 @@ type ExitBuilder interface {
 type PoolConfig struct {
 	Size       int           // Number of ready circuits to maintain (default 3)
 	MaxAge     time.Duration // Max time a circuit waits in the pool, or is given new streams by an Assigner (default 10 minutes)
-	GetTimeout time.Duration // Max time to wait for a circuit (default 30s)
+	GetTimeout time.Duration // Max time to wait for a circuit (default 90s)
 
 	// MaxExtra limits the circuits an Assigner uses on top of Size (default 64).
 	// Those are the circuits of isolated streams, and circuits that take no new
@@ -58,7 +60,7 @@ func (c *PoolConfig) defaults() {
 		c.MaxAge = 10 * time.Minute
 	}
 	if c.GetTimeout <= 0 {
-		c.GetTimeout = 30 * time.Second
+		c.GetTimeout = 90 * time.Second
 	}
 	if c.MaxExtra <= 0 {
 		c.MaxExtra = 64
@@ -138,6 +140,14 @@ const (
 	// take turns; those of others go on.
 	minRetryWait = 500 * time.Millisecond
 	maxRetryWait = 5 * time.Second
+	// maxIdleRetryWait is the limit for that wait while no call waits for a circuit,
+	// so that a client without a network does not keep trying for nothing.
+	maxIdleRetryWait = time.Minute
+
+	// readyTime is for how long after its last use a pool keeps circuits ready. It is
+	// up to twice that, at random, so that the end does not show when the last use was.
+	// C Tor does the same (nf_conntimeout_clients).
+	readyTime = 30 * time.Minute
 )
 
 // demand is about the circuits that are needed for one port.
@@ -148,7 +158,9 @@ type demand struct {
 	tried    time.Time // when the last build began
 }
 
-// Pool maintains a set of pre-built circuits ready for immediate use.
+// Pool maintains a set of pre-built circuits ready for immediate use. It replaces
+// those that die or expire until it has not been used for half an hour to an hour.
+// After that the next use has to wait for a circuit.
 //
 // Close forcibly destroys all circuits, including those currently checked out
 // via Get. Callers holding such circuits will see errors on subsequent
@@ -164,7 +176,10 @@ type Pool struct {
 	demands      map[uint16]*demand              // by port, 0 being the web ports; that one is always there
 	building     int                             // builds in progress, for all ports
 	retryWait    time.Duration                   // current wait between builds after a failure
-	retryAt      time.Time                       // when the next build can start then
+	retried      time.Time                       // when that wait began
+	waiting      int                             // calls of getBefore in progress
+	lastUse      time.Time                       // see noteUse
+	readyFor     time.Duration                   // how long after lastUse to keep circuits ready
 	closed       bool
 	fillerSignal chan struct{}
 	done         chan struct{}
@@ -191,9 +206,7 @@ func NewPool(builder CircuitBuilder, config PoolConfig) *Pool {
 		done:         make(chan struct{}),
 	}
 	p.cond = sync.NewCond(&p.mu)
-
-	// Signal filler to start initial fill.
-	p.signalFiller()
+	p.noteUse() // which starts the initial fill
 
 	p.wg.Add(1)
 	go p.filler()
@@ -203,7 +216,10 @@ func NewPool(builder CircuitBuilder, config PoolConfig) *Pool {
 // Get returns an available circuit, blocking up to GetTimeout if none are
 // ready. Returns an error if the pool is closed or the timeout expires.
 func (p *Pool) Get() (*circuit.Circuit, error) {
-	entry, err := p.getBefore(time.Now().Add(p.config.GetTimeout), false, 0)
+	p.noteUse()
+	ctx, cancel := context.WithTimeout(context.Background(), p.config.GetTimeout)
+	defer cancel()
+	entry, err := p.getBefore(ctx, false, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -226,12 +242,23 @@ func (p *Pool) hasExit(port uint16) bool {
 	return !ok || p.poolPort(port) == 0 || exits.HasExit(port)
 }
 
-// getBefore is Get with an explicit deadline and port. An extra circuit does not
-// count towards Size: the pool builds one more to take its place. Only for an
-// extra circuit can the port be other than 0.
-func (p *Pool) getBefore(deadline time.Time, extra bool, port uint16) (*poolEntry, error) {
+// getBefore is Get with an explicit port, and waits until ctx is done. An extra
+// circuit does not count towards Size: the pool builds one more to take its place.
+// Only for an extra circuit can the port be other than 0.
+func (p *Pool) getBefore(ctx context.Context, extra bool, port uint16) (*poolEntry, error) {
+	// This has to hold the lock: otherwise it can run before Wait listens, and this
+	// call would sleep on.
+	stop := context.AfterFunc(ctx, func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.cond.Broadcast()
+	})
+	defer stop()
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.waiting++
+	defer func() { p.waiting-- }()
 
 	d := p.demands[port]
 	if d == nil {
@@ -255,28 +282,18 @@ func (p *Pool) getBefore(deadline time.Time, extra bool, port uint16) (*poolEntr
 			return nil, fmt.Errorf("pool is closed")
 		}
 
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return nil, timeoutError(d.err)
+		if err := ctx.Err(); err != nil {
+			return nil, p.waitError(err, port)
 		}
 
-		if extra {
-			p.signalFiller() // the pool may be up to Size and still have none ready
-		}
+		// The pool may be up to Size and still have none ready, or be in a long wait
+		// between builds that fail.
+		p.signalFiller()
 
-		// Wait with timeout using a timer that broadcasts on expiry. It has to
-		// hold the lock for that: otherwise it can fire before Wait listens, and
-		// this call would sleep on.
-		timer := time.AfterFunc(remaining, func() {
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			p.cond.Broadcast()
-		})
 		if p.beforeWait != nil {
 			p.beforeWait()
 		}
 		p.cond.Wait()
-		timer.Stop()
 	}
 }
 
@@ -312,24 +329,19 @@ func (p *Pool) takeReady(port uint16) *poolEntry {
 	return p.take(false, port)
 }
 
-// timeoutError returns the error for a call that waited for a circuit in vain.
-// buildErr is the reason for the last failed build, if any.
-func timeoutError(buildErr error) error {
-	if buildErr != nil {
-		return fmt.Errorf("timeout waiting for circuit, last build failed: %w", buildErr)
+// waitError returns the error for a call that waited in vain for a circuit for the
+// port, until its context was done with err. Caller must hold p.mu.
+func (p *Pool) waitError(err error, port uint16) error {
+	d := p.demands[port]
+	switch {
+	case !errors.Is(err, context.DeadlineExceeded):
+		return err
+	case d != nil && d.err != nil:
+		return fmt.Errorf("timeout waiting for circuit: last build failed: %w", d.err)
+	case d != nil && d.building > 0:
+		return fmt.Errorf("timeout waiting for circuit: builds in progress: %d", d.building)
 	}
-	return fmt.Errorf("timeout waiting for circuit")
-}
-
-// lastBuildError returns why the last build for the port failed, or nil if it
-// succeeded.
-func (p *Pool) lastBuildError(port uint16) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if d := p.demands[port]; d != nil {
-		return d.err
-	}
-	return nil
+	return errors.New("timeout waiting for circuit")
 }
 
 // Return gives a circuit back to the pool. If the circuit is still healthy
@@ -439,29 +451,45 @@ func (p *Pool) signalFiller() {
 	}
 }
 
-// filler is the background goroutine that keeps the pool filled to config.Size.
-// It blocks on fillerSignal rather than polling.
+// noteUse has the pool keep circuits ready from now on, for some time: see
+// readyTime.
+func (p *Pool) noteUse() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if time.Since(p.lastUse) >= p.readyFor {
+		p.readyFor = readyTime + rand.N(readyTime)
+		p.signalFiller()
+	}
+	p.lastUse = time.Now()
+}
+
+// filler is the background goroutine that keeps the pool filled to config.Size. It
+// runs when signalled, and now and then to replace circuits that have expired or died.
 func (p *Pool) filler() {
 	defer p.wg.Done()
 
+	timer := time.NewTimer(sweepInterval)
+	defer timer.Stop()
 	for {
 		select {
 		case <-p.done:
 			return
 		case <-p.fillerSignal:
+		case <-timer.C:
 		}
 
 		p.evictExpired()
-		p.startBuilds()
+		timer.Reset(p.startBuilds())
 	}
 }
 
 // startBuilds starts a build for each circuit that the pool lacks or that a call
-// waits for, unless builds fail: see minRetryWait.
-func (p *Pool) startBuilds() {
+// waits for, unless builds fail: see minRetryWait. It returns how long to wait
+// before calling it again, if nothing happens until then.
+func (p *Pool) startBuilds() time.Duration {
 	select {
 	case <-p.done:
-		return // Close would wait for them
+		return sweepInterval // Close would wait for them
 	default:
 	}
 	p.mu.Lock()
@@ -481,18 +509,25 @@ func (p *Pool) startBuilds() {
 			p.startBuild(port, d)
 		}
 	}
-	// If it is too early to retry, delayRetry has set a timer.
-	if retry != nil && p.building < maxBuilds && !time.Now().Before(p.retryAt) {
-		p.delayRetry()
-		p.startBuild(retryPort, retry)
+	if retry == nil || p.building >= maxBuilds {
+		return sweepInterval
 	}
+	if early := time.Until(p.retryAt()); early > 0 {
+		return min(early, sweepInterval)
+	}
+	p.delayRetry()
+	p.startBuild(retryPort, retry)
+	return sweepInterval
 }
 
 // lacking returns how many builds to start for the port. Caller must hold p.mu.
 func (p *Pool) lacking(port uint16, d *demand) int {
 	need, limit := d.waiting, maxPortBuilds
 	if port == 0 {
-		need, limit = need+max(p.config.Size-len(p.inUse), 0), maxBuilds
+		limit = maxBuilds
+		if time.Since(p.lastUse) < p.readyFor {
+			need += max(p.config.Size-len(p.inUse), 0)
+		}
 	}
 	for _, entry := range p.ready {
 		if entry.serves(port) {
@@ -518,12 +553,19 @@ func (p *Pool) forgetDemand(port uint16, d *demand) {
 	}
 }
 
-// delayRetry sets when the next build can start if builds fail. Caller must hold
-// p.mu.
+// delayRetry starts the wait before the next build, which is twice as long as the
+// last one. Caller must hold p.mu.
 func (p *Pool) delayRetry() {
-	p.retryWait = min(max(2*p.retryWait, minRetryWait), maxRetryWait)
-	p.retryAt = time.Now().Add(p.retryWait)
-	time.AfterFunc(p.retryWait, p.signalFiller)
+	p.retryWait = min(max(2*p.retryWait, minRetryWait), maxIdleRetryWait)
+	p.retried = time.Now()
+}
+
+// retryAt returns when that wait is over. Caller must hold p.mu.
+func (p *Pool) retryAt() time.Time {
+	if p.waiting > 0 {
+		return p.retried.Add(min(p.retryWait, maxRetryWait))
+	}
+	return p.retried.Add(p.retryWait)
 }
 
 // build builds one circuit for the port and adds it to those that are ready.
@@ -564,11 +606,14 @@ const buildWarnInterval = time.Minute
 func (p *Pool) noteBuild(d *demand, err error) {
 	failed := d.err != nil
 	d.err = err
-	if err != nil && !failed && !time.Now().Before(p.retryAt) {
+	if err != nil && !failed && !time.Now().Before(p.retryAt()) {
 		p.retryWait = 0
 		p.delayRetry()
 	}
 	if err == nil {
+		if failed {
+			p.retryWait = 0 // the network is back, so do not keep others waiting
+		}
 		if failed && p.warned {
 			p.warned = false
 			p.config.Logger.Info("pool: circuits can be built again")
