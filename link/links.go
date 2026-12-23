@@ -41,10 +41,10 @@ type sharedLink struct {
 	err   error
 
 	// Guarded by Links.mu.
-	shares    int
-	openedAt  time.Time
-	createdAt time.Time   // When a circuit was last created on the link
-	idle      *time.Timer // Closes the link; nil if it has circuits
+	shares   int
+	openedAt time.Time
+	created  int         // How many circuits were created on the link
+	idle     *time.Timer // Closes the link; nil if it has circuits
 }
 
 // Share is the part that one circuit has in a link. The circuit must not close
@@ -57,7 +57,7 @@ type Share struct {
 
 	links   *Links
 	shared  *sharedLink
-	began   time.Time
+	created int // shared.created when the circuit began
 	release sync.Once
 }
 
@@ -65,7 +65,7 @@ type Share struct {
 // there is none. Calls at the same time wait for the same handshake, and all get
 // its error if it fails.
 func (ls *Links) Get(relay Relay, logger *slog.Logger) (*Share, error) {
-	share := &Share{links: ls, began: time.Now()}
+	share := &Share{links: ls}
 
 	ls.mu.Lock()
 	s := ls.open[relay]
@@ -83,7 +83,7 @@ func (ls *Links) Get(relay Relay, logger *slog.Logger) (*Share, error) {
 	}
 	s.shares++
 	s.stopIdle()
-	share.shared, share.Reused = s, s.link != nil
+	share.shared, share.Reused, share.created = s, s.link != nil, s.created
 	ls.mu.Unlock()
 
 	if first {
@@ -173,7 +173,7 @@ func (s *sharedLink) stopIdle() {
 func (sh *Share) Created() {
 	sh.links.mu.Lock()
 	defer sh.links.mu.Unlock()
-	sh.shared.createdAt = time.Now()
+	sh.shared.created++
 }
 
 // CreateFailed reports that the relay did not create the circuit. Unless it has
@@ -183,7 +183,7 @@ func (sh *Share) Created() {
 func (sh *Share) CreateFailed() bool {
 	sh.links.mu.Lock()
 	defer sh.links.mu.Unlock()
-	if sh.shared.createdAt.After(sh.began) {
+	if sh.shared.created != sh.created { // Not times: they can be equal, as some clocks tick coarsely
 		return false
 	}
 	sh.links.retire(sh.shared)
