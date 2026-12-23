@@ -534,6 +534,13 @@ func TestStreamLevelSendMeStillPerStream(t *testing.T) {
 	}
 }
 
+func TestBeginRefusesNUL(t *testing.T) {
+	// The circuit is nil, so this panics if anything is sent.
+	if _, err := Begin(nil, "name.onion\x00.example:80"); err == nil {
+		t.Fatal("accepted a target that the relay would read as name.onion")
+	}
+}
+
 func TestBeginFailsOnRelayEnd(t *testing.T) {
 	const circID = uint32(0x80000001)
 	reader := newChannelCellReader()
