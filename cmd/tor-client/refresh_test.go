@@ -156,3 +156,24 @@ func TestRefreshConsensusFailures(t *testing.T) {
 		})
 	}
 }
+
+// TestRefreshConsensusBackOffRestarts verifies that a long outage does not slow
+// down the first retry of a later one.
+func TestRefreshConsensusBackOffRestarts(t *testing.T) {
+	var attempts []time.Time
+	success := -1 // index of the attempt that succeeded
+	fetch := func() (*directory.Consensus, error) {
+		attempts = append(attempts, time.Now())
+		if success < 0 && time.Since(attempts[0]) > 12*time.Hour {
+			success = len(attempts) - 1
+			return latestConsensus(), nil
+		}
+		return nil, errors.New("unreachable")
+	}
+	inRefreshTest(t, fetch, func(*testing.T, *circuitBuilder) { time.Sleep(24 * time.Hour) })
+
+	failed, retried := attempts[success+1], attempts[success+2]
+	if wait := retried.Sub(failed); wait > minRefreshRetry+time.Second {
+		t.Fatalf("first retry of the second outage came after %s", wait)
+	}
+}
