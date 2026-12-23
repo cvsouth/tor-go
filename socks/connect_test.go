@@ -103,7 +103,7 @@ type fakeNetwork struct {
 
 	mu       sync.Mutex
 	built    int
-	allows   []func(port uint16) bool // policies of the exits, if they have any
+	allows   map[int]func(port uint16) bool // policies of the exits, by number, if they have any
 	begins   []begin
 	received []byte        // stream data from clients
 	ended    chan struct{} // receives a value for each RELAY_END from clients
@@ -486,7 +486,10 @@ func (n policyNetwork) BuildExit(port uint16) (*circuit.Circuit, io.Closer, func
 	allows := func(p uint16) bool { return p == port || port == 0 && (p == 80 || p == 443) }
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	n.allows = append(n.allows, allows)
+	if n.allows == nil {
+		n.allows = make(map[int]func(uint16) bool)
+	}
+	n.allows[int(circ.ID&^0x80000000)] = allows // Build may have been called again since
 	return circ, link, allows, err
 }
 
@@ -511,7 +514,7 @@ func TestExitIsChosenByPort(t *testing.T) {
 	}
 	for _, b := range n.begins {
 		_, port, _ := net.SplitHostPort(b.target)
-		if p, _ := strconv.Atoi(port); !n.allows[b.exit-1](uint16(p)) {
+		if p, _ := strconv.Atoi(port); !n.allows[b.exit](uint16(p)) {
 			t.Errorf("exit %d was asked for %s, which its policy does not allow", b.exit, b.target)
 		}
 	}
