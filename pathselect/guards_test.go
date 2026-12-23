@@ -169,26 +169,38 @@ func TestGuardsUseNextWhileFirstFails(t *testing.T) {
 }
 
 // TestGuardsResistWalk is about an attacker who makes connections fail until the
-// client reaches a guard of theirs.
+// client reaches a guard of theirs. They may let each guard work for one circuit
+// first, so that the client counts it as used.
 func TestGuardsResistWalk(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		n := newGuardNet(t, 300)
-		n.works = func([20]byte) bool { return false }
-		start := time.Now()
-		for _, tc := range []struct {
-			after time.Duration
-			most  int
-		}{{29 * time.Second, 3}, {time.Minute, 4}, {time.Hour, 9}, {24 * time.Hour, 14}, {30 * 24 * time.Hour, minSample}} {
-			n.keepConnecting(tc.after - time.Since(start))
-			if len(n.tried) > tc.most {
-				t.Errorf("client connected to %d guards within %v, want at most %d", len(n.tried), tc.after, tc.most)
+	for _, workOnce := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			n := newGuardNet(t, 300)
+			used := make(map[[20]byte]bool)
+			n.works = func(id [20]byte) bool { return workOnce && !used[id] }
+			start := time.Now()
+			for _, tc := range []struct {
+				after time.Duration
+				most  int
+			}{{29 * time.Second, 3}, {time.Minute, 4}, {time.Hour, 9}, {24 * time.Hour, 14}, {30 * 24 * time.Hour, minSample}} {
+				for time.Since(start) < tc.after {
+					if id, ok := n.keepConnecting(tc.after - time.Since(start)); ok {
+						used[id] = true
+					}
+				}
+				if len(n.tried) > tc.most {
+					t.Errorf("each guard works once: %v: client connected to %d guards within %v, want at most %d",
+						workOnce, len(n.tried), tc.after, tc.most)
+				}
+				n.renewConsensus()
 			}
-			n.renewConsensus()
-		}
-		if len(n.guards.sample) != minSample {
-			t.Errorf("failures made the sample grow to %d guards", len(n.guards.sample))
-		}
-	})
+			if len(n.guards.sample) != minSample {
+				t.Errorf("failures made the sample grow to %d guards", len(n.guards.sample))
+			}
+			if workOnce && len(used) < primaryGuards {
+				t.Errorf("only %d guards worked, so this tested nothing", len(used))
+			}
+		})
+	}
 }
 
 // TestGuardsAfterOutage checks that the client is soon back on its first guard,
