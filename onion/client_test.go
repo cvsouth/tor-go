@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -221,6 +223,112 @@ func TestClientClosesOldCircuit(t *testing.T) {
 
 // TestClientSilentLink checks that no more streams go on a circuit whose link has
 // stopped delivering anything. The circuit may still recover.
+// closeTest is a clientTest that checks that the client does nothing on the network
+// after Close, except on the streams that are open.
+type closeTest struct {
+	*clientTest
+	closed atomic.Bool
+}
+
+func testClose(t *testing.T, f func(c *closeTest)) {
+	testClient(t, 3, func(ct *clientTest) {
+		c := &closeTest{clientTest: ct}
+		c.network.build = func(string) error {
+			if c.closed.Load() {
+				t.Error("a circuit is built after Close")
+			}
+			return nil
+		}
+		c.network.begin = func(int) uint8 {
+			if c.closed.Load() {
+				t.Error("a stream is opened after Close")
+			}
+			return circuit.RelayConnected
+		}
+		f(c)
+
+		c.close() // Again
+		for range 10 {
+			if _, err := c.Connect(c.svc.addr, 80, ""); !errors.Is(err, net.ErrClosed) {
+				t.Errorf("Connect after Close: %v, want net.ErrClosed", err)
+			}
+		}
+		time.Sleep(connectTimeout) // In case an attempt goes on without a caller
+	})
+}
+
+func (c *closeTest) close() {
+	c.closed.Store(true)
+	c.Close()
+}
+
+func TestClientClose(t *testing.T) {
+	t.Run("idle circuits", func(t *testing.T) {
+		testClose(t, func(c *closeTest) {
+			_ = c.connect("").Close()
+			_ = c.connect("other").Close()
+			time.Sleep(circuitLinger)
+			c.checkOpen(2)
+			c.close()
+			c.checkOpen(0)
+		})
+	})
+	t.Run("end of an upload", func(t *testing.T) {
+		testClose(t, func(c *closeTest) {
+			_ = c.connect("").Close()
+			c.close()
+			time.Sleep(circuitLinger - time.Second)
+			c.checkOpen(1)
+			time.Sleep(2 * time.Second)
+			c.checkOpen(0)
+		})
+	})
+	t.Run("open stream", func(t *testing.T) {
+		testClose(t, func(c *closeTest) {
+			conn := c.connect("")
+			c.close()
+			for range 10 { // The circuit could take another stream
+				_, _ = c.Connect(c.svc.addr, 80, "")
+			}
+			time.Sleep(2 * circuitReuse)
+			c.checkWorks(conn, "still here")
+			_ = conn.Close()
+			time.Sleep(circuitLinger + time.Second)
+			c.checkOpen(0)
+		})
+	})
+
+	connecting := func(t *testing.T, prepare func(n *simNet)) {
+		testClose(t, func(c *closeTest) {
+			prepare(c.network)
+			var closed time.Time
+			time.AfterFunc(time.Second, func() {
+				closed = time.Now()
+				c.close()
+			})
+			_, err := c.Connect(c.svc.addr, 80, "")
+			if !errors.Is(err, net.ErrClosed) || !time.Now().Equal(closed) {
+				t.Errorf("Connect ended %v after Close with %v, want net.ErrClosed at once", time.Since(closed), err)
+			}
+			time.Sleep(connectTimeout) // A build that has begun cannot be interrupted
+			c.checkOpen(0)
+		})
+	}
+	t.Run("circuit is being built", func(t *testing.T) {
+		connecting(t, func(n *simNet) {
+			check := n.build
+			n.build = func(addr string) error {
+				_ = check(addr)
+				time.Sleep(targetTimeout / 2)
+				return nil
+			}
+		})
+	})
+	t.Run("stream is being opened", func(t *testing.T) {
+		connecting(t, func(n *simNet) { n.begin = func(int) uint8 { return 0 } })
+	})
+}
+
 func TestClientSilentLink(t *testing.T) {
 	testClient(t, 3, func(c *clientTest) {
 		first := c.connect("")

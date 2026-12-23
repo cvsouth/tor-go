@@ -256,6 +256,9 @@ type timedBuilder struct {
 }
 
 func (b *timedBuilder) BuildCircuit(target *descriptor.RelayInfo) (*BuiltCircuit, error) {
+	if err := b.ctx.Err(); err != nil {
+		return nil, fmt.Errorf("build circuit: %w", err)
+	}
 	ctx := b.ctx
 	if target != nil {
 		var cancel context.CancelFunc
