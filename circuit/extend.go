@@ -104,6 +104,7 @@ func (c *Circuit) Extend(relayInfo *descriptor.RelayInfo, logger *slog.Logger) e
 	if err != nil {
 		return fmt.Errorf("init new hop: %w", err)
 	}
+	hop.addr = orAddr(relayInfo)
 
 	c.wmu.Lock()
 	c.rmu.Lock()

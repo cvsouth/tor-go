@@ -2,12 +2,15 @@ package link
 
 import (
 	"bufio"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -395,6 +398,14 @@ func HandshakeWithPinning(addr string, expectedEd25519 []byte, logger *slog.Logg
 	return l, nil
 }
 
+// randomServerName returns a name in the form that C Tor sends, which is made up
+// for each connection: 4 to 25 base32 characters between "www." and ".com". A
+// connection without a server name would stand out.
+func randomServerName() string {
+	n, _ := rand.Int(rand.Reader, big.NewInt(25-4+1)) // crypto/rand never fails
+	return "www." + strings.ToLower(rand.Text()[:4+n.Int64()]) + ".com"
+}
+
 // dialTLS establishes a TLS connection to the given address and returns the
 // connection, the TCP connection underneath it, and the SHA-256 hash of the
 // peer's TLS certificate.
@@ -407,6 +418,7 @@ func dialTLS(addr string, logger *slog.Logger) (*tls.Conn, *deadlineConn, [32]by
 	tcpConn := &deadlineConn{Conn: rawConn, timeout: writeTimeout}
 
 	tlsConfig := &tls.Config{
+		ServerName: randomServerName(),
 		// Tor relays use self-signed certificates. Authentication is performed
 		// post-TLS via the CERTS cell Ed25519 identity chain (tor-spec §4.2),
 		// not through the TLS PKI. InsecureSkipVerify is required by the Tor
