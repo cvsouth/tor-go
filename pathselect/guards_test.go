@@ -541,6 +541,27 @@ func TestGuardsCountOneFailure(t *testing.T) {
 	})
 }
 
+// TestGuardsCountOneQuickFailure is the same for circuits that fail at once, before
+// the clock ticks. That of Windows ticks coarsely.
+func TestGuardsCountOneQuickFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newGuardNet(t, 300)
+		first, _ := n.connect(&exit)
+		n.guards.Succeeded(n.sampled()[1]) // The network is up, so failures add up
+
+		began := time.Now()
+		n.guards.Failed(first, began)
+		g := n.guards.find(first)
+		delay := g.retryDelay
+		for range 20 {
+			n.guards.Failed(first, began)
+		}
+		if delay == 0 || g.retryDelay != delay {
+			t.Errorf("after 20 more reports of one failure: retry after %v, want %v", g.retryDelay, delay)
+		}
+	})
+}
+
 func TestGuardsSampleSize(t *testing.T) {
 	// With 200 guards, 180 are left when the first sample is gone, and 20% of that is 36.
 	for _, tc := range []struct{ relays, want int }{{1, 1}, {10, 10}, {200, 36}, {2000, maxSample}} {
