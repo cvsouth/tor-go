@@ -30,6 +30,14 @@ func (n *linkNet) serve(answer bool) <-chan cell.Cell {
 	return cells
 }
 
+// stopPadding has the relay behind the newest link send nothing more by itself.
+func (n *linkNet) stopPadding() {
+	synctest.Wait()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.padding[len(n.padding)-1].Stop()
+}
+
 func (n *linkNet) sendPadding() {
 	n.t.Helper()
 	if err := cell.NewWriter(n.relays[len(n.relays)-1]).WriteCell(cell.NewFixedCell(0, cell.CmdPadding)); err != nil {
@@ -55,9 +63,10 @@ func TestDeadLinkIsReplacedAndClosed(t *testing.T) {
 		l, cells := share.Link, n.serve(false)
 		time.Sleep(24 * time.Hour)
 		if isSilent(l) {
-			t.Fatal("link counts as silent although no answer is due")
+			t.Fatal("link counts as silent although padding arrives")
 		}
 
+		n.stopPadding()
 		l.ExpectAnswer()
 		time.Sleep(testAfter - time.Millisecond)
 		l.ExpectAnswer() // Must not start again
@@ -128,6 +137,7 @@ func TestSilentLinkIsReported(t *testing.T) {
 		n.serve(false)
 		n.handshake = 0 // OnSilent must not block
 		time.Sleep(time.Hour)
+		n.stopPadding()
 		l.ExpectAnswer()
 		time.Sleep(testAfter + silentAfter)
 		if !isSilent(l) || reports != 1 {
@@ -146,6 +156,7 @@ func TestAnsweredTestKeepsLink(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newLinkNet(t)
 		l, cells := n.get(testRelay).Link, n.serve(true)
+		n.stopPadding()
 		for range 3 {
 			l.ExpectAnswer()
 			time.Sleep(time.Hour)
@@ -173,6 +184,7 @@ func TestAnyCellKeepsLink(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newLinkNet(t)
 		l, cells := n.get(testRelay).Link, n.serve(false)
+		n.stopPadding()
 		for range 100 {
 			l.ExpectAnswer()
 			time.Sleep(testAfter + silentAfter - ms)
@@ -212,6 +224,7 @@ func TestBlockedWriteOnDeadLink(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newLinkNet(t)
 		l := n.get(testRelay).Link
+		n.stopPadding()
 		blocked := make(chan error)
 		// The test cell would wait for a lock of net.Pipe, which stops the clock.
 		l.watch.testing = true
@@ -224,6 +237,110 @@ func TestBlockedWriteOnDeadLink(t *testing.T) {
 		time.Sleep(deadAfter)
 		if err := <-blocked; err == nil {
 			t.Error("write on a dead link succeeded")
+		}
+	})
+}
+
+// TestQuietLinkIsGivenUpAtOnce is about a link that dies while no answer is due. Nothing
+// may come of it until somebody needs the link, who must then not have to wait.
+func TestQuietLinkIsGivenUpAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newLinkNet(t)
+		reports := 0
+		n.links.OnSilent = func(Relay, time.Time) { reports++ }
+		l, cells := n.get(testRelay).Link, n.serve(false)
+		time.Sleep(24*time.Hour - 24*time.Hour%padAfter) // until padding arrives
+		n.stopPadding()
+		time.Sleep(quietAfter - time.Millisecond)
+		synctest.Wait()
+		if len(cells) != 0 {
+			t.Fatal("relay was tested although it sent padding")
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		if len(cells) != 1 || (<-cells).Command() != cell.CmdCreateFast {
+			t.Fatal("relay was not tested")
+		}
+		time.Sleep(24 * time.Hour)
+		if isSilent(l) || reports != 0 || !isOpen(l) || len(cells) != 0 {
+			t.Fatalf("link is silent: %v, reports: %d, open: %v, more cells: %d; want it left alone", isSilent(l), reports, isOpen(l), len(cells))
+		}
+
+		l.ExpectAnswer()
+		if !isSilent(l) || reports != 1 {
+			t.Fatalf("link is silent: %v, reports: %d; want one", isSilent(l), reports)
+		}
+		if other := n.get(testRelay); other.Link == l {
+			t.Error("a new circuit got the silent link")
+		}
+		time.Sleep(deadAfter - time.Millisecond)
+		if !isOpen(l) {
+			t.Error("link was closed too early")
+		}
+		time.Sleep(time.Millisecond)
+		if isOpen(l) || reports != 1 {
+			t.Errorf("link is open: %v, reports: %d; want it closed without another report", isOpen(l), reports)
+		}
+	})
+}
+
+// TestQuietLinkRecovers is about a connection that stalls while nobody needs it.
+func TestQuietLinkRecovers(t *testing.T) {
+	for _, stall := range []time.Duration{quietAfter + silentAfter/2, time.Hour} {
+		synctest.Test(t, func(t *testing.T) {
+			n := newLinkNet(t)
+			l, cells := n.get(testRelay).Link, n.serve(false)
+			n.stopPadding()
+			time.Sleep(stall)
+			n.sendPadding()
+			l.ExpectAnswer()
+			time.Sleep(testAfter)
+			if isSilent(l) || len(cells) != 1 {
+				t.Errorf("after %v: link is silent: %v, relay was tested %d times; want one test only", stall, isSilent(l), len(cells))
+			}
+		})
+	}
+}
+
+// TestRelayWithoutPadding checks that a relay that does not send padding is not tested
+// over and over, but only once after it has sent something else.
+func TestRelayWithoutPadding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newLinkNet(t)
+		l, cells := n.get(testRelay).Link, n.serve(true)
+		n.stopPadding()
+		for i := range 3 {
+			time.Sleep(24 * time.Hour)
+			if isSilent(l) {
+				t.Fatal("link was given up although the relay answers")
+			}
+			if len(cells) != 2 { // CREATE_FAST and DESTROY
+				t.Fatalf("day %d: relay got %d cells, want 2", i, len(cells))
+			}
+			<-cells
+			<-cells
+			n.sendPadding()
+		}
+	})
+}
+
+// TestAnswerDueOnQuietLink checks that an answer that becomes due during the test of a
+// quiet link does not start the wait again, and that the link is then closed as well.
+func TestAnswerDueOnQuietLink(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newLinkNet(t)
+		l := n.get(testRelay).Link
+		n.serve(false)
+		n.stopPadding()
+		time.Sleep(quietAfter + silentAfter/2)
+		l.ExpectAnswer()
+		time.Sleep(silentAfter / 2)
+		if !isSilent(l) {
+			t.Error("the wait for the test was started again")
+		}
+		time.Sleep(deadAfter)
+		if isOpen(l) {
+			t.Error("dead link was not closed")
 		}
 	})
 }

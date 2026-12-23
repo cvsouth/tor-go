@@ -245,3 +245,15 @@ func TestGuardsSilentTogether(t *testing.T) {
 		n.guards.Silent([20]byte{99}, opened) // Not a guard; must do nothing
 	})
 }
+
+// TestGuardsSilentAfterSuspends is about a computer that is suspended again soon after each
+// use. A test cannot suspend it, so this checks which clock is used. It needs the real
+// clock, as the simulated one never has a monotonic reading.
+func TestGuardsSilentAfterSuspends(t *testing.T) {
+	n := newSilentNet(t)
+	first, _ := n.circuit()
+	n.guards.Silent(first, time.Now())
+	if at := n.guards.find(first).silentAt; at.IsZero() || at != at.Round(0) {
+		t.Errorf("silence noted at %v, want a time without a monotonic clock reading", at)
+	}
+}
