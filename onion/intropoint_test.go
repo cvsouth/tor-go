@@ -2,6 +2,7 @@ package onion
 
 import (
 	"encoding/base64"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -129,6 +130,10 @@ func TestParseIntroPointsSkipsMalformed(t *testing.T) {
 		"auth-key missing":            replaceLine("auth-key", ""),
 		"auth-key truncated":          strings.Replace(good, testCert(0x09, 9), "-----BEGIN ED25519 CERT-----\nAQkA\n-----END ED25519 CERT-----\n", 1),
 		"auth-key unterminated":       strings.Replace(good, "-----END ED25519 CERT-----\n", "", 2),
+		"auth-key cert not base64":    strings.Replace(good, testCert(0x09, 9), "-----BEGIN ED25519 CERT-----\n!!!\n-----END ED25519 CERT-----\n", 1),
+		"enc-key-cert missing":        strings.Replace(good, testCert(0x0b, 9), "", 1),
+		"enc-key-cert unterminated":   strings.TrimSuffix(good, "-----END ED25519 CERT-----\n"),
+		"enc-key-cert not base64":     strings.Replace(good, testCert(0x0b, 9), "-----BEGIN ED25519 CERT-----\n!!!\n-----END ED25519 CERT-----\n", 1),
 		"enc-key not base64":          replaceLine("enc-key ", "enc-key ntor !!!\n"),
 		"enc-key missing":             replaceLine("enc-key ", ""),
 		"nothing but the first line":  strings.SplitAfter(good, "\n")[0],
@@ -151,6 +156,47 @@ func TestParseIntroPointsSkipsMalformed(t *testing.T) {
 
 			if _, err := parseIntroPoints("create2-formats 2\n" + bad); err == nil {
 				t.Error("expected an error when no introduction point is usable")
+			}
+		})
+	}
+}
+
+// TestDescriptorHostileSize checks that parsing takes work in proportion to the
+// size of the text, which an onion service chooses. Memory allocated stands in for
+// work, because it does not depend on how busy the machine is.
+func TestDescriptorHostileSize(t *testing.T) {
+	const size = 128 * 1024
+	const maxPerByte = 100
+	fill := func(unit string) string { return strings.Repeat(unit, size/len(unit)) }
+	const begin, end = "-----BEGIN ED25519 CERT-----\n", "-----END ED25519 CERT-----\n"
+	first, _, _ := strings.Cut(testIntroPoint(1), "\n")
+	first += "\n"
+
+	outer := func(text string) { _, _ = parseSignedDescriptor(text) }
+	middle := func(text string) { _, _ = parseFirstLayerPlaintext(text) }
+	inner := func(text string) { _, _ = parseIntroPoints(text) }
+	tests := []struct {
+		name  string
+		parse func(string)
+		text  string
+	}{
+		{"outer layer ended repeatedly", outer, "-----BEGIN MESSAGE-----\n" + fill("AAAA\n") + fill("-----END MESSAGE-----\n")},
+		{"middle layer ended repeatedly", middle, "-----BEGIN MESSAGE-----\n" + fill("AAAA\n") + fill("-----END MESSAGE-----\n")},
+		{"auth-key with no end", inner, first + fill("auth-key\n"+begin)},
+		{"auth-key with an end after all of them", inner, first + fill("auth-key\n"+begin) + end},
+		{"enc-key-cert with no end", inner, first + fill("enc-key-cert\n"+begin)},
+		{"enc-key-cert with an end after all of them", inner, first + fill("enc-key-cert\n"+begin) + end},
+		{"certificates in full", inner, first + fill("auth-key\n"+testCert(0x09, 1))},
+		{"introduction points", inner, fill(introPointPrefix + "\n")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			tc.parse(tc.text)
+			runtime.ReadMemStats(&after)
+			if perByte := (after.TotalAlloc - before.TotalAlloc) / uint64(len(tc.text)); perByte > maxPerByte {
+				t.Errorf("allocated %d bytes for each byte of text, want at most %d", perByte, maxPerByte)
 			}
 		})
 	}

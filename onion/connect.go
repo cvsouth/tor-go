@@ -172,14 +172,15 @@ func fetchFromHSDir(hsdir *directory.Relay, blindedKey [32]byte, cb CircuitBuild
 	return text, nil
 }
 
-// IsOnionAddress returns true if the target address is a .onion address.
+// IsOnionAddress returns true if the target, which may have a port, is a name in
+// .onion. The name need not be a valid address, and any trailing dots are ignored.
 func IsOnionAddress(target string) bool {
 	// Remove port if present.
 	host := target
 	if idx := strings.LastIndex(target, ":"); idx >= 0 {
 		host = target[:idx]
 	}
-	return strings.HasSuffix(strings.ToLower(host), ".onion")
+	return strings.HasSuffix(strings.ToLower(strings.TrimRight(host, ".")), ".onion")
 }
 
 // TimePeriodFromConsensus computes the time period number using the
