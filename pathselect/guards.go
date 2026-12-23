@@ -35,7 +35,9 @@ const (
 	// up. This is not in the spec. It lets the client recover soon after an outage.
 	outageRetry = 10 * time.Second
 	// How long the guards ahead must have been failing before the client contacts
-	// a guard it has not used. Doubles for each such guard. The spec has no delay.
+	// a guard it has not used. Doubles for each such guard, and for each guard ahead
+	// after the first three, used or not: otherwise letting every new guard work
+	// for a moment would keep the delay short. The spec has no delay.
 	newGuardDelay = 30 * time.Second
 )
 
@@ -156,9 +158,11 @@ func (s *Guards) candidates(lastHop *directory.Relay, now time.Time) []*guard {
 			if !newGuards || now.Sub(lastFailing) < delay {
 				break
 			}
-			delay *= 2
 		}
 		candidates = append(candidates, g)
+		if !known || len(candidates) > primaryGuards {
+			delay = min(2*delay, sampledLifetime) // The limit prevents an overflow
+		}
 		if g.failingSince.After(lastFailing) {
 			lastFailing = g.failingSince
 		}
