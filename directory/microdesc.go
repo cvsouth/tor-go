@@ -114,6 +114,7 @@ func UpdateRelaysWithMicrodescriptors(circ *circuit.Circuit, relays []Relay) err
 
 	deadline := time.Now().Add(fetchTimeout) // for all the batches together
 	populated := 0
+	lastErr := errors.New("the directory sent none of those asked for")
 	for i := 0; i < len(digests) && time.Now().Before(deadline); i += MicrodescsPerRequest {
 		end := i + MicrodescsPerRequest
 		if end > len(digests) {
@@ -122,10 +123,11 @@ func UpdateRelaysWithMicrodescriptors(circ *circuit.Circuit, relays []Relay) err
 		batch := digests[i:end]
 
 		body, err := fetchViaBeginDir(circ, "/tor/micro/d/"+strings.Join(batch, "-"), heldConsensus{}, 50*1024*1024, deadline)
-		if errors.Is(err, errFetchTimeout) {
-			break
-		}
 		if err != nil {
+			lastErr = err
+			if errors.Is(err, errFetchTimeout) {
+				break
+			}
 			continue
 		}
 
@@ -148,7 +150,7 @@ func UpdateRelaysWithMicrodescriptors(circ *circuit.Circuit, relays []Relay) err
 	}
 
 	if populated == 0 {
-		return fmt.Errorf("all microdescriptor batches failed: no relays populated")
+		return fmt.Errorf("all microdescriptor batches failed: %w", lastErr)
 	}
 
 	return nil

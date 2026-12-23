@@ -155,6 +155,7 @@ const (
 type demand struct {
 	waiting  int       // calls waiting for an extra circuit
 	building int       // builds in progress
+	ended    int       // builds that are over
 	err      error     // why the last build failed, nil if it did not
 	tried    time.Time // when the last build began
 }
@@ -181,6 +182,7 @@ type Pool struct {
 	waiting      int                             // calls of getBefore in progress
 	lastUse      time.Time                       // see noteUse
 	readyFor     time.Duration                   // how long after lastUse to keep circuits ready
+	spare        int                             // how many of them to keep ready even if Size are in use
 	closed       bool
 	fillerSignal chan struct{}
 	done         chan struct{}
@@ -321,6 +323,27 @@ func (p *Pool) take(extra bool, port uint16) *poolEntry {
 		return entry
 	}
 	return nil
+}
+
+// takeUnclaimed waits until the builds for the port that are in progress are over. It
+// returns a circuit as soon as there is one that no call waits for, or nil.
+func (p *Pool) takeUnclaimed(port uint16) *poolEntry {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d := p.demands[port]
+	if d == nil {
+		d = &demand{} // the last build is over
+	}
+	for end := d.ended + d.building; ; p.cond.Wait() {
+		if d.waiting == 0 {
+			if entry := p.take(true, port); entry != nil {
+				return entry
+			}
+		}
+		if p.closed || d.ended >= end {
+			return nil
+		}
+	}
 }
 
 // takeReady is take for a caller that does not hold p.mu and will not wait.
@@ -527,7 +550,7 @@ func (p *Pool) lacking(port uint16, d *demand) int {
 	if port == 0 {
 		limit = maxBuilds
 		if time.Since(p.lastUse) < p.readyFor {
-			need += max(p.config.Size-len(p.inUse), 0)
+			need += max(p.config.Size-len(p.inUse), p.spare)
 		}
 	}
 	for _, entry := range p.ready {
@@ -576,10 +599,11 @@ func (p *Pool) build(port uint16, d *demand) {
 	p.mu.Lock()
 	p.building--
 	d.building--
+	d.ended++
 	if err == nil {
 		p.ready = append(p.ready, entry)
-		p.cond.Broadcast() // not every call that waits can use it
 	}
+	p.cond.Broadcast() // not every call that waits can use it
 	p.noteBuild(d, err)
 	p.forgetDemand(port, d)
 	p.mu.Unlock()

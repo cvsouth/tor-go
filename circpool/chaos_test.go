@@ -245,6 +245,11 @@ func TestAssignerChaos(t *testing.T) {
 			if n := b.open(); n > size {
 				t.Errorf("%d circuits are open long after the last stream, want at most %d", n, size)
 			}
+			a.mu.Lock()
+			if n := len(a.waiting); n > 0 {
+				t.Errorf("%d keys are waiting for a circuit long after the last stream", n)
+			}
+			a.mu.Unlock()
 			for _, req := range []Request{{Host: "a.example", Port: 80}, {Host: "a.example", Port: 22}, {Host: "x.onion"}, {Host: "a.example", Port: 443, Isolation: "one"}} {
 				if _, err := a.Assign(req); err != nil {
 					t.Errorf("afterwards: %+v: %v", req, err)

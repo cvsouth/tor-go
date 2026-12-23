@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -213,6 +214,9 @@ func TestUpdateRelaysWithMicrodescriptorsErrorOnAllBatchesFailed(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "all microdescriptor batches failed") {
 		t.Fatalf("expected all-batches-failed error, got: %v", err)
+	}
+	if errors.Unwrap(err) == nil {
+		t.Errorf("error does not say why: %v", err)
 	}
 }
 
