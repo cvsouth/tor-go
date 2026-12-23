@@ -27,6 +27,10 @@ import (
 // relay/service to reply so a silent peer can't stall a connect attempt
 // indefinitely.
 const (
+	// targetTimeout is how long building a circuit to an HSDir or introduction point
+	// may take before the next one is tried. Live, it took less than 1 second in 90
+	// of 91 cases.
+	targetTimeout          = 15 * time.Second
 	rendEstablishedTimeout = 30 * time.Second
 	introduceAckTimeout    = 30 * time.Second
 	// rendezvous2Timeout is how long the service gets to build a circuit to the
@@ -37,12 +41,12 @@ const (
 	descriptorTimeout  = 30 * time.Second
 )
 
-// Limits on one ConnectOnionService call. The service writes the list of
-// introduction points, so the list must not decide what a connection costs.
+// Limits on one connection. The service writes the list of introduction points,
+// so the list must not decide what a connection costs.
 const (
-	// maxIntroAttempts is how many introduction points are tried.
+	// maxIntroAttempts is how many introductions are tried.
 	maxIntroAttempts = 6
-	// connectTimeout bounds the whole call. It is shorter than the 2 minutes
+	// connectTimeout bounds the whole connection attempt. It is shorter than the 2 minutes
 	// socks.Server allows, so that the server can still report the failure.
 	connectTimeout = 110 * time.Second
 )
@@ -80,41 +84,49 @@ func ResolveOnionService(address string, consensus *directory.Consensus, builder
 	if err != nil {
 		return nil, fmt.Errorf("decode .onion address: %w", err)
 	}
-
-	periodLength := int64(defaultTimePeriodLength)
-	periodNum := TimePeriod(consensus.ValidAfter, periodLength)
-
-	blindedKey, err := BlindPublicKey(pubkey, periodNum, periodLength)
+	blindedKey, err := blindForPeriod(pubkey, consensus)
 	if err != nil {
-		return nil, fmt.Errorf("blind public key: %w", err)
+		return nil, err
 	}
+	var cb CircuitBuilder
+	if len(builder) > 0 {
+		cb = builder[0]
+	}
+	return resolve(pubkey, blindedKey, consensus, 0, cb)
+}
 
-	subcred := Subcredential(pubkey, blindedKey)
+// blindForPeriod returns the service's blinded key for the time period that the
+// consensus is in.
+func blindForPeriod(pubkey [32]byte, consensus *directory.Consensus) ([32]byte, error) {
+	blindedKey, err := BlindPublicKey(pubkey, TimePeriodFromConsensus(consensus), defaultTimePeriodLength)
+	if err != nil {
+		return blindedKey, fmt.Errorf("blind public key: %w", err)
+	}
+	return blindedKey, nil
+}
 
+// resolve fetches the descriptor for a blinded key from blindForPeriod. The client
+// has seen the one with minRevision, so an older one is out of date.
+func resolve(pubkey, blindedKey [32]byte, consensus *directory.Consensus, minRevision uint64, cb CircuitBuilder) (*ConnectResult, error) {
 	srv, err := GetSRVForClient(consensus)
 	if err != nil {
 		return nil, fmt.Errorf("get SRV: %w", err)
 	}
 
-	hsdirs, err := SelectHSDirs(consensus, blindedKey, periodNum, periodLength, srv)
+	hsdirs, err := SelectHSDirs(consensus, blindedKey, TimePeriodFromConsensus(consensus), defaultTimePeriodLength, srv)
 	if err != nil {
 		return nil, fmt.Errorf("select HSDirs: %w", err)
-	}
-
-	var cb CircuitBuilder
-	if len(builder) > 0 {
-		cb = builder[0]
 	}
 
 	// Ask in random order, so that no one HSDir is always the first to answer.
 	rand.Shuffle(len(hsdirs), func(i, j int) { hsdirs[i], hsdirs[j] = hsdirs[j], hsdirs[i] })
 
-	return fetchDescriptorFromHSDirs(hsdirs, blindedKey, subcred, cb)
+	return fetchDescriptorFromHSDirs(hsdirs, blindedKey, Subcredential(pubkey, blindedKey), minRevision, cb)
 }
 
 // fetchDescriptorFromHSDirs asks the HSDirs in turn until one returns a usable
 // descriptor. HSDirs are not trusted: a bad reply is treated like no reply.
-func fetchDescriptorFromHSDirs(hsdirs []*directory.Relay, blindedKey, subcred [32]byte, cb CircuitBuilder) (*ConnectResult, error) {
+func fetchDescriptorFromHSDirs(hsdirs []*directory.Relay, blindedKey, subcred [32]byte, minRevision uint64, cb CircuitBuilder) (*ConnectResult, error) {
 	var lastErr error
 	for _, hsdir := range hsdirs {
 		text, err := fetchFromHSDir(hsdir, blindedKey, cb)
@@ -123,6 +135,9 @@ func fetchDescriptorFromHSDirs(hsdirs []*directory.Relay, blindedKey, subcred [3
 			continue
 		}
 		result, err := openDescriptor(text, blindedKey, subcred)
+		if err == nil && result.Descriptor.RevisionCounter < minRevision {
+			err = errors.New("HSDir returned an outdated descriptor")
+		}
 		if err != nil {
 			lastErr = err
 			continue
@@ -231,43 +246,61 @@ type CircuitBuilder interface {
 
 // timedBuilder is a CircuitBuilder that stops at the end of ctx: a build in
 // progress is abandoned and every circuit it has built is closed, which ends
-// whatever is waiting on one.
+// whatever is waiting on one. A build to a target is abandoned after targetTimeout.
 type timedBuilder struct {
 	ctx     context.Context
 	builder CircuitBuilder
 }
 
 func (b *timedBuilder) BuildCircuit(target *descriptor.RelayInfo) (*BuiltCircuit, error) {
+	ctx := b.ctx
+	if target != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, targetTimeout)
+		defer cancel()
+	}
+	built, err := within(ctx, func() (*BuiltCircuit, error) {
+		return b.builder.BuildCircuit(target)
+	}, func(built *BuiltCircuit) { _ = built.LinkCloser.Close() })
+	if err != nil {
+		return nil, fmt.Errorf("build circuit: %w", err)
+	}
+	context.AfterFunc(b.ctx, func() { _ = built.LinkCloser.Close() })
+	return built, nil
+}
+
+// within returns what f does, but stops waiting for it at the end of ctx. If f
+// succeeds after that, its result is given to discard.
+func within[T any](ctx context.Context, f func() (T, error), discard func(T)) (T, error) {
 	type result struct {
-		built *BuiltCircuit
+		value T
 		err   error
 	}
 	done := make(chan result)
 	go func() {
-		built, err := b.builder.BuildCircuit(target)
+		value, err := f()
 		select {
-		case done <- result{built, err}:
-		case <-b.ctx.Done():
+		case done <- result{value, err}:
+		case <-ctx.Done():
 			if err == nil {
-				_ = built.LinkCloser.Close()
+				discard(value)
 			}
 		}
 	}()
 
 	select {
 	case r := <-done:
-		if r.err == nil {
-			context.AfterFunc(b.ctx, func() { _ = r.built.LinkCloser.Close() })
-		}
-		return r.built, r.err
-	case <-b.ctx.Done():
-		return nil, fmt.Errorf("build circuit: %w", b.ctx.Err())
+		return r.value, r.err
+	case <-ctx.Done():
+		var none T
+		return none, ctx.Err()
 	}
 }
 
 // ConnectOnionService performs the full v3 onion service connection protocol:
 // resolve descriptor, establish rendezvous, introduce, and complete handshake.
-// Returns an io.ReadWriteCloser for the connected stream.
+// Returns an io.ReadWriteCloser for the connected stream. The circuit serves only
+// this stream and is closed soon after it. Use a Client to share circuits.
 func ConnectOnionService(
 	address string,
 	port uint16,
@@ -275,62 +308,15 @@ func ConnectOnionService(
 	builder CircuitBuilder,
 	logger *slog.Logger,
 ) (io.ReadWriteCloser, error) {
-	if logger == nil {
-		logger = slog.Default()
-	}
-
-	ctx, giveUp := context.WithCancel(context.Background())
-	timer := time.AfterFunc(connectTimeout, giveUp)
-	conn, err := connectOnionService(address, port, consensus, &timedBuilder{ctx, builder}, logger)
-	if timer.Stop() {
-		return conn, err
-	}
-	if err == nil { // the timeout has just closed the new connection's circuit
-		_ = conn.Close()
-		err = context.DeadlineExceeded
-	}
-	return nil, fmt.Errorf("gave up after %v: %w", connectTimeout, err)
-}
-
-func connectOnionService(
-	address string,
-	port uint16,
-	consensus *directory.Consensus,
-	builder CircuitBuilder,
-	logger *slog.Logger,
-) (io.ReadWriteCloser, error) {
-	// Logs must not record which services were visited. That rules out the address, and
-	// also the relays: only one service, or a few, use a given introduction point.
-	logger.Debug("resolving onion service")
-	result, err := ResolveOnionService(address, consensus, builder)
-	if err != nil {
-		return nil, fmt.Errorf("resolve onion service: %w", err)
-	}
-	logger.Debug("resolved onion service", "intro_points", len(result.IntroPoints))
-
-	rendBuilt, err := meetOnionService(result, builder, logger)
-	if err != nil {
-		return nil, err
-	}
-
-	// The rendezvous circuit now has the onion service virtual hop.
-	// Start the read loop now that all hops (including virtual) are added.
-	rendBuilt.Circuit.StartReadLoop()
-	logger.Debug("opening stream to onion service", "port", port)
-	// Per rend-spec-v3 the address is left empty: services look only at the port.
-	s, err := stream.Begin(rendBuilt.Circuit, fmt.Sprintf(":%d", port))
-	if err != nil {
-		_ = rendBuilt.LinkCloser.Close()
-		return nil, fmt.Errorf("stream begin: %w", err)
-	}
-
-	return &onionStream{Stream: s, built: rendBuilt}, nil
+	client := NewClient(builder, func() *directory.Consensus { return consensus }, logger)
+	client.reuse = 0
+	return client.Connect(address, port, "")
 }
 
 // meetOnionService introduces us to the service through its introduction points,
-// in random order, until one attempt succeeds. It returns the rendezvous circuit
-// with the service as its last hop.
-func meetOnionService(result *ConnectResult, builder CircuitBuilder, logger *slog.Logger) (*BuiltCircuit, error) {
+// in random order, until one of up to the given number of attempts succeeds. It
+// returns the rendezvous circuit with the service as its last hop.
+func meetOnionService(result *ConnectResult, attempts int, builder CircuitBuilder, logger *slog.Logger) (*BuiltCircuit, error) {
 	type candidate struct {
 		ip    IntroPoint
 		relay *descriptor.RelayInfo
@@ -352,7 +338,7 @@ func meetOnionService(result *ConnectResult, builder CircuitBuilder, logger *slo
 	rand.Shuffle(len(candidates), func(i, j int) { candidates[i], candidates[j] = candidates[j], candidates[i] })
 
 	var rend *rendezvous
-	for i, c := range candidates[:min(len(candidates), maxIntroAttempts)] {
+	for i, c := range candidates[:min(len(candidates), attempts)] {
 		var err error
 		if rend == nil {
 			if rend, err = establishRendezvous(builder, logger); err != nil {
@@ -573,10 +559,10 @@ func initOnionHop(keys *RendezvousKeys) (*circuit.Hop, error) {
 	), nil
 }
 
-// onionStream wraps a stream.Stream that has a circuit of its own.
+// onionStream is a stream that counts as one on its circuit until it is closed.
 type onionStream struct {
 	*stream.Stream
-	built     *BuiltCircuit
+	release   func(ended bool)
 	ended     atomic.Bool // Read got to the end, so the service takes no more data
 	closeOnce sync.Once
 }
@@ -602,13 +588,7 @@ func (s *onionStream) Read(p []byte) (int, error) {
 func (s *onionStream) Close() error {
 	ended := s.ended.Load() // Before closing the stream, as that ends a Read in progress
 	err := s.Stream.Close()
-	s.closeOnce.Do(func() {
-		if ended {
-			_ = s.built.LinkCloser.Close()
-		} else {
-			lingering.add(s.built)
-		}
-	})
+	s.closeOnce.Do(func() { s.release(ended) })
 	return err
 }
 

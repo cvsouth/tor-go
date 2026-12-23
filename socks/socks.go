@@ -45,7 +45,12 @@ type Server struct {
 	GetCirc func(target string) (*circuit.Circuit, error)
 
 	OnionHandler OnionHandler // Optional handler for .onion addresses
-	Logger       *slog.Logger
+
+	// OnionDialer, if set, is used instead of OnionHandler. It can keep connections
+	// apart by the request's Isolation, which stays empty without an Assigner.
+	OnionDialer func(req circpool.Request) (io.ReadWriteCloser, error)
+
+	Logger *slog.Logger
 
 	mu     sync.Mutex             // guards open and closed
 	open   map[io.Closer]struct{} // the listeners and connections, which Close closes
@@ -221,8 +226,10 @@ func (s *Server) handleConn(conn net.Conn) {
 
 	// A .onion address must never reach an exit relay, which would learn the name.
 	host, port := splitHostPort(target)
+	req := circpool.Request{Host: host, Port: port, Isolation: isolation}
 	if onion.IsOnionAddress(host) {
-		s.handleOnion(conn, strings.TrimRight(host, "."), port)
+		req.Host = strings.TrimRight(host, ".")
+		s.handleOnion(conn, req)
 		return
 	}
 
@@ -231,7 +238,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		sendReply(conn, 0x01) // General failure
 		return
 	}
-	torStream, reply, err := s.openStream(circpool.Request{Host: host, Port: port, Isolation: isolation}, target)
+	torStream, reply, err := s.openStream(req, target)
 	if err != nil {
 		s.Logger.Error("connect failed", "error", err)
 		sendReply(conn, reply)
@@ -396,15 +403,19 @@ func (s *Server) readConnect(conn net.Conn) (string, error) {
 	return fmt.Sprintf("%s:%d", host, port), nil
 }
 
-func (s *Server) handleOnion(conn net.Conn, onionAddr string, port uint16) {
+func (s *Server) handleOnion(conn net.Conn, req circpool.Request) {
 	s.Logger.Debug("SOCKS5 .onion CONNECT")
 
-	if s.OnionHandler == nil {
+	dial := s.OnionDialer
+	if dial == nil && s.OnionHandler != nil {
+		dial = func(req circpool.Request) (io.ReadWriteCloser, error) { return s.OnionHandler(req.Host, req.Port) }
+	}
+	if dial == nil {
 		s.Logger.Error("no handler for .onion addresses")
 		sendReply(conn, 0x04) // Host unreachable
 		return
 	}
-	rwc, err := s.OnionHandler(onionAddr, port)
+	rwc, err := dial(req)
 	if err != nil {
 		s.Logger.Error("onion connect failed", "error", err)
 		sendReply(conn, 0x04) // Host unreachable
