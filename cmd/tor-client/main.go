@@ -21,6 +21,7 @@ import (
 	"github.com/cvsouth/tor-go/circuit"
 	"github.com/cvsouth/tor-go/descriptor"
 	"github.com/cvsouth/tor-go/directory"
+	"github.com/cvsouth/tor-go/internal/warnlimit"
 	"github.com/cvsouth/tor-go/link"
 	"github.com/cvsouth/tor-go/onion"
 	"github.com/cvsouth/tor-go/pathselect"
@@ -63,7 +64,7 @@ func main() {
 	}, func(consensus *directory.Consensus) {
 		askForMicrodescriptors(fetchMicrodescs, directoryCachesFor(cb, consensus, 1), consensus, nil, logger)
 		saveMicrodescriptors(consensus, cache, logger)
-	})
+	}, hasNetwork)
 	pool := circpool.NewPool(&poolBuilder{cb: cb}, circpool.PoolConfig{Size: 3, Logger: logger})
 	assigner := circpool.NewAssigner(pool)
 
@@ -514,6 +515,7 @@ type circuitBuilder struct {
 	guards      pathselect.Guards
 	vanguards   pathselect.Vanguards
 	links       link.Links // to the guards
+	warnings    warnlimit.Limit
 
 	slowAttempt time.Duration // defaultSlowAttempt if 0
 }
@@ -634,13 +636,23 @@ func (cb *circuitBuilder) build(attempts circuitAttempts, begin func() (*unfinis
 				return r.built, nil
 			}
 			if !errors.Is(r.err, pathselect.ErrNoGuard) {
-				cb.logger.Warn("circuit build attempt failed", "error", r.err)
+				cb.warnAttemptFailed(r.err)
 			}
 			if attempts.failed(r) {
 				return nil, fmt.Errorf("failed to build circuit: %w", r.err)
 			}
 		}
 	}
+}
+
+// warnAttemptFailed logs why an attempt failed. Without a network connection there can
+// be many of these, so after the first one a reason is only a warning once a minute.
+func (cb *circuitBuilder) warnAttemptFailed(err error) {
+	level := slog.LevelDebug
+	if cb.warnings.Allow(hideRelays(err.Error())) { // the same for all relays
+		level = slog.LevelWarn
+	}
+	cb.logger.Log(context.Background(), level, "circuit build attempt failed", "error", err)
 }
 
 // attemptResult is the outcome of one attempt to build a circuit.

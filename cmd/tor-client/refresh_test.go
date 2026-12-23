@@ -38,13 +38,24 @@ func refuses(cb *circuitBuilder) bool {
 // inRefreshTest runs test with a fake clock and a circuit builder that has the
 // latest consensus and is kept up to date with fetch.
 func inRefreshTest(t *testing.T, fetch func() (*directory.Consensus, error), test func(t *testing.T, cb *circuitBuilder)) {
+	inRefreshTestWithNetwork(t, always, fetch, test)
+}
+
+func always() bool { return true }
+
+// inRefreshTestWithNetwork is inRefreshTest with a network connection that online
+// reports on.
+func inRefreshTestWithNetwork(
+	t *testing.T, online func() bool,
+	fetch func() (*directory.Consensus, error), test func(t *testing.T, cb *circuitBuilder),
+) {
 	synctest.Test(t, func(t *testing.T) {
 		cb := &circuitBuilder{consensus: latestConsensus(), logger: testLogger()}
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			refreshConsensus(ctx, cb, fetch, nil)
+			refreshConsensus(ctx, cb, fetch, nil, online)
 		}()
 		test(t, cb)
 		cancel()
@@ -224,6 +235,86 @@ func TestRefreshConsensusBackOffRestarts(t *testing.T) {
 	}
 }
 
+// askForCircuits asks for a circuit every 5 seconds for the given time, as the circuit
+// pool does while applications wait for one. It returns after how long they are no
+// longer refused, or 0 if they always are.
+func askForCircuits(cb *circuitBuilder, limit time.Duration) time.Duration {
+	for start := time.Now(); time.Since(start) < limit; time.Sleep(5 * time.Second) {
+		if !refuses(cb) {
+			return time.Since(start)
+		}
+	}
+	return 0
+}
+
+// TestRefreshConsensusAfterOutage verifies that a client that had no network connection
+// until its consensus was too old to build circuits can do so soon after it is back.
+func TestRefreshConsensusAfterOutage(t *testing.T) {
+	for i := range 10 { // of different lengths, as an attempt could come right after one by chance
+		outage := 30*time.Hour + time.Duration(i)*197*time.Second
+		var up time.Time
+		online := func() bool { return !time.Now().Before(up) }
+		var attempts atomic.Int32
+		fetch := func() (*directory.Consensus, error) {
+			attempts.Add(1)
+			if !online() {
+				return nil, errors.New("network is unreachable")
+			}
+			return latestConsensus(), nil
+		}
+		up = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC).Add(outage) // the clock starts at 0:00
+		inRefreshTestWithNetwork(t, online, fetch, func(t *testing.T, cb *circuitBuilder) {
+			time.Sleep(28 * time.Hour)
+			if askForCircuits(cb, time.Until(up)-5*time.Second) != 0 {
+				t.Fatal("the consensus is not too old, so this tests nothing")
+			}
+			time.Sleep(time.Until(up))
+			if n, limit := int(attempts.Swap(0)), int(outage/maxRefreshRetry); n > limit {
+				t.Errorf("%d attempts without a network, want at most %d", n, limit)
+			}
+			took := askForCircuits(cb, maxRefreshRetry)
+			if limit := minRefreshRetry + 3*changeCheckInterval; took == 0 || took > limit {
+				t.Errorf("after an outage of %v, circuits after %v, want at most %v", outage, took, limit)
+			}
+			if n := attempts.Load(); n != 1 {
+				t.Errorf("%d attempts after the outage, want 1", n)
+			}
+		})
+	}
+}
+
+// TestRefreshConsensusUnsteadyNetwork verifies that a network connection that comes and
+// goes does not make a client ask directories more often, even if applications keep
+// asking for circuits. Here the directories never have a newer consensus.
+func TestRefreshConsensusUnsteadyNetwork(t *testing.T) {
+	for _, period := range []time.Duration{10 * time.Second, time.Minute, 10 * time.Minute} {
+		start := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+		online := func() bool { return time.Since(start)/period%2 == 0 } // changes after each period
+		var last time.Time
+		reached := 0
+		fetch := func() (*directory.Consensus, error) {
+			if online() {
+				if wait := time.Since(last); wait < minRefreshRetry {
+					t.Errorf("connection changes every %v: two attempts within %v", period, wait)
+				}
+				last = time.Now()
+				reached++
+			}
+			time.Sleep(period) // so that the connection has changed when the attempt fails
+			return nil, errors.New("no newer consensus")
+		}
+		inRefreshTestWithNetwork(t, online, fetch, func(_ *testing.T, cb *circuitBuilder) {
+			time.Sleep(28 * time.Hour)
+			askForCircuits(cb, 5*24*time.Hour)
+		})
+		// With a steady connection there are 400 to 560. Without a growing wait there
+		// would be thousands.
+		if reached < 100 || reached > 700 {
+			t.Errorf("connection changes every %v: %d attempts", period, reached)
+		}
+	}
+}
+
 // TestCompleteConsensus verifies that the client goes on asking for missing
 // microdescriptors, but not forever, and that it does not change the consensus
 // that others are using.
@@ -304,7 +395,7 @@ func TestRefreshConsensusCompletes(t *testing.T) {
 			if completed == 9 {
 				cancel()
 			}
-		})
+		}, always)
 		if refreshes != 8 || completed != 9 {
 			t.Errorf("asked for missing microdescriptors %d times in %d refreshes", completed, refreshes)
 		}
