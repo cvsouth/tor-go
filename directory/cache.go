@@ -7,6 +7,8 @@ import (
 	"os/user"
 	"path/filepath"
 	"time"
+
+	"github.com/cvsouth/tor-go/internal/atomicfile"
 )
 
 // DefaultCacheDir returns the default cache directory (~/.daphne/tor-cache/), or ""
@@ -120,7 +122,7 @@ func (c *Cache) SaveConsensus(text string, freshUntil, validUntil time.Time) err
 	if err != nil {
 		return fmt.Errorf("marshal consensus cache: %w", err)
 	}
-	return os.WriteFile(filepath.Join(c.Dir, "consensus.json"), data, 0600)
+	return atomicfile.Write(filepath.Join(c.Dir, "consensus.json"), data)
 }
 
 // SaveNewestConsensus saves a consensus that has been verified, given as its text
@@ -155,9 +157,21 @@ func (c *Cache) LoadMicrodescriptors(relays []Relay) int {
 	if cached.Version != microdescriptorCacheVersion {
 		return 0
 	}
+	return applyCached(relays, cached.Relays)
+}
+
+// CopyMicrodescriptors is LoadMicrodescriptors, but takes the data from relays of
+// another consensus instead of from the cache.
+func CopyMicrodescriptors(relays, from []Relay) int {
+	return applyCached(relays, relaysToCache(from))
+}
+
+// applyCached sets the microdescriptor-derived fields of the relays that are in
+// cached, which is keyed by MicrodescDigest. It returns how many those are.
+func applyCached(relays []Relay, cached map[string]cachedRelay) int {
 	count := 0
 	for i := range relays {
-		cr, ok := cached.Relays[relays[i].MicrodescDigest]
+		cr, ok := cached[relays[i].MicrodescDigest]
 		if !ok || !cr.HasNtorKey {
 			continue
 		}
@@ -185,14 +199,25 @@ func (c *Cache) SaveMicrodescriptors(relays []Relay) error {
 	}
 	cached := cachedMicrodescriptors{
 		Version: microdescriptorCacheVersion,
-		Relays:  make(map[string]cachedRelay),
+		Relays:  relaysToCache(relays),
 	}
+	data, err := json.Marshal(cached)
+	if err != nil {
+		return fmt.Errorf("marshal microdescriptors cache: %w", err)
+	}
+	return atomicfile.Write(filepath.Join(c.Dir, "microdescriptors.json"), data)
+}
+
+// relaysToCache returns the microdescriptor-derived fields of the relays that have
+// them, keyed by MicrodescDigest.
+func relaysToCache(relays []Relay) map[string]cachedRelay {
+	cached := make(map[string]cachedRelay)
 	for _, r := range relays {
 		// With NoEdConsensus the identity in the microdescriptor was not kept.
 		if !r.HasNtorKey || r.MicrodescDigest == "" || r.Flags.NoEdConsensus {
 			continue
 		}
-		cached.Relays[r.MicrodescDigest] = cachedRelay{
+		cached[r.MicrodescDigest] = cachedRelay{
 			NtorOnionKey: r.NtorOnionKey,
 			Ed25519ID:    r.Ed25519ID,
 			HasNtorKey:   r.HasNtorKey,
@@ -202,11 +227,7 @@ func (c *Cache) SaveMicrodescriptors(relays []Relay) error {
 			ExitPolicy:   r.ExitPolicy,
 		}
 	}
-	data, err := json.Marshal(cached)
-	if err != nil {
-		return fmt.Errorf("marshal microdescriptors cache: %w", err)
-	}
-	return os.WriteFile(filepath.Join(c.Dir, "microdescriptors.json"), data, 0600)
+	return cached
 }
 
 // cachedKeyCert is the on-disk format for a cached authority key certificate.
@@ -264,5 +285,5 @@ func (c *Cache) SaveKeyCerts(certs []KeyCert) error {
 	if err != nil {
 		return fmt.Errorf("marshal key certs: %w", err)
 	}
-	return os.WriteFile(filepath.Join(c.Dir, "keycerts.json"), data, 0600)
+	return atomicfile.Write(filepath.Join(c.Dir, "keycerts.json"), data)
 }

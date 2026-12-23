@@ -157,7 +157,7 @@ func TestClosedPoolStartsNoBuilds(t *testing.T) {
 }
 
 // TestExtraCallGetsCircuitIfAnotherTookIts checks that a call for an extra circuit is
-// still served if a plain Get takes the circuit that was built for it, so that more
+// still served if a plain Get took the circuit that was built for it, so that more
 // than Size circuits are in use.
 func TestExtraCallGetsCircuitIfAnotherTookIts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -167,22 +167,18 @@ func TestExtraCallGetsCircuitIfAnotherTookIts(t *testing.T) {
 		if _, err := p.Get(); err != nil {
 			t.Fatal(err)
 		}
+		// Which call takes a circuit is up to the scheduler, so do it by hand.
+		taken := &poolEntry{circ: newTestPoolCircuit(), createdAt: time.Now()}
+		p.mu.Lock()
+		p.inUse[taken.circ] = taken
+		p.mu.Unlock()
+
 		start := time.Now()
-		errs := make(chan error)
-		for _, get := range []func() error{
-			func() error { _, err := p.Get(); return err }, // waits first, so it is the first to wake
-			func() error { _, err := p.getBefore(start.Add(20*time.Second), true); return err },
-		} {
-			go func() { errs <- get() }()
-			synctest.Wait()
-		}
-		for range 2 {
-			if err := <-errs; err != nil {
-				t.Error(err)
-			}
+		if _, err := p.getBefore(start.Add(20*time.Second), true, 0); err != nil {
+			t.Error(err)
 		}
 		if d := time.Since(start); d > 5*time.Second {
-			t.Errorf("both had their circuits only after %v", d)
+			t.Errorf("the call had its circuit only after %v", d)
 		}
 	})
 }

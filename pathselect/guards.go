@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cvsouth/tor-go/directory"
+	"github.com/cvsouth/tor-go/internal/atomicfile"
 )
 
 // The values that guard-spec suggests, unless noted.
@@ -99,9 +100,9 @@ func (id *relayID) UnmarshalText(text []byte) error {
 	return err
 }
 
-// Select returns the guard for a new circuit that ends at lastHop. Report the
-// outcome of connecting to it with Failed or Succeeded. The error is ErrNoGuard if
-// there is no guard to try at this time.
+// Select returns the guard for a new circuit that ends at lastHop. If that is nil, the
+// last hop does not matter. Report the outcome of connecting to the guard with Failed
+// or Succeeded. The error is ErrNoGuard if there is no guard to try at this time.
 func (s *Guards) Select(consensus *directory.Consensus, lastHop *directory.Relay) (*directory.Relay, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -151,7 +152,7 @@ func (s *Guards) candidates(lastHop *directory.Relay, now time.Time) []*guard {
 			newGuards = newGuards && !known
 			continue
 		}
-		if conflict(g.relay, lastHop) {
+		if lastHop != nil && conflict(g.relay, lastHop) {
 			continue
 		}
 		if !known {
@@ -177,7 +178,7 @@ func (s *Guards) Failed(identity [20]byte, began time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g := s.find(identity)
-	if g == nil || began.Before(g.failedAt) {
+	if g == nil || !began.After(g.failedAt) { // They can be equal, as some clocks tick coarsely
 		return
 	}
 	now := time.Now()
@@ -535,23 +536,5 @@ func (s *Guards) write() error {
 	if err := os.MkdirAll(s.Dir, 0700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(s.Dir, "guards-*.tmp") // mode 0600
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(data)
-	if err == nil {
-		err = f.Sync()
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err == nil {
-		err = os.Rename(f.Name(), s.path())
-	}
-	if err != nil {
-		_ = os.Remove(f.Name())
-		return fmt.Errorf("write %s: %w", s.path(), err)
-	}
-	return nil
+	return atomicfile.Write(s.path(), data)
 }

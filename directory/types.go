@@ -108,6 +108,7 @@ type RelayFlags struct {
 	Fast          bool
 	Guard         bool
 	HSDir         bool
+	MiddleOnly    bool // Not to be used at the end of a circuit
 	NoEdConsensus bool // The authorities do not agree on its Ed25519 identity
 	Running       bool
 	Stable        bool

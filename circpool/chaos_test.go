@@ -18,7 +18,8 @@ import (
 // chaosBuilder builds circuits that die after a random time. Every fifth build
 // fails. It checks what the assigner does with the circuits.
 type chaosBuilder struct {
-	t *testing.T
+	t     *testing.T
+	grace time.Duration // a circuit must not be closed sooner after its last use
 
 	mu       sync.Mutex
 	rng      *rand.Rand
@@ -77,9 +78,7 @@ func (b *chaosBuilder) closed(c *chaosCircuit) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	c.closed++
-	// The assigner only looks at the circuits every sweepInterval, so its idea of the
-	// last use can be that much too early.
-	if unused := time.Since(c.lastUse); !c.died && !b.closing && unused < idleGrace-sweepInterval {
+	if unused := time.Since(c.lastUse); !c.died && !b.closing && unused < b.grace {
 		b.t.Errorf("circuit of %+v was closed %v after its last use", c.user, unused)
 	}
 }
@@ -106,11 +105,12 @@ func (b *chaosBuilder) assigned(req Request, circ *circuit.Circuit) {
 }
 
 // use has a stream on circ for some time.
-func (b *chaosBuilder) use(circ *circuit.Circuit, d time.Duration) {
+func (b *chaosBuilder) use(a *Assigner, circ *circuit.Circuit, d time.Duration) {
 	id, _, err := circ.OpenStream(nil)
 	if err != nil {
 		return // it has just died
 	}
+	a.Opened(circ)
 	time.Sleep(d)
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -165,7 +165,7 @@ func (b *chaosBuilder) stream(a *Assigner, rng *rand.Rand) {
 			return
 		default:
 			d := time.Duration(rng.IntN(20*60)) * time.Second >> rng.IntN(10)
-			b.use(circ, d.Truncate(5*time.Second)) // so that many end at once
+			b.use(a, circ, d.Truncate(5*time.Second)) // so that many end at once
 			return
 		}
 		req.Avoid = append(req.Avoid, circ)
@@ -179,8 +179,14 @@ func TestAssignerChaos(t *testing.T) {
 	const size = 3
 	for seed := range uint64(6) {
 		synctest.Test(t, func(t *testing.T) {
-			b := &chaosBuilder{t: t, rng: rand.New(rand.NewPCG(seed, 0)), circuits: make(map[*circuit.Circuit]*chaosCircuit)}
-			p := NewPool(b, PoolConfig{Size: size, MaxExtra: 2 + 10*int(seed%3), Logger: slog.New(slog.DiscardHandler)})
+			// The limit is reached all the time, sometimes, or never. Where it can be,
+			// circuits without streams may have to make room for others sooner.
+			maxExtra, grace := []int{2, 12, 1000}[seed%3], minIdleGrace
+			if maxExtra == 1000 {
+				grace = idleGrace
+			}
+			b := &chaosBuilder{t: t, grace: grace, rng: rand.New(rand.NewPCG(seed, 0)), circuits: make(map[*circuit.Circuit]*chaosCircuit)}
+			p := NewPool(b, PoolConfig{Size: size, MaxExtra: maxExtra, Logger: slog.New(slog.DiscardHandler)})
 			a := NewAssigner(p)
 
 			var wg sync.WaitGroup
