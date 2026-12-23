@@ -23,24 +23,22 @@ import (
 	"time"
 
 	"github.com/cvsouth/tor-go/cell"
-	"github.com/cvsouth/tor-go/descriptor"
 	"github.com/cvsouth/tor-go/directory"
 	"golang.org/x/crypto/curve25519"
 )
 
 // pathRelay returns a relay that is not running anywhere, for path selection.
 func pathRelay(id byte, addr string, flags directory.RelayFlags) directory.Relay {
-	flags.Fast, flags.Running, flags.Valid = true, true, true
+	flags.Fast, flags.Stable, flags.Running, flags.Valid = true, true, true, true
 	return directory.Relay{
 		Address: addr, ORPort: 9001, Identity: [20]byte{id}, Flags: flags, Bandwidth: 1,
 		HasNtorKey: true, HasEd25519: true, Ed25519ID: [32]byte{id},
 	}
 }
 
-// TestSelectPathToTarget checks that the constraints on a path are applied to the
-// target of the circuit. Each relay that must not be used has nearly all of the
-// bandwidth.
-func TestSelectPathToTarget(t *testing.T) {
+// TestSelectOrdinaryPath checks that the constraints on a path are applied to the
+// last hop. Each relay that must not be used has nearly all of the bandwidth.
+func TestSelectOrdinaryPath(t *testing.T) {
 	const huge = 1 << 40
 	guard := pathRelay(1, "10.1.0.1", directory.RelayFlags{Guard: true})
 	middle := pathRelay(2, "10.2.0.1", directory.RelayFlags{})
@@ -50,28 +48,28 @@ func TestSelectPathToTarget(t *testing.T) {
 
 	relative := pathRelay(5, "10.5.0.1", directory.RelayFlags{})
 	relative.FamilyIDs = []string{"ed25519:x"}
+	neighbour := pathRelay(6, "10.4.9.9", directory.RelayFlags{})
 	otherWithFamily := other
 	otherWithFamily.FamilyIDs = relative.FamilyIDs
 
 	for _, tc := range []struct {
-		name   string
-		relays []directory.Relay
-		target *descriptor.RelayInfo
+		name    string
+		relays  []directory.Relay
+		lastHop *directory.Relay
 	}{
-		{"target is a guard", []directory.Relay{guard, middle, exit, other}, relayInfoFromConsensus(&other)},
-		{"family of the target", []directory.Relay{guard, middle, exit, otherWithFamily, relative}, relayInfoFromConsensus(&relative)},
-		{"network of a target that is not in the consensus", []directory.Relay{guard, middle, exit, other},
-			&descriptor.RelayInfo{NodeID: [20]byte{9}, Address: "10.4.9.9", ORPort: 9001}},
+		{"last hop is a guard", []directory.Relay{guard, middle, exit, other}, &other},
+		{"family of the last hop", []directory.Relay{guard, middle, exit, otherWithFamily, relative}, &relative},
+		{"network of the last hop", []directory.Relay{guard, middle, exit, other, neighbour}, &neighbour},
 	} {
 		cb := &circuitBuilder{logger: testLogger(), consensus: &directory.Consensus{Relays: tc.relays}}
-		path, err := cb.selectPath(tc.target)
+		path, err := cb.selectOrdinaryPath(func(*directory.Consensus) (*directory.Relay, error) { return tc.lastHop, nil })
 		if err != nil {
 			t.Errorf("%s: %v", tc.name, err)
 			continue
 		}
-		if path.Guard.Identity != guard.Identity || path.Middle.Identity == other.Identity {
-			t.Errorf("%s: path goes through %s and %s, and %s should be neither",
-				tc.name, path.Guard.Address, path.Middle.Address, other.Address)
+		if len(path) != 3 || path[0].Identity != guard.Identity || path[1].Identity == other.Identity || path[2] != tc.lastHop {
+			t.Errorf("%s: path goes through %s, %s and %s; %s should be neither of the first two",
+				tc.name, path[0].Address, path[1].Address, path[2].Address, other.Address)
 		}
 	}
 }
@@ -87,7 +85,7 @@ func TestCircuitBuilderChecksGuardIdentity(t *testing.T) {
 			pathRelay(2, "10.2.0.1", directory.RelayFlags{}),
 			pathRelay(3, "10.3.0.1", directory.RelayFlags{Exit: true}),
 		}}}
-		if _, err := cb.tryBuildCircuit(nil); err == nil {
+		if _, err := cb.tryBuildCircuit(); err == nil {
 			t.Fatal("built a circuit, but the fake guard does not support that")
 		}
 	}
@@ -182,7 +180,7 @@ func TestCircuitBuilderFollowsNewConsensus(t *testing.T) {
 	}
 	cb := &circuitBuilder{logger: testLogger(), consensus: consensus(before, now.Add(-time.Hour))}
 	build := func() {
-		if _, err := cb.tryBuildCircuit(nil); err == nil {
+		if _, err := cb.tryBuildCircuit(); err == nil {
 			t.Error("built a circuit, but the fake guards do not support that")
 		}
 	}
