@@ -52,7 +52,8 @@ func (n *slowNet) ExtendCircuit(built *BuiltCircuit, target *descriptor.RelayInf
 // circuits.
 func (c *clientTest) checkVisit(want time.Duration, circuits int) {
 	c.Helper()
-	before, start := c.circuits(), time.Now()
+	before := c.circuits()
+	start := time.Now()
 	conn := c.connect("")
 	if took := time.Since(start); took != want {
 		c.Errorf("connected after %v, want %v", took, want)
@@ -65,7 +66,9 @@ func (c *clientTest) checkVisit(want time.Duration, circuits int) {
 	_ = conn.Close()
 }
 
+// circuits returns how many circuits were built, once those that are being built are done.
 func (c *clientTest) circuits() int {
+	time.Sleep(time.Minute)
 	c.network.mu.Lock()
 	defer c.network.mu.Unlock()
 	return len(c.network.built)
