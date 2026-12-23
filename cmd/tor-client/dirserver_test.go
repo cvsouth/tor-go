@@ -562,3 +562,43 @@ func TestBootstrapUsesDirectoryCaches(t *testing.T) {
 		}
 	})
 }
+
+// TestLoadMicrodescriptors verifies that a client downloads only the microdescriptors
+// that are new in a consensus. It keeps those of the consensus that it has, even if
+// it cannot write to its cache.
+func TestLoadMicrodescriptors(t *testing.T) {
+	relay := func(digest string, hasKey bool) directory.Relay {
+		return directory.Relay{MicrodescDigest: digest, HasNtorKey: hasKey, Flags: directory.RelayFlags{Running: true, Valid: true, Fast: true}}
+	}
+	full := &directory.Cache{Dir: t.TempDir()}
+	if err := full.SaveMicrodescriptors([]directory.Relay{relay("cached", true)}); err != nil {
+		t.Fatal(err)
+	}
+	current := &directory.Consensus{Relays: []directory.Relay{relay("in use", true), relay("missing", false)}}
+
+	for _, tc := range []struct {
+		name    string
+		current *directory.Consensus
+		cache   *directory.Cache
+		want    []string // to download
+	}{
+		{"no cache", current, &directory.Cache{}, []string{"cached", "missing", "new"}},
+		{"cache of another client", current, full, []string{"missing", "new"}},
+		{"start", nil, full, []string{"in use", "missing", "new"}},
+	} {
+		next := &directory.Consensus{}
+		for _, digest := range []string{"cached", "in use", "missing", "new"} {
+			next.Relays = append(next.Relays, relay(digest, false))
+		}
+		loadMicrodescriptors(next, tc.current, tc.cache)
+		var got []string
+		for _, r := range next.Relays {
+			if !r.HasNtorKey {
+				got = append(got, r.MicrodescDigest)
+			}
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %q are left to download, want %q", tc.name, got, tc.want)
+		}
+	}
+}
