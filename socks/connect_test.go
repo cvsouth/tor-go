@@ -10,6 +10,8 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +21,7 @@ import (
 	"github.com/cvsouth/tor-go/circpool"
 	"github.com/cvsouth/tor-go/circuit"
 	"github.com/cvsouth/tor-go/link"
+	"github.com/cvsouth/tor-go/stream"
 )
 
 // plain is a cipher that does nothing, so that the fake exits need no keys.
@@ -100,6 +103,7 @@ type fakeNetwork struct {
 
 	mu       sync.Mutex
 	built    int
+	allows   []func(port uint16) bool // policies of the exits, if they have any
 	begins   []begin
 	received []byte        // stream data from clients
 	ended    chan struct{} // receives a value for each RELAY_END from clients
@@ -173,7 +177,7 @@ func (n *fakeNetwork) exits(target string) []int {
 }
 
 // startProxy runs a SOCKS server on the fake network and returns its address.
-func startProxy(t *testing.T, n *fakeNetwork, config circpool.PoolConfig) string {
+func startProxy(t *testing.T, n circpool.CircuitBuilder, config circpool.PoolConfig) string {
 	t.Helper()
 	pool := circpool.NewPool(n, config)
 	s := &Server{Logger: slog.New(slog.DiscardHandler), Assigner: circpool.NewAssigner(pool)}
@@ -430,6 +434,91 @@ func TestRetriesAreLimited(t *testing.T) {
 	}
 }
 
+// policyNetwork is a fakeNetwork whose exits have policies. Those of circuits built
+// for a port allow that port, the others the web. No exit allows port 25.
+type policyNetwork struct{ *fakeNetwork }
+
+func (n policyNetwork) HasExit(port uint16) bool { return port != 25 }
+
+func (n policyNetwork) BuildExit(port uint16) (*circuit.Circuit, io.Closer, func(uint16) bool, error) {
+	circ, link, err := n.Build()
+	allows := func(p uint16) bool { return p == port || port == 0 && (p == 80 || p == 443) }
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.allows = append(n.allows, allows)
+	return circ, link, allows, err
+}
+
+func TestExitIsChosenByPort(t *testing.T) {
+	n := newFakeNetwork(acceptAll)
+	proxy := startProxy(t, policyNetwork{n}, circpool.PoolConfig{Size: 2})
+	for _, user := range []*login{nil, {"alice", ""}, {"bob", ""}} {
+		for _, port := range []uint16{443, 22, 6697, 80, 22} {
+			if _, reply := connect(t, proxy, user, "a.example", port); reply != 0 {
+				t.Errorf("port %d: reply %d", port, reply)
+			}
+		}
+		if _, reply := connect(t, proxy, user, "a.example", 25); reply != 2 {
+			t.Errorf("port 25: reply %d, want 2 (not allowed)", reply)
+		}
+	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(n.begins) != 15 {
+		t.Errorf("exits were asked for %d connections, want 15", len(n.begins))
+	}
+	for _, b := range n.begins {
+		_, port, _ := net.SplitHostPort(b.target)
+		if p, _ := strconv.Atoi(port); !n.allows[b.exit-1](uint16(p)) {
+			t.Errorf("exit %d was asked for %s, which its policy does not allow", b.exit, b.target)
+		}
+	}
+}
+
+func TestExitsThatResolveNoNamesAreGivenUp(t *testing.T) {
+	for _, auth := range []*login{nil, {"alice", "1"}} {
+		// The first three exits cannot resolve any name, so a stream that is tried on
+		// all of the pool's circuits finds none that works.
+		n := newFakeNetwork(func(exit int, _ string) int {
+			if exit <= 3 {
+				return 2
+			}
+			return 0
+		})
+		proxy := startProxy(t, n, circpool.PoolConfig{Size: 3})
+		failed := 0
+		for i := range 12 {
+			if _, reply := connect(t, proxy, auth, fmt.Sprintf("host%d.example", i), 443); reply != 0 {
+				failed++
+			}
+		}
+		if failed > 3 {
+			t.Errorf("credentials %v: %d of 12 hosts failed, though most exits work", auth, failed)
+		}
+	}
+}
+
+func TestExitIsBlamedIfAnotherResolvesTheName(t *testing.T) {
+	var first int
+	n := newFakeNetwork(func(exit int, _ string) int {
+		if first == 0 {
+			first = exit
+		}
+		if exit == first {
+			return 2
+		}
+		return 3 // the destination refuses, so this exit has resolved its name
+	})
+	proxy := startProxy(t, n, circpool.PoolConfig{Size: 2})
+	for range 3 {
+		connect(t, proxy, nil, "a.example", 443)
+	}
+	if exits := n.exits("a.example:443"); len(exits) != 4 {
+		t.Errorf("exits asked: %v; want the first once, then another each time", exits)
+	}
+}
+
 func TestNameThatDoesNotExistMovesNobody(t *testing.T) {
 	n := newFakeNetwork(func(_ int, target string) int {
 		if strings.HasPrefix(target, "missing.") {
@@ -466,6 +555,27 @@ func TestNameThatDoesNotExistMovesNobody(t *testing.T) {
 	defer n.mu.Unlock()
 	if n.built > 7 { // three for each, and one that is ready
 		t.Errorf("built %d circuits for a name that does not exist", n.built)
+	}
+}
+
+func TestNamesThatDoNotExistMoveNobody(t *testing.T) {
+	n := newFakeNetwork(func(_ int, target string) int {
+		if strings.HasPrefix(target, "missing") {
+			return 2
+		}
+		return 0
+	})
+	proxy := startProxy(t, n, circpool.PoolConfig{Size: 1})
+	for _, auth := range []*login{nil, {"alice", "1"}} {
+		for i := range 8 {
+			connect(t, proxy, auth, "good.example", 443)
+			connect(t, proxy, auth, fmt.Sprintf("missing%d.example", i), 443)
+		}
+	}
+	exits := n.exits("good.example:443")
+	slices.Sort(exits)
+	if exits = slices.Compact(exits); len(exits) != 2 { // one without credentials, one for alice
+		t.Errorf("a host that exists was reached through exits %v, want two", exits)
 	}
 }
 
@@ -525,7 +635,7 @@ func TestEndReason(t *testing.T) {
 	if _, ok := endReason(errors.New("timeout waiting for RELAY_CONNECTED")); ok {
 		t.Error("found a reason in an error without one")
 	}
-	if r, ok := endReason(errors.New("stream rejected: RELAY_END reason=4")); !ok || r != 4 {
+	if r, ok := endReason(fmt.Errorf("stream rejected: %w", &stream.EndError{Reason: 4})); !ok || r != 4 {
 		t.Errorf("got %d, %v; want 4", r, ok)
 	}
 }

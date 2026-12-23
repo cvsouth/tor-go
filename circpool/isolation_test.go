@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cvsouth/tor-go/circuit"
@@ -232,7 +233,7 @@ func TestWaitingIsolatedStreamIsNotForgotten(t *testing.T) {
 	results := make(chan error, 2)
 	for _, extra := range []bool{false, true} {
 		go func() {
-			_, err := p.getBefore(time.Now().Add(5*time.Second), extra)
+			_, err := p.getBefore(time.Now().Add(5*time.Second), extra, 0)
 			results <- err
 		}()
 		<-waits
@@ -366,6 +367,105 @@ func TestAvoidedCircuitsAreNotBlamed(t *testing.T) {
 	}
 }
 
+func TestExitThatResolvesNoNamesIsGivenUp(t *testing.T) {
+	names := func(n int) (hosts []string) {
+		for i := range n {
+			hosts = append(hosts, fmt.Sprintf("host%d.com", i))
+		}
+		return hosts
+	}
+	for _, tt := range []struct {
+		name       string
+		hosts      []string
+		resolvable bool // by another exit
+		works      bool // for other hosts in between
+		givenUp    bool
+	}{
+		{"others resolve them", names(maxUnresolved), true, false, true},
+		{"others resolve them, and it does resolve some", names(maxUnresolved), true, true, true},
+		{"others resolve them, but few", names(maxUnresolved - 1), true, false, false},
+		{"nobody resolves them, and nothing works", names(maxUnresolved), false, false, true},
+		{"nobody resolves them, but others work", names(3 * maxUnresolved), false, true, false},
+		{"one name that does not exist", []string{"a.com", "a.com", "a.com", "a.com"}, false, false, false},
+	} {
+		for _, isolation := range []string{"", "alice"} {
+			a := testAssigner(t, &mockBuilder{}, PoolConfig{Size: 1})
+			req := Request{Host: "good.com", Port: 443, Isolation: isolation}
+			circ := assign(t, a, req)
+			if tt.resolvable {
+				a.mu.Lock()
+				a.additions = 0 // the limit is not for exits that are proven to be bad
+				a.mu.Unlock()
+			}
+			for _, host := range tt.hosts {
+				a.Unresolved(Request{Host: host, Port: 443, Isolation: isolation}, circ, tt.resolvable)
+				if tt.works {
+					a.Opened(circ)
+				}
+			}
+			if givenUp := assign(t, a, req) != circ; givenUp != tt.givenUp {
+				t.Errorf("%s, isolation %q: given up = %v, want %v", tt.name, isolation, givenUp, tt.givenUp)
+			}
+		}
+	}
+}
+
+func TestNamesThatDoNotExistDoNotReplaceCircuitsForEver(t *testing.T) {
+	builder := &mockBuilder{}
+	a := testAssigner(t, builder, PoolConfig{Size: 1})
+	for i := range 10 * addBurst {
+		req := Request{Host: fmt.Sprintf("missing%d.com", i)}
+		a.Unresolved(req, assign(t, a, req), false)
+	}
+	if n := builder.builtCount(); n > addBurst+2 { // the first one, and one that is ready
+		t.Errorf("built %d circuits", n)
+	}
+}
+
+func TestEverySessionCanTryAgain(t *testing.T) {
+	a := testAssigner(t, &mockBuilder{}, PoolConfig{Size: 1})
+	// More sessions than addBurst allows to have further circuits, each with a host
+	// that the first exits cannot reach.
+	for i := range 2 * addBurst {
+		req := Request{Host: "a.com", Isolation: fmt.Sprint(i)}
+		for range freeCircuits {
+			req.Avoid = append(req.Avoid, assign(t, a, req))
+		}
+	}
+}
+
+func TestLimitClosesTheCircuitUnusedForLongest(t *testing.T) {
+	p := NewPool(&mockBuilder{}, PoolConfig{Size: 1, MaxExtra: 3, GetTimeout: 5 * time.Second})
+	t.Cleanup(p.Close)
+	a := newAssigner(p, idleGrace, time.Hour)
+	request := func(session string) Request { return Request{Host: "a.com", Isolation: session} }
+
+	busy := assign(t, a, request("busy"))
+	defer openStream(t, busy)()
+	retired := assign(t, a, request("retired"))
+	a.Retire(retired)
+	recent := assign(t, a, request("recent"))
+	if _, err := a.Assign(request("early")); err == nil {
+		t.Fatal("a circuit was closed that had only just been assigned")
+	}
+
+	age(t, a, recent, minIdleGrace)
+	quiet(t, a, retired, minIdleGrace+time.Second)
+	assign(t, a, request("new"))
+	waitClosed(t, retired)
+	if !isCircuitHealthy(recent) || !isCircuitHealthy(busy) {
+		t.Fatal("closed more than the circuit that was unused for longest")
+	}
+	assign(t, a, request("newer"))
+	waitClosed(t, recent)
+	if _, err := a.Assign(request("one too many")); err == nil {
+		t.Error("exceeded the limit")
+	}
+	if !isCircuitHealthy(busy) {
+		t.Error("closed a circuit with a stream on it")
+	}
+}
+
 func TestRefusalsDoNotBuildCircuitsForEver(t *testing.T) {
 	for _, req := range []Request{{Host: "a.com"}, {Host: "a.com", Isolation: "alice"}} {
 		builder := &mockBuilder{}
@@ -382,7 +482,11 @@ func TestRefusalsDoNotBuildCircuitsForEver(t *testing.T) {
 			t.Errorf("%+v: %d circuits refused the host and there was no end to it", req, 5*addBurst)
 		}
 		// Those added, the first one, and one that is ready.
-		if n := builder.builtCount(); n > addBurst+2 {
+		limit := addBurst + 2
+		if req.Isolation != "" {
+			limit += freeCircuits - 1
+		}
+		if n := builder.builtCount(); n > limit {
 			t.Errorf("%+v: built %d circuits", req, n)
 		}
 	}
@@ -419,4 +523,26 @@ func TestCircuitIsNotClosedBeforeItsStreamOpens(t *testing.T) {
 	time.Sleep(50 * time.Millisecond) // time for many sweeps
 	openStream(t, alice)()
 	openStream(t, shared)()
+}
+
+// TestShortStreamCountsAsUse checks that a circuit is not closed to make room when a
+// stream on it has just ended, even if that stream came and went between two sweeps.
+func TestShortStreamCountsAsUse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPool(&mockBuilder{}, PoolConfig{Size: 1, MaxExtra: 1})
+		defer p.Close()
+		a := newAssigner(p, idleGrace, time.Hour)
+		alice := assign(t, a, Request{Isolation: "alice"})
+		a.sweep() // sees no stream yet
+		end := openStream(t, alice)
+		a.Opened(alice)
+		time.Sleep(minIdleGrace)
+		end()
+
+		if _, err := a.Assign(Request{Isolation: "bob"}); err == nil {
+			t.Error("the circuit was closed right after its last stream")
+		}
+		time.Sleep(minIdleGrace)
+		assign(t, a, Request{Isolation: "bob"})
+	})
 }

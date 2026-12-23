@@ -26,9 +26,9 @@ const (
 // errStreamClosed is what Read and Write return after Close.
 var errStreamClosed = fmt.Errorf("stream closed: %w", net.ErrClosed)
 
-// EndError is returned by Read when the relay ended the stream for any reason other
-// than a normal close by the destination. Data may be missing, so it unwraps to
-// io.ErrUnexpectedEOF.
+// EndError is returned by Begin when the relay did not open the stream, and by Read
+// when it ended the stream for any reason other than a normal close by the
+// destination. Data may be missing then, so it unwraps to io.ErrUnexpectedEOF.
 type EndError struct {
 	Reason uint8 // the reason in RELAY_END (tor-spec §6.3)
 }
@@ -145,7 +145,7 @@ func (s *Stream) waitConnected() error {
 	case circuit.RelayConnected:
 		return nil
 	case circuit.RelayEnd:
-		return fmt.Errorf("stream rejected: RELAY_END reason=%d", endReason(rc))
+		return fmt.Errorf("stream rejected: %w", &EndError{Reason: endReason(rc)})
 	default:
 		return fmt.Errorf("unexpected relay command %d while waiting for CONNECTED", rc.Cmd)
 	}

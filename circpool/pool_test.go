@@ -582,7 +582,7 @@ func TestPoolSaysWhyThereAreNoCircuits(t *testing.T) {
 	defer p.Close()
 	a := NewAssigner(p)
 
-	waitFor(t, "a build to fail", func() bool { return p.lastBuildError() != nil })
+	waitFor(t, "a build to fail", func() bool { return p.lastBuildError(0) != nil })
 
 	// Two hosts, so that one gets the error from the pool and the other while
 	// it waits for the first.
