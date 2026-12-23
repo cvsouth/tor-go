@@ -2,6 +2,7 @@ package socks
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -537,7 +538,7 @@ func startRelay(t *testing.T, remote io.ReadWriteCloser) (app *net.TCPConn, done
 	done = make(chan struct{})
 	go func() {
 		defer close(done)
-		relay(conn, remote)
+		_ = relay(conn, remote)
 		_ = conn.Close()
 	}()
 	return c.(*net.TCPConn), done
@@ -810,3 +811,89 @@ func TestRelayReleasesStreamWhenBothSidesClose(t *testing.T) {
 type readerFunc func(p []byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// failingStream is a stream that ends with err after some data.
+type failingStream struct {
+	io.Reader
+	err error
+}
+
+func (s *failingStream) Read(p []byte) (int, error) {
+	if n, err := s.Reader.Read(p); err == nil {
+		return n, nil
+	}
+	return 0, s.err
+}
+
+func (*failingStream) Write(p []byte) (int, error) { return len(p), nil }
+func (*failingStream) Close() error                { return nil }
+
+func TestEarlyEndOfStreamIsLogged(t *testing.T) {
+	for _, tt := range []struct {
+		err    error
+		logged string // empty if nothing may be logged
+	}{
+		{&stream.EndError{Reason: 12}, "reason=12"},
+		{fmt.Errorf("circuit closed: %w", io.ErrUnexpectedEOF), "circuit closed"},
+		{io.EOF, ""},
+		{errors.New("closed by the application"), ""},
+	} {
+		var log bytes.Buffer
+		srv := &Server{
+			Logger: slog.New(slog.NewTextHandler(&log, &slog.HandlerOptions{Level: slog.LevelDebug})),
+			OnionHandler: func(string, uint16) (io.ReadWriteCloser, error) {
+				return &failingStream{strings.NewReader("data"), tt.err}, nil
+			},
+		}
+		client, proxy := net.Pipe()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.handleOnion(proxy, "secret.onion", 80)
+			_ = proxy.Close()
+		}()
+		_, _ = io.Copy(io.Discard, client)
+		waitDone(t, done, "the connection to end")
+
+		got := log.String()
+		if logged := strings.Contains(got, "stream ended early"); logged != (tt.logged != "") || !strings.Contains(got, tt.logged) {
+			t.Errorf("%v: logged %q, want %q in it", tt.err, got, tt.logged)
+		}
+		if strings.Contains(got, "secret") {
+			t.Errorf("destination in the log: %q", got)
+		}
+	}
+}
+
+func TestEarlyEndOfExitStreamIsLogged(t *testing.T) {
+	n := newFakeNetwork(acceptAll)
+	n.respond = func(e *fakeExit, streamID uint16) {
+		e.send(circuit.RelayData, streamID, []byte("data"))
+		e.send(circuit.RelayEnd, streamID, []byte{12})
+	}
+	circ, _, err := n.Build()
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	var log bytes.Buffer
+	srv := &Server{
+		Logger:  slog.New(slog.NewTextHandler(&log, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		GetCirc: func(string) (*circuit.Circuit, error) { return circ, nil },
+	}
+	client, proxy := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.handleConn(proxy)
+	}()
+	go func() {
+		_, _ = client.Write([]byte{5, 1, 0})
+		_, _ = client.Write(append([]byte{5, 1, 0, 3, 14}, "secret.example\x00\x50"...))
+		_, _ = client.Write([]byte("GET\n"))
+	}()
+	_, _ = io.Copy(io.Discard, client)
+	waitDone(t, done, "the connection to end")
+	if got := log.String(); !strings.Contains(got, "stream ended early") || !strings.Contains(got, "reason=12") || strings.Contains(got, "secret") {
+		t.Errorf("logged %q, want the reason and no destination", got)
+	}
+}

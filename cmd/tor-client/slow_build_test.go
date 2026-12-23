@@ -1,0 +1,196 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"log/slog"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/cvsouth/tor-go/cell"
+	"github.com/cvsouth/tor-go/circpool"
+	"github.com/cvsouth/tor-go/descriptor"
+	"github.com/cvsouth/tor-go/directory"
+)
+
+// silentRelay returns a relay that does not answer when the first circuit is extended.
+// The builder gives that circuit up only after 30 seconds.
+func silentRelay(t *testing.T) *loopbackRelay {
+	relay := newLoopbackRelay(t)
+	var mu sync.Mutex
+	var first uint32
+	relay.onCell = func(_ int32, c cell.Cell) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if c.Command() == cell.CmdCreate2 && first == 0 {
+			first = c.CircID()
+		}
+		return c.Command() == cell.CmdRelayEarly && c.CircID() == first
+	}
+	return relay
+}
+
+func TestUnansweredExtendDoesNotHoldUpBuild(t *testing.T) {
+	cb := silentRelay(t).circuitBuilder()
+	cb.slowAttempt = 200 * time.Millisecond
+	start := time.Now()
+	echo(t, mustBuild(t, cb).Circuit)
+	if d := time.Since(start); d > 10*time.Second {
+		t.Errorf("the circuit took %v", d)
+	}
+}
+
+// TestUnansweredExtendHoldsNoStreamUp has eight applications with different
+// credentials connect at once, while a relay does not answer.
+func TestUnansweredExtendHoldsNoStreamUp(t *testing.T) {
+	cb := silentRelay(t).circuitBuilder()
+	cb.slowAttempt = 200 * time.Millisecond
+	// Not closed: that would wait for the attempt that gets no answer.
+	pool := circpool.NewPool(&poolBuilder{cb: cb}, circpool.PoolConfig{Size: 3})
+	assigner := circpool.NewAssigner(pool)
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			circ, err := assigner.Assign(circpool.Request{Host: "a.example", Isolation: fmt.Sprint(i)})
+			if err != nil {
+				t.Errorf("stream %d: %v", i, err)
+				return
+			}
+			echo(t, circ)
+		})
+	}
+	wg.Wait()
+	if d := time.Since(start); d > 10*time.Second {
+		t.Errorf("the last stream had to wait %v", d)
+	}
+}
+
+// TestSlowConnectionStillBuildsCircuits checks that an attempt which takes longer
+// than most is not given up, and that those started next to it do not leave
+// circuits behind.
+func TestSlowConnectionStillBuildsCircuits(t *testing.T) {
+	const slowAttempt = 50 * time.Millisecond
+	relay := newLoopbackRelay(t)
+	created := make(chan uint32, 100)
+	destroyed := make(chan uint32, 100)
+	relay.onCell = func(_ int32, c cell.Cell) bool {
+		switch c.Command() {
+		case cell.CmdCreate2:
+			created <- c.CircID()
+			time.Sleep(4 * slowAttempt)
+		case cell.CmdRelayEarly:
+			time.Sleep(4 * slowAttempt)
+		case cell.CmdDestroy:
+			destroyed <- c.CircID()
+		}
+		return false
+	}
+	cb := relay.circuitBuilder()
+	cb.slowAttempt = slowAttempt
+	built := mustBuild(t, cb)
+	if first := <-created; built.Circuit.ID != first {
+		t.Errorf("got circuit %x, want the first one, %x", built.Circuit.ID, first)
+	}
+	echo(t, built.Circuit)
+
+	// Those started meanwhile are closed.
+	closed := make(map[uint32]bool)
+	for len(created) > 0 || len(closed) == 0 {
+		id := <-created
+		for !closed[id] {
+			select {
+			case id := <-destroyed:
+				closed[id] = true
+			case <-time.After(10 * time.Second):
+				t.Fatalf("circuit %x was left behind", id)
+			}
+		}
+	}
+	if closed[built.Circuit.ID] {
+		t.Error("the circuit in use was closed")
+	}
+	echo(t, built.Circuit)
+}
+
+// failureLog receives a value for each log line about a failed attempt.
+type failureLog chan struct{}
+
+func (l failureLog) Write(line []byte) (int, error) {
+	if bytes.Contains(line, []byte("attempt failed")) {
+		l <- struct{}{}
+	}
+	return len(line), nil
+}
+
+// TestFailedAttemptsAreLimited checks that failed attempts are not replaced for as
+// long as another one goes on.
+func TestFailedAttemptsAreLimited(t *testing.T) {
+	relay := newLoopbackRelay(t)
+	cb := relay.circuitBuilder()
+	cb.slowAttempt = 200 * time.Millisecond
+	failures := make(failureLog, 100)
+	cb.logger = slog.New(slog.NewTextHandler(failures, nil))
+	relay.onCell = func(_ int32, c cell.Cell) bool {
+		if c.Command() != cell.CmdRelayEarly {
+			return false
+		}
+		// This attempt gets no answer, and all others fail for want of relays.
+		live := *cb.currentConsensus()
+		live.Relays = []directory.Relay{}
+		cb.setConsensus(&live)
+		return true
+	}
+	go func() { _, _ = cb.BuildCircuit(nil) }()
+
+	for range buildFailures {
+		waitFor(t, "the attempts next to the slow one to fail", failures)
+	}
+	select {
+	case <-failures:
+		t.Errorf("more than %d failed attempts", buildFailures)
+	case <-time.After(2 * cb.slowAttempt):
+	}
+}
+
+// TestSlowAttemptsAreLimited checks how many attempts are made if none gets an
+// answer.
+func TestSlowAttemptsAreLimited(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		target bool
+		want   int
+	}{
+		{"all relays chosen here", false, 5},
+		{"last relay given", true, 3},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			relay := newLoopbackRelay(t)
+			created := make(chan struct{}, 100)
+			relay.onCell = func(_ int32, c cell.Cell) bool {
+				if c.Command() == cell.CmdCreate2 {
+					created <- struct{}{}
+				}
+				return c.Command() == cell.CmdRelayEarly
+			}
+			cb := relay.circuitBuilder()
+			cb.slowAttempt = 100 * time.Millisecond
+			var target *descriptor.RelayInfo
+			if tt.target {
+				target = relayInfoFromConsensus(&cb.currentConsensus().Relays[2])
+			}
+			go func() { _, _ = cb.BuildCircuit(target) }()
+
+			for range tt.want {
+				waitFor(t, "an attempt", created)
+			}
+			select {
+			case <-created:
+				t.Errorf("more than %d attempts", tt.want)
+			case <-time.After(5 * cb.slowAttempt):
+			}
+		})
+	}
+}

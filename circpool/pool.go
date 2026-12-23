@@ -15,8 +15,9 @@ import (
 // CircuitBuilder creates a new circuit and returns the circuit plus an
 // io.Closer for the underlying link (or other resources).
 type CircuitBuilder interface {
-	// Build creates a new circuit. Close blocks until any in-progress Build
-	// completes; future context support could make this interruptible.
+	// Build creates a new circuit. It is called several times at once. Close blocks
+	// until all of these calls have returned; future context support could make this
+	// interruptible.
 	Build() (*circuit.Circuit, io.Closer, error)
 }
 
@@ -95,11 +96,23 @@ func (e *poolEntry) destroy() {
 	}
 }
 
+const (
+	// maxBuilds is how many circuits are built at the same time. C Tor allows 32.
+	// A build can take several attempts, and guards may refuse a client that has
+	// them create more than about 60 circuits at once.
+	maxBuilds = 16
+
+	// After a failed build, only one new build is started at a time, with a wait
+	// before each that doubles until a build succeeds.
+	minRetryWait = 500 * time.Millisecond
+	maxRetryWait = 5 * time.Second
+)
+
 // Pool maintains a set of pre-built circuits ready for immediate use.
 //
 // Close forcibly destroys all circuits, including those currently checked out
 // via Get. Callers holding such circuits will see errors on subsequent
-// operations. Close blocks until any in-progress Build completes.
+// operations. Close blocks until all builds in progress complete.
 type Pool struct {
 	builder      CircuitBuilder
 	config       PoolConfig
@@ -109,7 +122,10 @@ type Pool struct {
 	inUse        map[*circuit.Circuit]*poolEntry
 	extra        map[*circuit.Circuit]*poolEntry // checked out, but not counted towards Size
 	extraWaiting int                             // calls waiting for an extra circuit
+	building     int                             // builds in progress
 	buildErr     error                           // why the last build failed, nil if it did not
+	retryWait    time.Duration                   // current wait between builds after a failure
+	retryAt      time.Time                       // when the next build can start then
 	closed       bool
 	fillerSignal chan struct{}
 	done         chan struct{}
@@ -117,7 +133,6 @@ type Pool struct {
 	wg           sync.WaitGroup
 	beforeWait   func() // set by tests to run just before getBefore waits
 
-	// Only used by the filler.
 	warnedAt time.Time // when a failed build was last logged as a warning
 	warned   bool      // whether that was after the last successful build
 }
@@ -293,7 +308,7 @@ func (p *Pool) discard(circ *circuit.Circuit) {
 // Close tears down all circuits (ready and in-use) and stops the filler.
 // Close forcibly destroys all circuits, including those currently checked out
 // via Get. Callers holding such circuits will see errors on subsequent
-// operations. Close blocks until any in-progress Build completes.
+// operations. Close blocks until all builds in progress complete.
 func (p *Pool) Close() {
 	p.closeOnce.Do(func() {
 		close(p.done)
@@ -349,8 +364,6 @@ func (p *Pool) signalFiller() {
 func (p *Pool) filler() {
 	defer p.wg.Done()
 
-	const retryInterval = 500 * time.Millisecond
-
 	for {
 		select {
 		case <-p.done:
@@ -358,71 +371,72 @@ func (p *Pool) filler() {
 		case <-p.fillerSignal:
 		}
 
-		p.fillOnce(retryInterval)
+		p.evictExpired()
+		p.startBuilds()
 	}
 }
 
-// fillOnce runs one fill cycle: evict expired, then build circuits until full.
-func (p *Pool) fillOnce(retryInterval time.Duration) {
-	for {
-		select {
-		case <-p.done:
-			return
-		default:
-		}
-
-		// Evict expired circuits.
-		p.evictExpired()
-
-		// Calculate need under the mutex.
-		p.mu.Lock()
-		need := max(p.config.Size-len(p.inUse), p.extraWaiting) - len(p.ready)
-		p.mu.Unlock()
-
-		if need <= 0 {
-			return
-		}
-
-		// Build one circuit at a time (keeps the loop responsive to shutdown).
-		circ, closer, err := p.builder.Build()
-		p.noteBuild(err)
-		if err != nil {
-			select {
-			case <-p.done:
-				return
-			case <-time.After(retryInterval):
-			}
-			continue
-		}
-
-		entry := &poolEntry{
-			circ:      circ,
-			closer:    closer,
-			createdAt: time.Now(),
-		}
-
-		p.mu.Lock()
-		if p.closed {
-			p.mu.Unlock()
-			entry.destroy()
-			return
-		}
-		p.ready = append(p.ready, entry)
-		p.cond.Signal()
-		p.mu.Unlock()
+// startBuilds starts a build for each circuit that the pool lacks or that a call
+// waits for, unless builds fail: see minRetryWait.
+func (p *Pool) startBuilds() {
+	select {
+	case <-p.done:
+		return // Close would wait for them
+	default:
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	need := p.config.Size - len(p.inUse) + p.extraWaiting - len(p.ready) - p.building
+	need = min(need, maxBuilds-p.building)
+	if need > 0 && p.buildErr != nil {
+		if time.Now().Before(p.retryAt) {
+			return // delayRetry has set a timer
+		}
+		need = 1
+		p.delayRetry()
+	}
+	for range need {
+		p.building++
+		p.wg.Go(p.build)
+	}
+}
+
+// delayRetry sets when the next build can start if builds fail. Caller must hold
+// p.mu.
+func (p *Pool) delayRetry() {
+	p.retryWait = min(max(2*p.retryWait, minRetryWait), maxRetryWait)
+	p.retryAt = time.Now().Add(p.retryWait)
+	time.AfterFunc(p.retryWait, p.signalFiller)
+}
+
+// build builds one circuit and adds it to those that are ready.
+func (p *Pool) build() {
+	circ, closer, err := p.builder.Build()
+
+	p.mu.Lock()
+	p.building--
+	if err == nil {
+		p.ready = append(p.ready, &poolEntry{circ: circ, closer: closer, createdAt: time.Now()})
+		p.cond.Signal()
+	}
+	p.noteBuild(err)
+	p.mu.Unlock()
+
+	p.signalFiller()
 }
 
 // buildWarnInterval is how often a failed build is logged as a warning. Without a
 // network every build fails, and they are retried all the time.
 const buildWarnInterval = time.Minute
 
-// noteBuild records and logs the outcome of a build.
+// noteBuild records and logs the outcome of a build. Caller must hold p.mu.
 func (p *Pool) noteBuild(err error) {
-	p.mu.Lock()
+	if err != nil && p.buildErr == nil {
+		p.retryWait = 0
+		p.delayRetry()
+	}
 	p.buildErr = err
-	p.mu.Unlock()
-
 	if err == nil {
 		if p.warned {
 			p.warned = false

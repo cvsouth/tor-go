@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -451,6 +452,8 @@ type circuitBuilder struct {
 	logger      *slog.Logger
 	guards      pathselect.Guards
 	links       link.Links // to the guards
+
+	slowAttempt time.Duration // defaultSlowAttempt if 0
 }
 
 func (cb *circuitBuilder) currentConsensus() *directory.Consensus {
@@ -465,22 +468,79 @@ func (cb *circuitBuilder) setConsensus(consensus *directory.Consensus) {
 	cb.consensus = consensus
 }
 
+const (
+	// buildAttempts is how many attempts BuildCircuit makes at most. Behind some
+	// guards, more than half of them get no answer.
+	buildAttempts = 5
+	// buildFailures is how many failed attempts it gives up after. It is also the
+	// number of attempts if the last relay is given: an onion service may have
+	// chosen that relay, and each attempt shows it one more relay next to it.
+	buildFailures = 3
+)
+
+// defaultSlowAttempt is how long an attempt can take before BuildCircuit starts
+// another one next to it. Most take less than a second, but if a relay does not
+// answer, it takes 30 seconds to fail. The slow one goes on, as the client's
+// connection may be slow.
+const defaultSlowAttempt = 3 * time.Second
+
 func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
 	if c := cb.currentConsensus(); !c.ReasonablyLive() {
 		return nil, fmt.Errorf("not building circuits: %w", checkClock(c))
 	}
-	for attempt := 0; attempt < 3; attempt++ {
-		built, err := cb.tryBuildCircuit(target)
-		if errors.Is(err, pathselect.ErrNoGuard) {
-			return nil, err // Trying again at once cannot help
-		}
-		if err != nil {
-			cb.logger.Warn("circuit build attempt failed", "attempt", attempt, "error", err)
-			continue
-		}
-		return built, nil
+
+	type result struct {
+		built *onion.BuiltCircuit
+		err   error
 	}
-	return nil, fmt.Errorf("failed to build circuit after 3 attempts")
+	results := make(chan result)
+	done := make(chan struct{})
+	defer close(done)
+	attempt := func() {
+		built, err := cb.tryBuildCircuit(target)
+		select {
+		case results <- result{built, err}:
+		case <-done: // another attempt was faster, or it is no use
+			if err == nil {
+				_ = built.LinkCloser.Close()
+			}
+		}
+	}
+
+	slow := time.NewTicker(cmp.Or(cb.slowAttempt, defaultSlowAttempt))
+	defer slow.Stop()
+	go attempt()
+	left := buildAttempts - 1
+	if target != nil {
+		left = buildFailures - 1
+	}
+	for running, failed := 1, 0; ; {
+		select {
+		case <-slow.C:
+		case r := <-results:
+			running--
+			if r.err == nil {
+				return r.built, nil
+			}
+			if errors.Is(r.err, pathselect.ErrNoGuard) {
+				left = 0 // Trying again at once cannot help
+			} else {
+				failed++
+				cb.logger.Warn("circuit build attempt failed", "attempt", failed, "error", r.err)
+			}
+			if failed == buildFailures {
+				left = 0
+			}
+			if running == 0 && left == 0 {
+				return nil, fmt.Errorf("failed to build circuit: %w", r.err)
+			}
+		}
+		if left > 0 {
+			left--
+			running++
+			go attempt()
+		}
+	}
 }
 
 func (cb *circuitBuilder) tryBuildCircuit(target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
