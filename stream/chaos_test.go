@@ -135,7 +135,7 @@ func (r *chaosRelay) receive(m relayMsg) {
 		}
 	case circuit.RelayData:
 		if r.data++; r.data%100 == 0 {
-			r.send(circuit.RelaySendMe, 0, nil)
+			r.send(circuit.RelaySendMe, 0, m.sendMe())
 		}
 		if s == nil {
 			r.t.Errorf("DATA on stream %d, which is not open", m.streamID)
@@ -186,7 +186,7 @@ func (r *chaosRelay) sendData(s *chaosStream) {
 	}
 }
 
-// sendJunk sends something that the client must ignore, or that only ends the stream.
+// sendJunk sends something that the client must ignore.
 func (r *chaosRelay) sendJunk(s *chaosStream) {
 	junk := make([]byte, r.rng.IntN(circuit.MaxRelayDataLen+1))
 	switch r.rng.IntN(6) {
@@ -195,10 +195,7 @@ func (r *chaosRelay) sendJunk(s *chaosStream) {
 			r.send(circuit.RelayData, s.id, []byte("data after END"))
 		}
 	case 1:
-		if !s.done {
-			r.send(uint8(100+r.rng.IntN(150)), s.id, junk) // no such command
-			s.done = true
-		}
+		r.send(uint8(100+r.rng.IntN(150)), s.id, junk) // no such command
 	case 2:
 		if r.streams[s.id+30000] == nil {
 			r.send(circuit.RelayData, s.id+30000, []byte("no such stream"))
@@ -236,7 +233,7 @@ func (r *chaosRelay) breakProtocol() {
 		_ = r.fc.net.send(cell.NewVarCell(r.fc.id, cell.CmdCerts, make([]byte, r.rng.IntN(9000))))
 	case 6: // acknowledges DATA that was not sent
 		for range 1000 {
-			r.send(circuit.RelaySendMe, 0, nil)
+			r.send(circuit.RelaySendMe, 0, relayMsg{digest: make([]byte, 20)}.sendMe())
 		}
 	}
 	select {
