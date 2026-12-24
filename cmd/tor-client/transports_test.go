@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"net"
@@ -240,8 +241,8 @@ func TestStartPrograms(t *testing.T) {
 	if err := cb.useBridges(parseLines(t, []string{"192.0.2.71:1"}), programs, false); err != nil {
 		t.Fatal(err)
 	}
-	if files, _ := os.ReadDir(cb.guards.Dir); len(files) > 0 {
-		t.Errorf("there is %s, though no program is needed", files[0].Name())
+	if _, err := os.Stat(filepath.Join(cb.guards.Dir, "pt_state")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("there is a directory for the files of programs, though none is needed (%v)", err)
 	}
 }
 

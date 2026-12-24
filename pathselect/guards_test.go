@@ -32,9 +32,7 @@ type guardNet struct {
 	works     func(id [20]byte) bool // Whether a connection to the guard succeeds
 	timeout   time.Duration          // How long it takes to fail
 	tried     [][20]byte             // Every guard the client connected to, in order of the first time
-	routes    Routes                 // Of the client's computer
-	broken    [2]bool                // Versions of IP over which nothing works in spite of a route
-	version   ipVersion              // Of the last connection
+	overIPv6  bool                   // Whether the client's computer has only IPv6
 }
 
 // exit is the last hop of circuits. It is not in the consensus.
@@ -43,7 +41,7 @@ var exit = directory.Relay{Identity: [20]byte{0xff}, Address: "192.0.2.1"}
 func newGuardNet(t *testing.T, relays int) *guardNet {
 	n := &guardNet{
 		t: t, guards: &Guards{Dir: t.TempDir(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
-		works: func([20]byte) bool { return true }, consensus: &directory.Consensus{}, routes: Routes{IPv4: true},
+		works: func([20]byte) bool { return true }, consensus: &directory.Consensus{},
 	}
 	for i := range relays {
 		r := testRelay(0, 1000, directory.RelayFlags{Guard: true})
@@ -61,7 +59,7 @@ func (n *guardNet) renewConsensus() {
 
 // restart makes the client read its guards from the state file again.
 func (n *guardNet) restart() {
-	n.guards = &Guards{Dir: n.guards.Dir, Logger: n.guards.Logger, Routes: n.guards.Routes}
+	n.guards = &Guards{Dir: n.guards.Dir, Logger: n.guards.Logger, OverIPv6: n.guards.OverIPv6}
 }
 
 // connect makes one connection for a circuit that ends at lastHop. It returns the
@@ -75,19 +73,15 @@ func (n *guardNet) connect(lastHop *directory.Relay) (id [20]byte, used bool) {
 	if err != nil {
 		n.t.Fatal(err)
 	}
-	n.version = versionOf(hop.Addr)
-	route := n.routes.has(n.version)
-	if !route && n.routes != (Routes{}) {
-		n.t.Fatalf("client connected over %v, but there is only the other", n.version)
+	if hop.Addr.Addr().Is6() != n.overIPv6 {
+		n.t.Fatalf("client connects to %s; there is only IPv6: %v", hop.Addr, n.overIPv6)
 	}
-	if route && !slices.Contains(n.tried, hop.Identity) { // Otherwise nothing is sent
+	if !slices.Contains(n.tried, hop.Identity) {
 		n.tried = append(n.tried, hop.Identity)
 	}
-	if !route || n.broken[n.version] || !n.works(hop.Identity) {
+	if !n.works(hop.Identity) {
 		began := time.Now()
-		if route {
-			time.Sleep(n.timeout)
-		}
+		time.Sleep(n.timeout)
 		n.guards.Failed(hop, began)
 		return hop.Identity, false
 	}
@@ -126,15 +120,9 @@ func (n *guardNet) relay(id [20]byte) *directory.Relay {
 	return &n.consensus.Relays[slices.IndexFunc(n.consensus.Relays, func(r directory.Relay) bool { return r.Identity == id })]
 }
 
-// overIPv4 returns the guard as Select does, with its IPv4 address.
-func (n *guardNet) overIPv4(id [20]byte) *FirstHop {
-	return &FirstHop{Relay: n.relay(id), Addr: n.relay(id).IPv4AddrPort()}
-}
-
-// state returns what the client knows about reaching the guard over IPv4.
-func (n *guardNet) state(id [20]byte) way {
-	w, _ := n.guards.find(id, n.relay(id).IPv4AddrPort())
-	return w
+// hop returns the guard as Select does.
+func (n *guardNet) hop(id [20]byte) *FirstHop {
+	return &FirstHop{Relay: n.relay(id), Addr: n.guards.address(n.relay(id))}
 }
 
 func TestGuardsKeepFirstGuard(t *testing.T) {
@@ -422,7 +410,7 @@ func TestGuardsReplaceDeadGuards(t *testing.T) {
 					t.Error("the new guard should come after the one used before it, and ahead of the unused ones")
 				}
 				for _, g := range n.guards.sample {
-					if slices.Contains(old, [20]byte(g.Identity)) && !g.contacts[ipv4].networkWasUp[ipv4] {
+					if slices.Contains(old, [20]byte(g.Identity)) && !g.networkWasUp {
 						t.Errorf("client used a new guard before trying %x again", g.Identity[:2])
 					}
 				}
@@ -559,7 +547,7 @@ func TestGuardsFollowNewConsensus(t *testing.T) {
 				time.Sleep(time.Minute)
 			}
 			// End with a failed attempt, so that the next one is not due yet.
-			for id := second; id != first || n.state(first).retryDelay < 10*time.Minute; {
+			for id := second; id != first || n.guards.find(first).retryDelay < 10*time.Minute; {
 				time.Sleep(time.Minute)
 				id, _ = n.connect(&exit)
 			}
@@ -614,13 +602,13 @@ func TestGuardsIgnoreOlderConsensus(t *testing.T) {
 		time.Sleep(time.Hour)
 		old := n.replaceConsensus(func() { n.relay(first).Flags.Guard = false })
 		n.mustUse(second)
-		since := n.state(first).UnlistedSince
+		since := n.guards.find(first).UnlistedSince
 
 		if relay, err := n.guards.Select(old, &exit); err != nil || relay.Identity != second {
 			t.Errorf("Select with the old consensus = %v, %v; want the second guard", relay, err)
 		}
 		n.mustUse(second)
-		if got := n.state(first).UnlistedSince; since.IsZero() || !got.Equal(since) {
+		if got := n.guards.find(first).UnlistedSince; since.IsZero() || !got.Equal(since) {
 			t.Errorf("the date since when the guard is not listed changed from %v to %v", since, got)
 		}
 	})
@@ -668,22 +656,22 @@ func TestGuardsCountOneFailure(t *testing.T) {
 		n := newGuardNet(t, 300)
 		first, _ := n.connect(&exit)
 		second := n.sampled()[1]
-		n.guards.Succeeded(n.overIPv4(second)) // The network is up, so failures add up
+		n.guards.Succeeded(n.hop(second)) // The network is up, so failures add up
 
 		began := time.Now()
 		time.Sleep(10 * time.Second)
-		n.guards.Failed(n.overIPv4(first), began)
-		g := n.state(first)
+		n.guards.Failed(n.hop(first), began)
+		g := n.guards.find(first)
 		delay := g.retryDelay
 		time.Sleep(time.Second)
 		for range 20 {
-			n.guards.Failed(n.overIPv4(first), began)
+			n.guards.Failed(n.hop(first), began)
 		}
 		if g.retryDelay != delay || time.Since(g.failedAt) != time.Second {
 			t.Errorf("after 20 more reports of one failure: retry after %v, failed %v ago; want %v and 1s", g.retryDelay, time.Since(g.failedAt), delay)
 		}
 
-		n.guards.Failed(n.overIPv4(first), time.Now())
+		n.guards.Failed(n.hop(first), time.Now())
 		if time.Since(g.failedAt) != 0 {
 			t.Error("the failure of a new attempt was not counted")
 		}
@@ -696,14 +684,14 @@ func TestGuardsCountOneQuickFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newGuardNet(t, 300)
 		first, _ := n.connect(&exit)
-		n.guards.Succeeded(n.overIPv4(n.sampled()[1])) // The network is up, so failures add up
+		n.guards.Succeeded(n.hop(n.sampled()[1])) // The network is up, so failures add up
 
 		began := time.Now()
-		n.guards.Failed(n.overIPv4(first), began)
-		g := n.state(first)
+		n.guards.Failed(n.hop(first), began)
+		g := n.guards.find(first)
 		delay := g.retryDelay
 		for range 20 {
-			n.guards.Failed(n.overIPv4(first), began)
+			n.guards.Failed(n.hop(first), began)
 		}
 		if delay == 0 || g.retryDelay != delay {
 			t.Errorf("after 20 more reports of one failure: retry after %v, want %v", g.retryDelay, delay)

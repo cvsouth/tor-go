@@ -80,6 +80,7 @@ Everyone who uses the computer can connect to the proxy. Only applications that 
 
 - **Names:** Have the application send names to the proxy. With `curl --socks5`, curl looks them up itself, and your DNS server learns which sites you visit. `curl --socks5-hostname` does not do that. SOCKS4 can only carry addresses, and SOCKS4a also names. To an HTTP proxy, applications normally send names. If an address arrives with SOCKS that was not looked up through Tor, the client logs a warning.
 - **Isolation:** Connections with different SOCKS usernames or passwords never share a circuit. Any values will do, for example `curl --proxy socks5h://alice:1@127.0.0.1:9050`. With SOCKS4, the user ID does the same, and with an HTTP proxy its username and password, as in `http://alice:1@127.0.0.1:9050`. Connections without them can share one, even those of different people, and then come from the same address. About 10 minutes after the first use of a circuit, new connections move to another one, usually with another exit, even with the same username and password. Connections that are open stay where they are. For onion services, the 10 minutes start again with each new connection.
+- **IPv6:** If this computer has a route to the Internet over IPv4, the client connects to Tor only over that. Without one, it connects over IPv6. So a VPN that takes away the IPv4 route when it goes down has to block IPv6 as well. With bridges, it uses the address in the bridge line on any network, or leaves the connection to the program for the transport.
 - **Files:** The entry guards and the list of relays are kept in `~/.daphne/tor-cache`. Do not delete `guards.json` without need: the more guards a client uses, the more likely one of them is hostile.
 - **Debug log:** `-debug-log` writes one to a file. It names your guard and the other relays used, which can show which onion services you visited, so do not publish it.
 
@@ -95,11 +96,11 @@ Tor has no UDP, but its exit relays look up names. With `-dns-addr 127.0.0.1:905
 dig @127.0.0.1 -p 9053 www.torproject.org
 ```
 
-This is for applications that cannot send names to the proxy, and for the lookups of the whole computer. For those, use `-dns-addr 127.0.0.1:53`, which usually only root can, and make `127.0.0.1` the only DNS server that the computer uses. If there is another one, applications ask it about every name that Tor could not look up.
+This is for applications that cannot send names to the proxy, and for the lookups of the whole computer. For those, use `-dns-addr 127.0.0.1:53`, which usually only root can, and make `127.0.0.1` the only DNS server that the computer uses. A second one would learn many names, and not only when something fails: programs ask it about everything that Tor cannot look up, such as mail servers. On Alpine Linux and other systems with musl, they ask all servers about every name.
 
 - **Only the lookups go through Tor.** The connections that applications make afterwards do not, unless they use the proxy.
 - **Send names to the proxy where you can.** Then each is looked up where the connection goes out. The names that arrive as DNS questions usually all go to the same exit relay for about 10 minutes, which sees them together. They never share a circuit with connections.
-- **Exit relays only find addresses of names (A and AAAA) and names of addresses (PTR).** Other questions, such as those for mail servers, get the answer that they are not supported. A `.onion` name has no address, so the answer is that it does not exist.
+- **Exit relays only find addresses of names (A and AAAA) and names of addresses (PTR).** Other questions, such as those for mail servers, get the answer that they are not supported. A `.onion` name has no address, so the answer is that it does not exist. It is the same for names that only have a meaning in your own network, such as `printer.local`.
 
 ### Onion services with client authorization
 
@@ -151,7 +152,6 @@ The client starts the program and connects to nothing but these bridges, from it
 ### Not supported
 
 - UDP, because Tor only carries TCP connections. So most calls and games do not work through the proxy, and web pages are loaded without HTTP/3. Lookups of names are [the exception](#dns)
-- Networks without IPv4 (destinations with IPv6 addresses do work)
 - Hosting onion services, and running a relay
 
 ## Using the packages
@@ -162,7 +162,7 @@ go get github.com/cvsouth/tor-go/socks
 
 The [example in package `socks`](socks/example_test.go) is a complete program that fetches a page through Tor. Start from it: the packages are building blocks, and some protections exist only if a program puts them together as the example does.
 
-- **Entry guards** come from `pathselect.Guards`. `pathselect.SelectPath` draws a new guard for every circuit. Circuits for onion services also need `pathselect.Vanguards`.
+- **Entry guards** come from `pathselect.Guards`. `pathselect.SelectPath` draws a new guard for every circuit. Circuits for onion services also need `pathselect.Vanguards`. For networks without IPv4, set `Guards.OverIPv6`.
 - **The identity of the guard** is checked by `link.Links`, `link.HandshakeWithRelay` and `link.HandshakeWithPinning`, but not by `link.Handshake`.
 - **The consensus** has to be checked with `directory.ValidateSignatures` and `directory.ValidateFreshness`.
 - **Isolation** comes from `circpool.Assigner`.

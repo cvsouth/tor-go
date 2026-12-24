@@ -48,11 +48,12 @@ func TestReplace(t *testing.T) {
 }
 
 // waysOut matches what can send something to another computer: imports, and names of a
-// package or a value. noWayOut matches the exceptions.
+// package or a value. net.Listen is among them because it looks up host names. noWayOut
+// matches the exceptions.
 var (
 	waysOut = regexp.MustCompile(`^(net/(rpc|smtp|textproto)|log/syslog|golang\.org/x/(net|sys)/.*|http\..*|` +
 		`.*\.(Dial.*|Lookup.*|Resolve.*|DefaultResolver|ListenPacket|ListenUDP|ListenIP|ListenMulticastUDP|ListenUnixgram|File(Packet)?Conn|WriteTo(UDP|IP|Unix).*|WriteMsg.*)|` +
-		`syscall\.(Connect|Socket|Send.*))$`)
+		`net\.Listen|syscall\.(Connect|Socket|Send.*))$`)
 	noWayOut = regexp.MustCompile(`^(http\.(ReadResponse|Response|Status.*|TimeFormat)|` +
 		`stream\..*)$`) // through a circuit
 )
@@ -65,11 +66,11 @@ var harmless = map[string][]string{
 	"link/links.go":             {"ls.Dial"},                              // the one that a program can set
 	"link/unsent_linux.go":      {"syscall.SendmsgN"},                     // writes to the connection that it gets
 	"directory/begindir.go":     {"net.Dialer"},                           // for TCP
-	"cmd/tor-client/main.go":    {"net.ResolveTCPAddr"},                   // for the address of the proxy
-	"cmd/tor-client/startup.go": {"net.Dial"},                             // UDP, to look for a route: that sends nothing
+	"cmd/tor-client/routes.go":  {"net.DialUDP"},                          // to look for a route: that sends nothing
 
-	"cmd/tor-client/dns.go": {"net.ResolveUDPAddr", "net.ListenUDP"}, // for DNS questions from this computer
-	"socks/dns.go":          {"conn.WriteToUDPAddrPort"},             // the answers, only to this computer
+	"cmd/tor-client/listen.go": {"net.ListenUDP"},           // for DNS questions from this computer
+	"socks/dns.go":             {"conn.WriteToUDPAddrPort"}, // the answers, only to this computer
+	"socks/socks.go":           {"net.Listen"},              // at an IP address
 }
 
 // TestNobodyElseConnects looks through the source code for other ways to connect.

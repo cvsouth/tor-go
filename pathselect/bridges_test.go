@@ -268,6 +268,34 @@ func TestBridgesOutage(t *testing.T) {
 	})
 }
 
+// TestBridgesOverAnyVersion checks that it makes no difference for bridges over which version
+// of IP the client would connect to guards: neither to which one it uses, nor to what it
+// knows about them.
+func TestBridgesOverAnyVersion(t *testing.T) {
+	const always, never, changes = "always", "never", "changes"
+	for _, over := range []string{always, never, changes} {
+		inBridgeTest(t, 6, func(t *testing.T, n *bridgeNet) {
+			overIPv6 := over == always
+			n.guards.OverIPv6 = func() bool {
+				overIPv6 = overIPv6 != (over == changes)
+				return overIPv6
+			}
+			order := n.order()
+			for _, addr := range order[:5] {
+				n.dead[addr] = true
+			}
+			n.timeout = time.Second
+			for range 20 { // In less time than after which it would try the dead ones again
+				n.connect()
+				time.Sleep(time.Second)
+			}
+			if !slices.Equal(n.tried[:min(len(n.tried), 6)], order) || slices.ContainsFunc(n.tried[min(len(n.tried), 6):], func(addr netip.AddrPort) bool { return addr != order[5] }) {
+				t.Errorf("over IPv6: %s: client tried %v, want each of %v once and then the last one", over, n.tried, order)
+			}
+		})
+	}
+}
+
 // TestBridgesSilent checks that a bridge counts as failed when its links keep going silent.
 func TestBridgesSilent(t *testing.T) {
 	inBridgeTest(t, 2, func(t *testing.T, n *bridgeNet) {
@@ -378,7 +406,7 @@ func (n *bridgeNet) extend(deadEnds ...netip.AddrPort) (addr netip.AddrPort, wor
 }
 
 // TestBridgesDeadEnd checks that the client leaves a bridge alone from which it does not get
-// through to other relays, also after a restart, and that it returns when that has changed.
+// through to other relays.
 func TestBridgesDeadEnd(t *testing.T) {
 	inBridgeTest(t, 2, func(t *testing.T, n *bridgeNet) {
 		order := n.order()
@@ -398,6 +426,17 @@ func TestBridgesDeadEnd(t *testing.T) {
 			if got, works := n.extend(order[0]); got != order[1] || !works {
 				t.Errorf("the client uses %v, want %v", got, order[1])
 			}
+		}
+	})
+}
+
+// TestBridgesDeadEndReturns checks that the client still leaves such a bridge alone after a
+// restart, and that it returns to it when that has changed.
+func TestBridgesDeadEndReturns(t *testing.T) {
+	inBridgeTest(t, 2, func(t *testing.T, n *bridgeNet) {
+		order := n.order()
+		for range deadEndRelays + 1 {
+			n.extend(order[0])
 		}
 		n.restart(testBridges(2)...)
 		if got, works := n.extend(order[0]); got != order[1] || !works {

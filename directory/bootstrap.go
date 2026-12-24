@@ -56,3 +56,24 @@ func BootstrapCircuit(auth *DirAuthority, relayInfo *descriptor.RelayInfo, logge
 
 	return circ, l, nil
 }
+
+// BootstrapCircuitIPv6 is BootstrapCircuit for the IPv6 address of the authority. It does as C
+// Tor clients do: they do not have the authority's onion key yet, so they create the circuit
+// without one. The link then has to prove who the relay is, with the key that has
+// auth.Fingerprint.
+func BootstrapCircuitIPv6(auth *DirAuthority, logger *slog.Logger) (*circuit.Circuit, *link.Link, error) {
+	addr := auth.IPv6.String()
+	l, err := link.HandshakeWithRelay(link.Relay{Addr: addr, Identity: auth.Fingerprint}, logger)
+	if err != nil {
+		return nil, nil, fmt.Errorf("handshake with %s (%s): %w", auth.Nickname, addr, err)
+	}
+	l.StartReadLoop()
+
+	circ, err := circuit.CreateFast(circuit.CreateTimeout, l, addr, logger)
+	if err != nil {
+		_ = l.Close()
+		return nil, nil, fmt.Errorf("create circuit to %s: %w", auth.Nickname, err)
+	}
+	circ.StartReadLoop()
+	return circ, l, nil
+}

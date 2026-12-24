@@ -95,7 +95,8 @@ func main() {
 	}
 	requests := newAppRequests()
 	go func() {
-		startUp(func() error { return cb.withAdvice(bootstrap(consensusFromCache(cache), cb, cache)) }, cb.hasNetwork, requests)
+		cb.network.waitAtStart()
+		startUp(func() error { return cb.withAdvice(bootstrap(consensusFromCache(cache), cb, cache)) }, cb.network.online, requests)
 		close(requests.started)
 		sayReady(ln.Addr())
 		refreshConsensus(context.Background(), cb, func() (*directory.Consensus, error) {
@@ -103,7 +104,7 @@ func main() {
 		}, func(consensus *directory.Consensus) {
 			askForMicrodescriptors(fetchMicrodescs, directoryCachesFor(cb, consensus, 1), consensus, nil, logger)
 			saveMicrodescriptors(consensus, cache, logger)
-		}, cb.hasNetwork, requests)
+		}, cb.network.online, requests)
 	}()
 	pool := circpool.NewPool(&poolBuilder{cb: cb, requests: requests}, circpool.PoolConfig{Size: 3, Logger: logger})
 	assigner := circpool.NewAssigner(pool)
@@ -114,18 +115,6 @@ func main() {
 		_ = logFile.Close()
 		os.Exit(1)
 	}
-}
-
-// listenLoopback listens at an address that only this computer can reach.
-func listenLoopback(addr string) (net.Listener, error) {
-	tcpAddr, err := net.ResolveTCPAddr("tcp", addr)
-	if err != nil {
-		return nil, err
-	}
-	if !tcpAddr.IP.IsLoopback() {
-		return nil, fmt.Errorf("%s is not a loopback address", addr)
-	}
-	return net.ListenTCP("tcp", tcpAddr)
 }
 
 // setupLogging logs to stdout and, if debugLog is not empty, in more detail to
@@ -269,9 +258,9 @@ func loadFromCache(cache *directory.Cache) *bootstrapData {
 //
 // A consensus that has expired is only used if two servers sent one, or if nobody
 // has a better one. Then either this computer's clock is fast, or the authorities
-// have not made a new one, and asking the others would only repeat the download. But
-// bridges are few and can be cut off from the network, so all of them are asked. If
-// that consensus is no newer than the current one, the result is the current one.
+// have not made a new one, and asking the others would only repeat the download. If
+// that consensus is no newer than the current one, the result is the current one. With
+// bridges, all servers are asked before that; see maxExpired.
 //
 // Each server is told which consensus the client has, so that it only sends what is new.
 // If it says that nothing is, that counts as sending the consensus again: it is a claim
@@ -308,7 +297,7 @@ func fetchNewerConsensus(
 		if problem != nil {
 			expired++
 		}
-		if expired >= maxExpiredAnswers && !slices.ContainsFunc(servers, dirServer.isBridge) {
+		if expired == maxExpired(servers) {
 			break
 		}
 	}
@@ -635,6 +624,7 @@ type circuitBuilder struct {
 	consensusMu sync.RWMutex
 	consensus   *directory.Consensus // replaced by refreshConsensus, so read it with currentConsensus
 	logger      *slog.Logger
+	network     routeWatch
 	guards      pathselect.Guards
 	bridges     bridges // Used instead of the guards if there are any
 	vanguards   pathselect.Vanguards
@@ -646,6 +636,7 @@ type circuitBuilder struct {
 
 func newCircuitBuilder(logger *slog.Logger) *circuitBuilder {
 	cb := &circuitBuilder{logger: logger}
+	cb.guards.OverIPv6 = cb.network.overIPv6
 	cb.links.OnSilent = func(relay link.Relay, opened time.Time) { cb.guards.Silent(relay.Identity, relay.Addr, opened) }
 	return cb
 }

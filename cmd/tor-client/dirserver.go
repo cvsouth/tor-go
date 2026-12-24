@@ -6,6 +6,7 @@ import (
 	"io"
 	"iter"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/cvsouth/tor-go/circuit"
@@ -36,7 +37,15 @@ type dirServer struct {
 	bridge bool
 }
 
-func (s dirServer) isBridge() bool { return s.bridge }
+// maxExpired returns how many of the servers have to send an expired consensus before the client
+// stops asking others. Bridges can all be out of date but one, if they are cut off from the
+// network, and the client may only reach directory caches through one of those.
+func maxExpired(servers []dirServer) int {
+	if slices.ContainsFunc(servers, func(s dirServer) bool { return s.bridge }) {
+		return len(servers)
+	}
+	return maxExpiredAnswers
+}
 
 // errNotConnected means that there was no circuit to a directory.
 var errNotConnected = errors.New("cannot connect")
@@ -115,14 +124,24 @@ func yieldConnected(servers []dirServer, yield func(dirServer) bool) {
 	}
 }
 
-// directoryAuthorities returns all directory authorities in random order, to be
-// asked over a direct connection.
-func directoryAuthorities(logger *slog.Logger) []dirServer {
+// directoryAuthorities returns the directory authorities in random order, to be asked over
+// a direct connection. Over IPv6 these are only the few that have an address for it.
+func directoryAuthorities(overIPv6 bool, logger *slog.Logger) []dirServer {
 	auths := shuffleAuthorities()
+	if overIPv6 {
+		auths = slices.DeleteFunc(auths, func(auth directory.DirAuthority) bool { return !auth.IPv6.IsValid() })
+	}
 	servers := make([]dirServer, len(auths))
 	for i := range auths {
 		auth := &auths[i]
 		servers[i] = dirServer{name: "authority " + auth.Nickname, authority: true, connect: func() (*circuit.Circuit, io.Closer, error) {
+			if overIPv6 {
+				circ, l, err := directory.BootstrapCircuitIPv6(auth, logger)
+				if err != nil {
+					return nil, nil, fmt.Errorf("bootstrap circuit over IPv6: %w", err)
+				}
+				return circ, l, nil
+			}
 			relayInfo, err := directory.FetchAuthorityDescriptor(auth)
 			if err != nil {
 				return nil, nil, fmt.Errorf("fetch descriptor: %w", err)

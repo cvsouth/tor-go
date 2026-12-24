@@ -298,8 +298,8 @@ func TestNotReady(t *testing.T) {
 		}{
 			{"slow clock", slow, false, []string{"clock is slow", clockTime(now), clockTime(slow.validAfter), "check the date", "Trying again in 1m30s"}},
 			{"fast clock", fast, false, []string{"clock seems to be fast", clockTime(now), clockTime(fast.validUntil), "check the date", "Trying again in 1m30s"}},
-			{"no network", other, true, []string{"no IPv4 network connection", "will start when there is one"}},
-			{"only the network is missing", nil, true, []string{"no IPv4 network connection", "will start when there is one"}},
+			{"no network", other, true, []string{"no network connection", "will start when there is one"}},
+			{"only the network is missing", nil, true, []string{"no network connection", "will start when there is one"}},
 			{"other", other, false, []string{other.Error(), "firewall", "clock says " + clockTime(now)[:10], "Trying again in 1m30s, or sooner if an application"}},
 		} {
 			got := notReady(tc.err, tc.offline, 90*time.Second)
@@ -310,15 +310,6 @@ func TestNotReady(t *testing.T) {
 			}
 		}
 	})
-}
-
-func TestHasRoute(t *testing.T) {
-	if hasRoute([]string{"not an address"}) {
-		t.Error("found a route to an address that does not exist")
-	}
-	if !hasRoute([]string{"not an address", "127.0.0.1:9"}) {
-		t.Error("found no route to this computer")
-	}
 }
 
 // TestInterruptWhileNotReady runs the client in another process, where it cannot

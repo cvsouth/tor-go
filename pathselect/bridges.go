@@ -39,8 +39,9 @@ func (s *Guards) UsedBridges() bool {
 // RememberBridges notes that the client uses bridges, and reports whether UsedBridges will
 // know that at the next start.
 func (s *Guards) RememberBridges() bool {
+	next := Guards{Dir: s.Dir}
 	s.DueBridges() // This saves them
-	return s.UsedBridges()
+	return next.UsedBridges()
 }
 
 // ForgetBridges removes what is known of the bridges that were used before.
@@ -86,8 +87,8 @@ func (s *Guards) fillWithBridges(listed map[relayID]*directory.Relay, now time.T
 	rand.Shuffle(len(added), func(i, j int) { added[i], added[j] = added[j], added[i] })
 
 	for _, g := range s.sample {
-		if c := &g.contacts[ipv4]; g.LeaveAlone > 0 && c.failedAt.IsZero() {
-			*c = contact{failedAt: now.Add(-outageRetry), retryDelay: g.LeaveAlone, networkWasUp: [2]bool{true, true}}
+		if g.LeaveAlone > 0 && g.failedAt.IsZero() {
+			g.contact = contact{failedAt: now.Add(-outageRetry), retryDelay: g.LeaveAlone, networkWasUp: true}
 		}
 	}
 }
@@ -99,7 +100,7 @@ func (s *Guards) DueBridges() (hops []*FirstHop) {
 	defer s.mu.Unlock()
 	due, _ := s.due(cmp.Or(s.consensus, &directory.Consensus{}), nil) // Only drawing guards can fail
 	for _, b := range due {
-		hops = append(hops, b.firstHop())
+		hops = append(hops, s.firstHop(b))
 	}
 	return hops
 }
@@ -114,8 +115,9 @@ const deadEndRelays = 4
 
 // deadEnd is what is known of a bridge that may be a dead end.
 type deadEnd struct {
-	extendedAt time.Time     // when it last extended a circuit
-	missed     []relayID     // the relays that it has failed to extend circuits to since then
+	extendedAt time.Time // when it last extended a circuit
+	misses     int       // how many relays it has failed to extend circuits to since then
+	missed     [deadEndRelays]relayID
 	foundAt    time.Time     // when it last turned out to be a dead end
 	retryDelay time.Duration // the one from then, which a success does not reset
 }
@@ -125,11 +127,11 @@ type deadEnd struct {
 func (s *Guards) Extended(hop *FirstHop) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g, ok := s.findBridge(hop)
-	if !ok {
+	g := s.findBridge(hop)
+	if g == nil {
 		return
 	}
-	g.deadEnd.extendedAt, g.deadEnd.missed = time.Now(), nil
+	g.deadEnd.extendedAt, g.deadEnd.misses = time.Now(), 0
 	if g.DeadEnd {
 		g.workedAt = g.deadEnd.extendedAt
 		g.forgetFailures()
@@ -143,11 +145,12 @@ func (s *Guards) Extended(hop *FirstHop) {
 func (s *Guards) CannotExtend(hop *FirstHop, second [20]byte, began time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g, ok := s.findBridge(hop)
-	if !ok || g.DeadEnd || !began.After(g.deadEnd.extendedAt) || slices.Contains(g.deadEnd.missed, second) {
+	g := s.findBridge(hop)
+	if g == nil || g.DeadEnd || !began.After(g.deadEnd.extendedAt) || slices.Contains(g.deadEnd.missed[:g.deadEnd.misses], second) {
 		return
 	}
-	if g.deadEnd.missed = append(g.deadEnd.missed, second); len(g.deadEnd.missed) < deadEndRelays {
+	g.deadEnd.missed[g.deadEnd.misses] = second
+	if g.deadEnd.misses++; g.deadEnd.misses < deadEndRelays {
 		return
 	}
 	var waited time.Duration
@@ -163,27 +166,27 @@ func (s *Guards) CannotExtend(hop *FirstHop, second [20]byte, began time.Time) {
 func (s *Guards) Extending(hop *FirstHop) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if g, ok := s.findBridge(hop); ok && g.DeadEnd {
+	if g := s.findBridge(hop); g != nil && g.DeadEnd {
 		s.avoidDeadEnd(g, max(g.retryDelay, time.Since(g.failedAt)))
 	}
 }
 
 // avoidDeadEnd has the client prefer other bridges, for longer than the given time, for which
 // it has done so before. Caller must hold s.mu.
-func (s *Guards) avoidDeadEnd(g way, waited time.Duration) {
+func (s *Guards) avoidDeadEnd(g *guard, waited time.Duration) {
 	now := time.Now()
 	s.fail(g, now, waited)
-	g.networkWasUp = [2]bool{true, true} // or Succeeded for another one would end the wait
+	g.networkWasUp = true // or Succeeded for another one would end the wait
 	g.DeadEnd, g.LeaveAlone, s.unsaved = true, g.retryDelay, true
-	g.deadEnd.missed, g.deadEnd.foundAt, g.deadEnd.retryDelay = nil, now, g.retryDelay
+	g.deadEnd.misses, g.deadEnd.foundAt, g.deadEnd.retryDelay = 0, now, g.retryDelay
 }
 
-// findBridge is find, but finds no guards.
-func (s *Guards) findBridge(hop *FirstHop) (w way, ok bool) {
+// findBridge returns nil if there are no bridges but guards.
+func (s *Guards) findBridge(hop *FirstHop) *guard {
 	if len(s.Bridges) == 0 {
-		return way{}, false
+		return nil
 	}
-	return s.find(hop.Identity, hop.Addr)
+	return s.find(bridgeID(hop.Addr))
 }
 
 // DeadEnds reports whether the client can connect to one of the bridges, or could when it
@@ -191,7 +194,7 @@ func (s *Guards) findBridge(hop *FirstHop) (w way, ok bool) {
 func (s *Guards) DeadEnds() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return slices.ContainsFunc(s.candidates(nil, time.Now()), func(b way) bool {
+	return slices.ContainsFunc(s.candidates(nil, time.Now()), func(b *guard) bool {
 		return b.DeadEnd && b.failedAt.Equal(b.deadEnd.foundAt)
 	})
 }
@@ -200,5 +203,5 @@ func (s *Guards) DeadEnds() bool {
 func (s *Guards) BridgesFail() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !slices.ContainsFunc(s.candidates(nil, time.Now()), func(b way) bool { return b.failedAt.IsZero() })
+	return !slices.ContainsFunc(s.candidates(nil, time.Now()), func(b *guard) bool { return b.failedAt.IsZero() })
 }
