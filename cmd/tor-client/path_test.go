@@ -76,14 +76,14 @@ func TestSelectOrdinaryPath(t *testing.T) {
 		for _, relays := range [][]directory.Relay{relays, guardIsLastHop} {
 			cb := &circuitBuilder{logger: testLogger(), consensus: &directory.Consensus{Relays: relays}}
 			for range 100 {
-				path, err := cb.selectOrdinaryPath(choose)
+				first, rest, err := cb.selectOrdinaryPath(choose)
 				if err != nil {
 					t.Fatalf("%s: %v", name, err)
 				}
-				if path[0].Identity != guard.Identity {
-					t.Fatalf("%s: client uses another guard, %s", name, path[0].Address)
+				if first.Identity != guard.Identity {
+					t.Fatalf("%s: client uses another guard, %s", name, first.Address)
 				}
-				middle, last := path[1].Identity[0], path[2].Identity[0]
+				middle, last := rest[0].Identity[0], rest[1].Identity[0]
 				nearGuard := middle == 1 || middle == 3 || middle == 4 || last < 5
 				if nearGuard || middle == last || middle == 8 && last == 7 {
 					t.Fatalf("%s: path goes through relays 1, %d and %d", name, middle, last)
