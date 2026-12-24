@@ -125,6 +125,30 @@ func TestGuardsFreeWithoutIPv4(t *testing.T) {
 	})
 }
 
+// TestGuardsSampleWithoutIPv4 checks that the client draws no more guards because few of its
+// guards have an IPv6 address, and that it only uses those that have one.
+func TestGuardsSampleWithoutIPv4(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newGuardNet(t, 400) // Enough for a larger sample
+		n.guards.OverIPv6 = func() bool { return n.overIPv6 }
+		n.connect(&exit)
+		before := n.sampled()
+		last := n.relay(before[len(before)-1])
+		last.IPv6, last.IPv6ORPort = netip.MustParseAddr("2001:db8::1"), 443
+
+		n.overIPv6 = true
+		n.mustUse(last.Identity)
+		if after := n.sampled(); len(after) != minSample || slices.ContainsFunc(after, func(id [20]byte) bool { return !slices.Contains(before, id) }) {
+			t.Errorf("the sample was %x, and is %x without IPv4", before, after)
+		}
+		n.works = func([20]byte) bool { return false }
+		n.keepConnecting(day)
+		if len(n.guards.sample) != minSample || len(n.tried) != 2 {
+			t.Errorf("client has a sample of %d and connected to %d guards, want %d and 2", len(n.guards.sample), len(n.tried), minSample)
+		}
+	})
+}
+
 // TestGuardsBrokenIPv4 checks that a client with a route for IPv4 never connects over IPv6,
 // even if nothing gets through for days. connect checks the address.
 func TestGuardsBrokenIPv4(t *testing.T) {
