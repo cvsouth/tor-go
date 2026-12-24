@@ -165,6 +165,54 @@ func TestGuardsAfterOutageWithoutIPv4(t *testing.T) {
 	})
 }
 
+// TestGuardsAfterOutageOfBoth is TestGuardsAfterOutage for a computer with both. The client
+// must be back on IPv4 at once, even if the first address to work again is an IPv6 one.
+func TestGuardsAfterOutageOfBoth(t *testing.T) {
+	overIPv6 := 0
+	for i := range 30 {
+		synctest.Test(t, func(t *testing.T) {
+			n := newDualNet(t)
+			first, _ := n.connect(&exit)
+			known := n.sampled()[:primaryGuards]
+			n.broken = [2]bool{true, true}
+			n.keepConnecting(time.Minute + time.Duration(i)*2300*time.Millisecond)
+
+			n.broken = [2]bool{}
+			back := time.Now()
+			id, used := n.keepConnecting(time.Minute)
+			if wait := time.Since(back); !used || wait > outageRetry+time.Second {
+				t.Errorf("after an outage, it took %v to get a circuit", wait)
+			}
+			if !slices.Contains(known, id) {
+				t.Error("client used a new guard after an outage")
+			}
+			if n.version == ipv6 {
+				overIPv6++
+			}
+			n.keepConnecting(time.Second)
+			time.Sleep(time.Second)
+			n.mustUseOver(first, ipv4)
+		})
+	}
+	if overIPv6 == 0 {
+		t.Error("no address to work again was an IPv6 one, so this tested only half")
+	}
+}
+
+// TestGuardsFreeWithoutIPv4 checks that without IPv4, the first three guards that have an
+// IPv6 address take the place of the first three.
+func TestGuardsFreeWithoutIPv4(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newDualNet(t, 0, 1, 2, 4)
+		n.routes = onlyIPv6
+		third := n.sampled()[6]
+		n.works = func(id [20]byte) bool { return id == third }
+		if id, used := n.keepConnecting(5 * time.Second); !used || id != third {
+			t.Errorf("client uses %x (%v), want its third guard with IPv6 %x at once", id[:2], used, third[:2])
+		}
+	})
+}
+
 // TestGuardsBrokenIPv4 is about a computer with both, where nothing gets through over IPv4.
 // The client must use its guards over IPv6, and notice when IPv4 is back.
 func TestGuardsBrokenIPv4(t *testing.T) {
