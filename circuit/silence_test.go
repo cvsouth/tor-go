@@ -47,7 +47,7 @@ func TestCellsThatNeedAnAnswer(t *testing.T) {
 		"EXTEND2": {func(c *Circuit) { _ = c.Extend(silentRelay, nil) }, true},
 	}
 	for cmd, want := range map[uint8]bool{
-		RelayBegin: true, RelayBeginDir: true, RelayEstablishRendezvous: true, RelayIntroduce1: true,
+		RelayBegin: true, RelayBeginDir: true, RelayResolve: true, RelayEstablishRendezvous: true, RelayIntroduce1: true,
 		RelayData: false, RelaySendMe: false, RelayEnd: false,
 	} {
 		tests[fmt.Sprintf("relay command %d", cmd)] = test{func(c *Circuit) { _ = c.SendRelay(cmd, 1, nil) }, want}
@@ -69,6 +69,28 @@ func TestCellsThatNeedAnAnswer(t *testing.T) {
 				time.Sleep(CreateTimeout)
 			})
 		})
+	}
+}
+
+// TestEndedLinkRefusesStreams checks that a circuit takes no streams once its link has
+// ended, although the circuit itself has not been told yet.
+func TestEndedLinkRefusesStreams(t *testing.T) {
+	pr, pw := io.Pipe()
+	c, _, _ := testDispatchCircuit(0x80000001)
+	c.Link = link.NewTestLink(cell.NewReader(bufio.NewReader(pr)), cell.NewWriter(io.Discard))
+	if !c.AcceptsStreams() {
+		t.Error("circuit takes no streams although its link works")
+	}
+	c.Link.StartReadLoop()
+	_ = pw.Close()
+	<-c.Link.LinkDone()
+	select {
+	case <-c.Done():
+		t.Fatal("the circuit has been told, so this test shows nothing")
+	default:
+	}
+	if c.AcceptsStreams() {
+		t.Error("circuit takes streams although its link has ended")
 	}
 }
 
