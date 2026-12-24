@@ -234,6 +234,9 @@ func (cb *circuitBuilder) useBridges(lines []bridge.Line, programs transports, n
 		return errors.New("none of the bridges can be used")
 	}
 	outgoing.Replace(cb.bridges.dial)
+	cb.network.find = func() (ipv4, ipv6 bool) {
+		return cb.bridges.haveRoute(routesToInternet), false // There is nothing to gain by waiting for IPv4
+	}
 	return cb.startPrograms(programs)
 }
 
@@ -252,19 +255,20 @@ func (bs bridges) dial(d *net.Dialer, addr string) (net.Conn, error) {
 	return d.Dial("tcp", addr)
 }
 
-// hasNetwork is what the function hasNetwork is without bridges.
-func (cb *circuitBuilder) hasNetwork() bool {
-	if cb.bridges == nil {
-		return hasNetwork()
-	}
-	var addrs []string
-	for addr, b := range cb.bridges {
-		if b.program != nil && hasNetwork() { // Its address may only be a placeholder
+// haveRoute reports whether there is a route to any of the bridges, given a function that finds
+// those to the Internet.
+func (bs bridges) haveRoute(toInternet func() (ipv4, ipv6 bool)) bool {
+	for addr, b := range bs {
+		if routeFrom(addr).IsValid() {
 			return true
 		}
-		addrs = append(addrs, addr.String())
+		if b.program != nil { // Its address may only be a placeholder
+			if ipv4, ipv6 := toInternet(); ipv4 || ipv6 {
+				return true
+			}
+		}
 	}
-	return hasRoute(addrs)
+	return false
 }
 
 // withAdvice adds to an error what the user can do if the reason is that no bridge works.
@@ -416,7 +420,7 @@ func (b *bridgeHop) refused(relay *directory.Relay) bool {
 // the directory authorities or, as in C Tor, the bridges instead.
 func (cb *circuitBuilder) directServers() []dirServer {
 	if cb.bridges == nil {
-		return directoryAuthorities(cb.logger)
+		return directoryAuthorities(cb.network.overIPv6(), cb.logger)
 	}
 	var servers []dirServer
 	for _, hop := range cb.guards.DueBridges() {
