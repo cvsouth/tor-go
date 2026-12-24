@@ -219,15 +219,16 @@ func TestGuardsForgetOtherNetwork(t *testing.T) {
 			n.works = func([20]byte) bool { return true }
 			n.mustUse(first)
 
-			// It fails for a day, so that the client leaves it alone for a long time.
+			// It fails for a day, so that the client leaves it alone for a long time. The day
+			// ends when it has just failed, as the client may turn to it at any time before.
 			n.works = func(id [20]byte) bool { return id != first }
-			for range 24 * 60 {
-				n.connect(&exit)
-				time.Sleep(time.Minute)
+			for start := time.Now(); ; time.Sleep(time.Minute) {
 				n.renewConsensus()
+				if id, _ := n.connect(&exit); id == first && time.Since(start) > day {
+					break
+				}
 			}
 			n.works = func([20]byte) bool { return true }
-			n.connect(&exit)
 			n.mustUse(second)
 		}
 	})
