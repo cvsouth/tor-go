@@ -80,6 +80,61 @@ func TestResolve(t *testing.T) {
 	}
 }
 
+// Only one kind of failure means that there is no such name.
+func TestErrNotFound(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cmd  uint8
+		body []byte
+		want bool
+	}{
+		"permanent error": {circuit.RelayResolved, answer(0xF1, ""), true},
+		"transient error": {circuit.RelayResolved, answer(0xF0, ""), false},
+		"no answers":      {circuit.RelayResolved, nil, false},
+		"END":             {circuit.RelayEnd, []byte{2}, false},
+	} {
+		c, fc := openCircuit(t)
+		go func() { fc.send(exit, tc.cmd, fc.next(t, circuit.RelayResolve).streamID, tc.body) }()
+		err := within(t, "Resolve", func() error { _, err := stream.Resolve(c, "www.example.com"); return err })
+		if err == nil || errors.Is(err, stream.ErrNotFound) != tc.want {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestResolvePTR(t *testing.T) {
+	for _, tc := range []struct {
+		addr, asked string
+		body        []byte
+		want        string // an error if empty
+		reason      uint8  // in the EndError
+	}{
+		{"192.0.2.1", "1.2.0.192.in-addr.arpa", answer(0, "a.example"), "a.example", 0},
+		{"::ffff:192.0.2.1", "1.2.0.192.in-addr.arpa", answer(0, "a.example"), "a.example", 0},
+		{"2001:db8::1f", "f.1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa",
+			slices.Concat(answer(4, "\xc0\x00\x02\x01"), answer(0, "a.example"), answer(0, "b.example")), "a.example", 0},
+		{"192.0.2.1", "1.2.0.192.in-addr.arpa", answer(4, "\xc0\x00\x02\x01"), "", 2},
+		{"192.0.2.1", "1.2.0.192.in-addr.arpa", answer(0xF1, ""), "", 2},
+	} {
+		c, fc := openCircuit(t)
+		go func() {
+			m := fc.next(t, circuit.RelayResolve)
+			if string(m.data) != tc.asked+"\x00" {
+				t.Errorf("%s: relay was asked for %q", tc.addr, m.data)
+			}
+			fc.send(exit, circuit.RelayResolved, m.streamID, tc.body)
+		}()
+		var got string
+		err := within(t, "ResolvePTRContext", func() (err error) {
+			got, err = stream.ResolvePTRContext(t.Context(), c, netip.MustParseAddr(tc.addr))
+			return err
+		})
+		var end *stream.EndError
+		if got != tc.want || (err == nil) != (tc.want != "") || errors.As(err, &end) && end.Reason != tc.reason {
+			t.Errorf("%s: %q, %v; want %q", tc.addr, got, err, tc.want)
+		}
+	}
+}
+
 func TestResolveSendsNoOnionName(t *testing.T) {
 	c, fc := openCircuit(t)
 	for _, name := range []string{"name.onion", "www.Name.ONION.", "name.onion\x00.example", "a.example\x00", strings.Repeat("a", 600)} {

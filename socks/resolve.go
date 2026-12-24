@@ -39,7 +39,9 @@ func (s *Server) handleResolve(conn net.Conn, req circpool.Request) {
 		if err != nil {
 			return err
 		}
-		addr, err = firstExternal(addrs)
+		if addrs, err = external(addrs); err == nil {
+			addr = addrs[0]
+		}
 		return err
 	})
 	stopWatching()
@@ -51,16 +53,21 @@ func (s *Server) handleResolve(conn net.Conn, req circpool.Request) {
 	s.sendAddr(conn, addr)
 }
 
-// firstExternal returns the first address that is on the Internet. An exit relay must
-// not be able to lead applications to a computer in the user's own network.
-func firstExternal(addrs []netip.Addr) (netip.Addr, error) {
+// external returns the addresses that are on the Internet, or an error if there are none.
+// An exit relay must not be able to lead applications to a computer in the user's own
+// network.
+func external(addrs []netip.Addr) ([]netip.Addr, error) {
+	var found []netip.Addr
 	for _, addr := range addrs {
 		addr = addr.Unmap()
 		if _, err := checkAddr(addr); err == nil {
-			return addr, nil
+			found = append(found, addr)
 		}
 	}
-	return netip.Addr{}, fmt.Errorf("%w: %w", errInternalHost, &stream.EndError{Reason: endReasonResolveFailed})
+	if len(found) == 0 {
+		return nil, fmt.Errorf("%w: %w", errInternalHost, &stream.EndError{Reason: endReasonResolveFailed})
+	}
+	return found, nil
 }
 
 // sendAddr sends the successful reply to a RESOLVE request.

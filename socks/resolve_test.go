@@ -161,10 +161,15 @@ func TestResolveLogsNoName(t *testing.T) {
 	}
 }
 
-// Reverse lookups are not supported.
-func TestResolvePTR(t *testing.T) {
+// Tor has no UDP and no incoming connections, and only DNS questions can be about the name
+// of an address. Applications have to be told, whatever address they give.
+func TestUnsupportedCommands(t *testing.T) {
 	proxy := startProxy(t, newFakeNetwork(acceptAll), circpool.PoolConfig{Size: 1})
-	if got := ask(t, proxy, nil, 0xF1, "\x01\xc0\x00\x02\x01"); !bytes.HasPrefix(got, []byte{5, replyBadCommand}) {
-		t.Errorf("reply % x, want command not supported", got)
+	for name, cmd := range map[string]byte{"BIND": 2, "UDP ASSOCIATE": 3, "RESOLVE_PTR": 0xF1} {
+		for _, address := range []string{"\x01\x00\x00\x00\x00", "\x01\xc0\x00\x02\x01"} {
+			if got := ask(t, proxy, nil, cmd, address); !bytes.HasPrefix(got, []byte{5, replyBadCommand}) {
+				t.Errorf("%s: reply % x, want command not supported", name, got)
+			}
+		}
 	}
 }

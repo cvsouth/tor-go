@@ -3,6 +3,7 @@ package socks
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/cvsouth/tor-go/circuit"
+	"github.com/cvsouth/tor-go/onion"
 )
 
 // fuzzConn is a connection on which in arrives and then nothing more. It does not end,
@@ -74,6 +76,69 @@ func FuzzHandleConn(f *testing.F) {
 			return string(address[2 : 2+int(address[1])])
 		})
 	})
+}
+
+func FuzzDNS(f *testing.F) {
+	f.Add([]byte(dnsMessage(1, encoded("wWw.example"), typeA)), "")
+	f.Add([]byte(dnsMessage(1, encoded("www.Name.Onion"), typeAAAA)), "")
+	f.Add([]byte(dnsMessage(1, "\x0aname.onion\x00", typeA)), "")
+	f.Add([]byte(dnsMessage(1, encoded("name.onion\x00"), typeA)), "")
+	f.Add([]byte(dnsMessage(1, encoded("name.example\x00"), typeA)), "")
+	f.Add([]byte(dnsMessage(1, encoded("1.2.0.192.in-addr.arpa"), typePTR)), "host.example.")
+	f.Add([]byte(dnsMessage(1, encoded(strings.Repeat("1.", 32)+"ip6.arpa"), typePTR)), "Name.Onion")
+
+	f.Fuzz(func(t *testing.T, msg []byte, name string) {
+		q, ok := parseQuestion(msg)
+		if !ok {
+			return // the message is ignored
+		}
+		l, err := q.lookup()
+		if err == nil {
+			checkLookup(t, q, l)
+		}
+		name, _ = checkName(name)
+		checkAnswer(t, q, name, q.answer(result{
+			addrs: []netip.Addr{netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("192.0.2.1")},
+			name:  name,
+		}))
+	})
+}
+
+// checkLookup checks that an exit can be asked for l to answer q.
+func checkLookup(t *testing.T, q question, l lookup) {
+	if l.addr.IsValid() {
+		if _, err := checkAddr(l.addr); err != nil || q.kind != typePTR || l.name != "" {
+			t.Errorf("%+v: exit is asked for the name of %v", q, l.addr)
+		}
+		return
+	}
+	if !strings.EqualFold(l.name, q.name) || strings.HasSuffix(l.name, ".onion") || strings.ContainsAny(l.name, "\x00\\ ") ||
+		q.kind != typeA && q.kind != typeAAAA {
+		t.Errorf("%+v: exit is asked for %q", q, l.name)
+	}
+}
+
+// checkAnswer checks an answer to q. If q is about the name of an address, that is name.
+func checkAnswer(t *testing.T, q question, name string, answer []byte) {
+	if len(answer) > 512 || answer[2]&0x80 == 0 {
+		t.Errorf("%+v: %d bytes in the answer %q", q, len(answer), answer)
+	}
+	// Without the flag of an answer, it has to be the same question.
+	answer[2] &^= 0x80
+	if back, ok := parseQuestion(answer); !ok || back.id != q.id || back.text != q.text {
+		t.Errorf("%+v: answer %q", q, answer)
+	}
+	record := answer[12+len(q.text):]
+	if len(record) == 0 && answer[7] == 0 {
+		return
+	}
+	if answer[7] != 1 || int(binary.BigEndian.Uint16(record[10:])) != len(record)-12 {
+		t.Fatalf("%+v: record %q", q, record)
+	}
+	back, size, _ := decodeName(record[12:])
+	if q.kind == typePTR && (back != name || size != len(record)-12 || onion.IsOnionAddress(back)) {
+		t.Errorf("%+v: name %q, want %q", q, back, name)
+	}
 }
 
 func FuzzHandleSOCKS4(f *testing.F) {
@@ -147,6 +212,7 @@ func httpHost(in []byte) string {
 	address := strings.Split(first, " ")[1]
 	if _, rest, ok := strings.Cut(address, "://"); ok {
 		address = rest[:strings.IndexAny(rest+"/", "/?#")]
+		address = address[strings.LastIndexByte(address, '@')+1:] // without user name and password
 	}
 	if i := strings.LastIndexByte(address, ':'); i > strings.LastIndexByte(address, ']') {
 		address = address[:i]

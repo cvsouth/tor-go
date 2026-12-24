@@ -54,7 +54,8 @@ type httpField struct {
 // readHTTP reads a request to an HTTP proxy.
 func (s *Server) readHTTP(conn *appConn) (target, isolation string, err error) {
 	head, err := readHTTPHead(conn.in)
-	if err != nil {
+	tooLong := errors.Is(err, errLongHTTP)
+	if err != nil && !tooLong {
 		return "", "", fmt.Errorf("read HTTP request: %w", err)
 	}
 	first, fields, valid := parseHTTPHead(head)
@@ -67,6 +68,8 @@ func (s *Server) readHTTP(conn *appConn) (target, isolation string, err error) {
 	conn.encode = func(reply byte, _ netip.Addr) []byte { return encodeHTTP(reply, connect) }
 	conn.canSendMore = true
 	switch {
+	case tooLong:
+		err = errLongHTTP
 	case !valid || repeated(fields, httpOnce):
 		err = errBadHTTP
 	case connect:
@@ -115,7 +118,13 @@ func (s *Server) parseOrdinary(conn *appConn, line []string, fields []httpField)
 	if err != nil {
 		return "", "", err
 	}
-	host, port, err := splitAddress(address[2], 80)
+	authority := address[2]
+	if i := strings.LastIndexByte(authority, '@'); !strings.Contains(authority, `\`) {
+		// Some programs, such as wget, leave the user name and password in, which are not for
+		// the site. With a backslash, programs differ in which part is the host.
+		authority = authority[i+1:]
+	}
+	host, port, err := splitAddress(authority, 80)
 	if err != nil {
 		return "", "", err
 	}
@@ -264,7 +273,8 @@ func readAnswerHead(in *bufio.Reader) (head []byte, last bool, err error) {
 	return append(head, "\r\n"...), last, nil
 }
 
-// readHTTPHead reads up to the next empty line, which it does not return.
+// readHTTPHead reads up to the next empty line, which it does not return. If the
+// head is longer than maxHTTPHead, it returns the beginning and errLongHTTP.
 func readHTTPHead(in *bufio.Reader) (string, error) {
 	var head []byte
 	for line := 0; ; { // where the last line starts
@@ -272,7 +282,7 @@ func readHTTPHead(in *bufio.Reader) (string, error) {
 		head = append(head, part...)
 		switch {
 		case len(head) > maxHTTPHead:
-			return "", errLongHTTP
+			return string(head), errLongHTTP
 		case errors.Is(err, bufio.ErrBufferFull):
 			continue
 		case err != nil:
@@ -375,6 +385,8 @@ func refusedStatus(reason refusal) string {
 		return "403 Forbidden (private address)"
 	case errNoLength:
 		return "411 Length Required"
+	case errLongHTTP:
+		return "431 Request Header Fields Too Large"
 	case errRPC:
 		return "501 Not Implemented"
 	}

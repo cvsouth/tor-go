@@ -32,6 +32,7 @@ import (
 
 func main() {
 	socksAddr := flag.String("socks-addr", "127.0.0.1:9050", "accept connections from applications that use SOCKS or an HTTP proxy at this loopback `address`")
+	dnsAddr := flag.String("dns-addr", "", "also answer DNS questions, by looking names up through Tor, at this loopback `address`, for example 127.0.0.1:9053")
 	debugLog := flag.String("debug-log", "", "write a debug log to `file`. It names your guard and the other relays used, which can show which onion services you visited")
 	onionAuthDir := flag.String("onion-auth-dir", "", "read your keys for onion services with client authorization from the files in `directory`, which have the format of C Tor's ClientOnionAuthDir")
 	onionAuthKey := flag.String("onion-auth-key", "", "print your public key for the onion service with this `address`, which its owner needs to let you in, and exit. If there is no key in -onion-auth-dir, one is made")
@@ -63,6 +64,11 @@ func main() {
 	ln, err := listenLoopback(*socksAddr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "cannot accept SOCKS5 connections: %v\n", err)
+		os.Exit(1)
+	}
+	dns, err := listenDNS(*dnsAddr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cannot answer DNS questions: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -101,7 +107,7 @@ func main() {
 	assigner := circpool.NewAssigner(pool)
 
 	// It runs from the beginning, as startUp has to know of requests. They wait.
-	if err := runSOCKSProxy(ln, pool, assigner, cb, requests, keys, *extendedErrors, logger); err != nil {
+	if err := runSOCKSProxy(ln, dns, pool, assigner, cb, requests, keys, *extendedErrors, logger); err != nil {
 		fmt.Fprintf(os.Stderr, "SOCKS5 server error: %v\n", err)
 		_ = logFile.Close()
 		os.Exit(1)
@@ -520,9 +526,10 @@ func sayReady(proxy net.Addr) {
 }
 
 // runSOCKSProxy serves the connections that arrive at ln until the client is told to
-// stop, and then returns nil.
+// stop, and then returns nil. It also answers the DNS questions that arrive at dns, if that
+// is not nil.
 func runSOCKSProxy(
-	ln net.Listener, pool *circpool.Pool, assigner *circpool.Assigner, cb *circuitBuilder,
+	ln net.Listener, dns *net.UDPConn, pool *circpool.Pool, assigner *circpool.Assigner, cb *circuitBuilder,
 	requests *appRequests, keys *onionKeys, extendedErrors bool, logger *slog.Logger,
 ) error {
 	fmt.Printf("\nStarting SOCKS5 proxy on %s...\n", ln.Addr())
@@ -552,6 +559,9 @@ func runSOCKSProxy(
 		pool.Close()
 	}()
 
+	if dns != nil {
+		go func() { _ = srv.ServeDNS(dns) }() // until srv is closed
+	}
 	if err := srv.Serve(ln); !errors.Is(err, net.ErrClosed) {
 		return err
 	}
