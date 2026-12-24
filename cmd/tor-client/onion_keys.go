@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/cvsouth/tor-go/internal/atomicfile"
 	"github.com/cvsouth/tor-go/internal/warnlimit"
@@ -230,9 +231,22 @@ func onionKeyFor(dir, address string) (key *ecdh.PrivateKey, isNew bool, err err
 	name = strings.TrimSuffix(name, ".onion")
 	name = name[strings.LastIndexByte(name, '.')+1:]
 	path := filepath.Join(dir, name+onionKeyExtension)
-	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
-		return nil, false, fmt.Errorf("%s exists, but there is no usable key in it", path)
-	}
 	line := name + ":descriptor:x25519:" + onionKeyEncoding.EncodeToString(key.Bytes()) + "\n"
-	return key, true, atomicfile.Write(path, []byte(line))
+	if err := atomicfile.Create(path, []byte(line)); err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, false, err
+	}
+
+	// What counts is the key that is in the directory now. It is another one if a second run
+	// of this command was faster. Then the file cannot always be read at once: on Windows not
+	// while its temporary name is removed, and without hard links not before it is complete.
+	for range 10 {
+		if keys, _, err = readOnionKeys(dir); err != nil {
+			return nil, false, err
+		}
+		if kept := keys[service]; kept != nil {
+			return kept, kept.Equal(key), nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return nil, false, fmt.Errorf("%s exists, but there is no usable key in it", path)
 }
