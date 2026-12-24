@@ -97,7 +97,7 @@ go get github.com/cvsouth/tor-go/socks
 The [example in package `socks`](socks/example_test.go) is a complete program that fetches a page through Tor. Start from it: the packages are building blocks, and some protections exist only if a program puts them together as the example does.
 
 - **Entry guards** come from `pathselect.Guards`. `pathselect.SelectPath` draws a new guard for every circuit. Circuits for onion services also need `pathselect.Vanguards`.
-- **The identity of the guard** is checked by `link.Links` and `link.HandshakeWithPinning`, but not by `link.Handshake`.
+- **The identity of the guard** is checked by `link.Links`, `link.HandshakeWithRelay` and `link.HandshakeWithPinning`, but not by `link.Handshake`.
 - **The consensus** has to be checked with `directory.ValidateSignatures` and `directory.ValidateFreshness`.
 - **Isolation** comes from `circpool.Assigner`.
 
