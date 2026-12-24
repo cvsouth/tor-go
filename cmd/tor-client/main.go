@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -929,16 +930,7 @@ func (cb *circuitBuilder) beginCircuit(guard *pathselect.FirstHop, rest []*direc
 func (cb *circuitBuilder) extendCircuit(c *unfinishedCircuit) (*onion.BuiltCircuit, error) {
 	for _, relay := range c.rest {
 		hop := len(c.Circuit.Hops) + 1
-		failed := func() {
-			if hop == 2 {
-				cb.vanguards.Failed(relay.NodeID)
-			}
-		}
-		slow := time.AfterFunc(cmp.Or(cb.slowAttempt, defaultSlowAttempt), failed)
-		err := c.Circuit.Extend(relay, cb.logger)
-		slow.Stop()
-		if err != nil {
-			failed()
+		if err := cb.extend(c.Circuit, relay); err != nil {
 			_ = c.LinkCloser.Close()
 			return nil, fmt.Errorf("extend to hop %d: %w", hop, err)
 		}
@@ -949,6 +941,33 @@ func (cb *circuitBuilder) extendCircuit(c *unfinishedCircuit) (*onion.BuiltCircu
 	cb.logger.Debug("circuit built", "circID", fmt.Sprintf("0x%08x", c.Circuit.ID), "hops", len(c.Circuit.Hops))
 
 	return c.BuiltCircuit, nil
+}
+
+// extend extends a circuit to one more relay. Others are preferred to a second relay that
+// is slow until it answers, and to one that has failed for some time.
+//
+// Somebody on the way to the guard can stop all circuits that do not go over a relay of
+// theirs. If the others counted as failed then, the client would soon use only that one. So
+// a relay that does not answer has only failed if it certainly had time to.
+func (cb *circuitBuilder) extend(c *circuit.Circuit, relay *descriptor.RelayInfo) error {
+	if len(c.Hops) > 1 {
+		return c.Extend(relay, cb.logger)
+	}
+	done := make(chan struct{})
+	defer close(done)
+	var hadTime atomic.Bool
+	slow := time.AfterFunc(cmp.Or(cb.slowAttempt, defaultSlowAttempt), func() {
+		cb.vanguards.Slow(relay.NodeID, 1)
+		hadTime.Store(c.Link.HadTime(done))
+	})
+	err := c.Extend(relay, cb.logger)
+	if err != nil && (!errors.Is(err, circuit.ErrNoAnswer) || hadTime.Load()) {
+		cb.vanguards.Failed(relay.NodeID)
+	}
+	if !slow.Stop() {
+		cb.vanguards.Slow(relay.NodeID, -1)
+	}
+	return err
 }
 
 // selectOnionPath selects the first three relays of a circuit for an onion service. It

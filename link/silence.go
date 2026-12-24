@@ -115,7 +115,12 @@ func (l *Link) ExpectAnswer() {
 func (l *Link) startTest() {
 	if w := l.watch; !w.testing {
 		w.testing = true
-		go l.test()
+		go func() {
+			l.test()
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.testing = false
+		}()
 	}
 	l.unlessHeard(silentAfter, l.goSilent)
 }
@@ -189,33 +194,46 @@ func (l *Link) heard() {
 }
 
 // test has the relay create a circuit, which it does without contacting anybody, and
-// ends that circuit again. Its answer counts like any other cell.
-func (l *Link) test() {
-	defer func() {
-		l.watch.mu.Lock()
-		defer l.watch.mu.Unlock()
-		l.watch.testing = false
-	}()
-
+// ends that circuit again. Its answer counts like any other cell. It returns whether there
+// was one before the link ended.
+func (l *Link) test() bool {
 	var random [24]byte
 	_, _ = rand.Read(random[:])
 	circID := binary.BigEndian.Uint32(random[20:]) | 1<<31
 	if !l.ClaimCircID(circID) {
-		return
+		return false
 	}
 	defer l.ReleaseCircID(circID)
 	answer, err := l.RegisterCircuit(circID)
 	if err != nil {
-		return
+		return false
 	}
 	defer l.UnregisterCircuit(circID)
 
 	create := cell.NewFixedCell(circID, cell.CmdCreateFast)
 	copy(create.Payload(), random[:20])
 	if err := l.Writer.WriteCell(create); err != nil {
-		return
+		return false
 	}
-	if c, err := answer.ReadCell(); err == nil && c.Command() != cell.CmdDestroy {
+	c, err := answer.ReadCell()
+	if err == nil && c.Command() != cell.CmdDestroy {
 		_ = l.Writer.WriteCell(cell.NewFixedCell(circID, cell.CmdDestroy))
+	}
+	return err == nil
+}
+
+// HadTime takes 10 seconds, and returns whether the relay had them to answer what was sent
+// to it before. For this it must answer a test before and one after that time. Somebody on
+// the way who holds cells back cannot feign that, as cells arrive in order: the answers to
+// the tests come after the one that they hold back. It gives up when done is closed.
+func (l *Link) HadTime(done <-chan struct{}) bool {
+	if !l.test() {
+		return false
+	}
+	select {
+	case <-done:
+		return false
+	case <-time.After(10 * time.Second):
+		return l.test()
 	}
 }
