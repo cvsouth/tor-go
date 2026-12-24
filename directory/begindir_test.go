@@ -508,6 +508,7 @@ func TestHTTPRequestHeldConsensus(t *testing.T) {
 		{held, true, since + "X-Or-Diff-From-Consensus: 0A1B\r\n"},
 		{heldConsensus{modifiedSince: held.modifiedSince}, true, since},
 		{heldConsensus{}, true, ""},
+		{heldConsensus{}, false, "Accept-Encoding: deflate, gzip, identity\r\n"}, // the first request of a new client
 	} {
 		want := "GET /test HTTP/1.0\r\nHost: 192.0.2.1:9001\r\n" + tc.want + "\r\n"
 		if got := string(httpRequest("/test", "192.0.2.1:9001", tc.anonymous, tc.held)); got != want {

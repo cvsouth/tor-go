@@ -34,11 +34,7 @@ func testBootstrapFromAuthority(t *testing.T, auth *directory.DirAuthority) (*bo
 	t.Helper()
 	logger := testLogger()
 
-	relayInfo, err := directory.FetchAuthorityDescriptor(auth)
-	if err != nil {
-		return nil, fmt.Errorf("FetchAuthorityDescriptor(%s): %w", auth.Nickname, err)
-	}
-	circ, l, err := directory.BootstrapCircuit(auth, relayInfo, logger)
+	circ, l, err := directory.BootstrapCircuit(auth, false, logger)
 	if err != nil {
 		return nil, fmt.Errorf("BootstrapCircuit(%s): %w", auth.Nickname, err)
 	}
@@ -152,11 +148,7 @@ func fetchMicrodescViaAuthorities(t *testing.T, relays []directory.Relay) {
 // fetchMicrodescFromOneAuthority builds a bootstrap circuit to auth and fetches
 // microdescriptors for the given relays.
 func fetchMicrodescFromOneAuthority(auth *directory.DirAuthority, relays []directory.Relay, logger *slog.Logger) error {
-	relayInfo, err := directory.FetchAuthorityDescriptor(auth)
-	if err != nil {
-		return fmt.Errorf("FetchAuthorityDescriptor: %w", err)
-	}
-	circ, l, err := directory.BootstrapCircuit(auth, relayInfo, logger)
+	circ, l, err := directory.BootstrapCircuit(auth, false, logger)
 	if err != nil {
 		return fmt.Errorf("BootstrapCircuit: %w", err)
 	}
@@ -301,12 +293,7 @@ func fetchMicrodescriptorsFromAuthorities(t *testing.T, relays []directory.Relay
 	logger := testLogger()
 	for i := range directory.DirAuthorities {
 		auth := &directory.DirAuthorities[i]
-		relayInfo, err := directory.FetchAuthorityDescriptor(auth)
-		if err != nil {
-			t.Logf("  FetchAuthorityDescriptor(%s) failed: %v", auth.Nickname, err)
-			continue
-		}
-		circ, l, err := directory.BootstrapCircuit(auth, relayInfo, logger)
+		circ, l, err := directory.BootstrapCircuit(auth, false, logger)
 		if err != nil {
 			t.Logf("  BootstrapCircuit(%s) failed: %v", auth.Nickname, err)
 			continue

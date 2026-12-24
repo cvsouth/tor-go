@@ -620,13 +620,11 @@ func TestFilterUsefulRelaysEmpty(t *testing.T) {
 }
 
 // TestE2EBootstrapSequence is an end-to-end test that verifies the complete
-// bootstrap sequence: FetchAuthorityDescriptor (plaintext) -> BootstrapCircuit ->
-// FetchConsensus (BEGIN_DIR) -> FetchKeyCerts (BEGIN_DIR) -> validate -> parse.
+// bootstrap sequence: BootstrapCircuit -> FetchConsensus (BEGIN_DIR) -> FetchKeyCerts
+// (BEGIN_DIR) -> validate -> parse.
 // This confirms that:
-// 1. Only one plaintext fetch (FetchAuthorityDescriptor) is used
-// 2. All other fetches go through BEGIN_DIR
-// 3. Authority iteration with fallback works
-// 4. Bootstrap circuit and link are properly closed (defer in testBootstrapFromAuthority)
+// 1. Authority iteration with fallback works
+// 2. Bootstrap circuit and link are properly closed (defer in testBootstrapFromAuthority)
 func TestE2EBootstrapSequence(t *testing.T) {
 	skipIfShort(t)
 

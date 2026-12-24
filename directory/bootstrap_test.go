@@ -22,33 +22,16 @@ import (
 	"time"
 
 	"github.com/cvsouth/tor-go/cell"
-	"github.com/cvsouth/tor-go/descriptor"
 )
 
 func TestBootstrapCircuitUnreachable(t *testing.T) {
-	// Tests nil logger (no panic), unreachable address (graceful error),
-	// zero Ed25519ID (pinning skipped), and non-zero Ed25519ID (pinning attempted).
-	auth := &DirAuthority{
-		Nickname: "unreachable",
-		Address:  "192.0.2.1", // RFC 5737 TEST-NET, unreachable
-		ORPort:   1,
+	auth := &DirAuthority{Nickname: "unreachable", Address: "127.0.0.1", ORPort: 1, Fingerprint: [20]byte{1}} // Nobody listens there
+	for _, logger := range []*slog.Logger{nil, slog.Default()} {
+		_, _, err := BootstrapCircuit(auth, false, logger)
+		if err == nil || !strings.Contains(err.Error(), "handshake with unreachable (127.0.0.1:1)") {
+			t.Errorf("got error %v, want one with the authority and its address", err)
+		}
 	}
-	relayInfo := &descriptor.RelayInfo{}
-
-	// nil logger should not panic
-	_, _, err := BootstrapCircuit(auth, relayInfo, nil)
-	if err == nil {
-		t.Fatal("expected error for unreachable authority, got nil")
-	}
-	t.Logf("nil logger, zero ed25519: got expected error: %v", err)
-
-	// non-zero Ed25519ID should also fail gracefully (pinning attempted on handshake)
-	auth.Ed25519ID[0] = 0x01
-	_, _, err = BootstrapCircuit(auth, relayInfo, slog.Default())
-	if err == nil {
-		t.Fatal("expected error for unreachable authority with non-zero ed25519")
-	}
-	t.Logf("non-zero ed25519: got expected error: %v", err)
 }
 
 // serveLinkIdentity starts a TLS server that proves the given Ed25519 identity, and the
@@ -121,45 +104,9 @@ func serveLinkIdentity(t *testing.T, identity ed25519.PrivateKey, rsaIdentity *r
 	return uint16(ln.Addr().(*net.TCPAddr).Port)
 }
 
-// TestBootstrapCircuitPinsLinkIdentity checks that the Ed25519 identity in an
-// authority's signed descriptor is the one its link has to prove.
-func TestBootstrapCircuitPinsLinkIdentity(t *testing.T) {
-	authorityPub, authority, err := ed25519.GenerateKey(crand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, impostor, err := ed25519.GenerateKey(crand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	desc, fingerprint := buildAuthorityDescriptor(t, [32]byte{1}, [32]byte(authorityPub))
-
-	for _, tt := range []struct {
-		name    string
-		key     ed25519.PrivateKey
-		wantErr string
-	}{
-		{"authority", authority, "read AUTH_CHALLENGE"}, // past the pin; the test server stops there
-		{"impostor", impostor, "identity pinning failed"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			auth := serveDescriptor(t, desc, fingerprint)
-			auth.ORPort = serveLinkIdentity(t, tt.key, nil)
-			info, err := FetchAuthorityDescriptor(auth)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, _, err = BootstrapCircuit(auth, info, slog.Default())
-			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("got error %v, want one containing %q", err, tt.wantErr)
-			}
-		})
-	}
-}
-
-// TestBootstrapCircuitIPv6ChecksIdentity checks that the client creates a circuit only with
+// TestBootstrapCircuitChecksIdentity checks that the client creates a circuit only with
 // the relay that has the authority's fingerprint. Nothing else protects that circuit.
-func TestBootstrapCircuitIPv6ChecksIdentity(t *testing.T) {
+func TestBootstrapCircuitChecksIdentity(t *testing.T) {
 	_, ed25519Key, err := ed25519.GenerateKey(crand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -183,14 +130,20 @@ func TestBootstrapCircuitIPv6ChecksIdentity(t *testing.T) {
 		{"impostor", newKey(), "has another RSA identity"},
 		{"no RSA identity", nil, "does not prove its RSA identity"},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			port := serveLinkIdentity(t, ed25519Key, tt.key)
-			auth := &DirAuthority{Nickname: "test", Fingerprint: fingerprint, IPv6: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port)}
-			_, _, err := BootstrapCircuitIPv6(auth, slog.Default())
-			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("got error %v, want one containing %q", err, tt.wantErr)
-			}
-		})
+		for _, overIPv6 := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, over IPv6: %v", tt.name, overIPv6), func(t *testing.T) {
+				port := serveLinkIdentity(t, ed25519Key, tt.key)
+				// Nobody listens at the address that is not to be used.
+				auth := &DirAuthority{Nickname: "test", Fingerprint: fingerprint, Address: "127.0.0.1", ORPort: port, IPv6: netip.MustParseAddrPort("127.0.0.1:1")}
+				if overIPv6 {
+					auth.ORPort, auth.IPv6 = 1, netip.AddrPortFrom(auth.IPv6.Addr(), port)
+				}
+				_, _, err := BootstrapCircuit(auth, overIPv6, slog.Default())
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("got error %v, want one containing %q", err, tt.wantErr)
+				}
+			})
+		}
 	}
 }
 
@@ -209,31 +162,13 @@ func TestBootstrapCircuitIntegration(t *testing.T) {
 		auth := auth
 		t.Logf("trying authority %s (%s:%d)", auth.Nickname, auth.Address, auth.ORPort)
 
-		// Step 1: Fetch relay info (NodeID + ntor key) via plaintext HTTP
-		relayInfo, err := FetchAuthorityDescriptor(&auth)
-		if err != nil {
-			t.Logf("  FetchAuthorityDescriptor failed: %v", err)
-			lastErr = err
-			continue
-		}
-
-		var zeroKey [32]byte
-		if relayInfo.NtorOnionKey == zeroKey {
-			t.Logf("  got zero ntor key, skipping")
-			lastErr = fmt.Errorf("zero ntor key from %s", auth.Nickname)
-			continue
-		}
-		t.Logf("  got ntor key: %x, nodeID: %x", relayInfo.NtorOnionKey[:8], relayInfo.NodeID[:8])
-
-		// Step 2: Build 1-hop bootstrap circuit
-		circ, l, err := BootstrapCircuit(&auth, relayInfo, slog.Default())
+		circ, l, err := BootstrapCircuit(&auth, false, slog.Default())
 		if err != nil {
 			t.Logf("  BootstrapCircuit failed: %v", err)
 			lastErr = err
 			continue
 		}
 
-		// Step 3: Verify circuit ID is non-zero
 		if circ.ID == 0 {
 			_ = circ.Destroy()
 			_ = l.Close()
