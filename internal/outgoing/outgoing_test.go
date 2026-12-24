@@ -65,7 +65,6 @@ var harmless = map[string][]string{
 	"link/link.go":              {"net.Dialer"},                           // for TCP
 	"link/links.go":             {"ls.Dial"},                              // the one that a program can set
 	"link/unsent_linux.go":      {"syscall.SendmsgN"},                     // writes to the connection that it gets
-	"directory/begindir.go":     {"net.Dialer"},                           // for TCP
 	"cmd/tor-client/routes.go":  {"net.DialUDP"},                          // to look for a route: that sends nothing
 
 	"cmd/tor-client/listen.go": {"net.ListenUDP"},           // for DNS questions from this computer

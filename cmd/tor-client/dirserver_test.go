@@ -71,7 +71,8 @@ func TestConsensusServers(t *testing.T) {
 	}
 }
 
-// TestDirectoryAuthoritiesOverIPv6 checks which authorities a client without IPv4 asks.
+// TestDirectoryAuthoritiesOverIPv6 checks which authorities a client without IPv4 asks, and
+// at which address it asks them with and without IPv4.
 func TestDirectoryAuthoritiesOverIPv6(t *testing.T) {
 	var got []string
 	for _, server := range directoryAuthorities(true, testLogger()) {
@@ -86,10 +87,12 @@ func TestDirectoryAuthoritiesOverIPv6(t *testing.T) {
 	}
 
 	defer func(real []directory.DirAuthority) { directory.DirAuthorities = real }(directory.DirAuthorities)
-	directory.DirAuthorities = []directory.DirAuthority{{Nickname: "test", Address: "127.0.0.1", ORPort: 1, DirPort: 1, IPv6: netip.MustParseAddrPort("[::1]:1")}}
-	_, _, err := directoryAuthorities(true, testLogger())[0].connect() // Nobody listens there
-	if err == nil || !strings.Contains(err.Error(), "handshake with test ([::1]:1)") {
-		t.Errorf("does not connect to the IPv6 address: %v", err)
+	directory.DirAuthorities = []directory.DirAuthority{{Nickname: "test", Address: "127.0.0.1", ORPort: 1, IPv6: netip.MustParseAddrPort("[::1]:1")}}
+	for overIPv6, addr := range map[bool]string{false: "127.0.0.1:1", true: "[::1]:1"} { // Nobody listens there
+		_, _, err := directoryAuthorities(overIPv6, testLogger())[0].connect()
+		if err == nil || !strings.Contains(err.Error(), "handshake with test ("+addr+")") {
+			t.Errorf("does not connect to %s: %v", addr, err)
+		}
 	}
 }
 

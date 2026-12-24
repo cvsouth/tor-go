@@ -5,10 +5,6 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha1"
-	"crypto/x509"
-	"encoding/base64"
-	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -163,43 +159,6 @@ func FuzzConsensusUnsignedText(f *testing.F) {
 		got, err := ParseConsensus(text)
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("unsigned text changed the consensus to %+v, %v", got, err)
-		}
-	})
-}
-
-func FuzzParseAuthorityDescriptorUnsignedText(f *testing.F) {
-	key := fuzzKey(f)
-	der := x509.MarshalPKCS1PublicKey(&key.PublicKey)
-	fingerprint := sha1.Sum(der)
-	good, bad := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
-	goodB64, badB64 := base64.RawStdEncoding.EncodeToString(good), base64.RawStdEncoding.EncodeToString(bad)
-
-	// Seed: a descriptor and nothing else
-	f.Add("", "", "")
-
-	// Seed: other keys before and after the signed part
-	evil := "master-key-ed25519 " + badB64 + "\nntor-onion-key " + badB64 + "\n"
-	f.Add(evil, "platform Tor\n", evil+"router-signature\n")
-
-	// Seed: end of the signed part inside it
-	f.Add("", "\r\nrouter-signature\n", "")
-
-	f.Fuzz(func(t *testing.T, before, inside, after string) {
-		if strings.Contains(inside, "-key") {
-			return // an authority may sign any key as its own
-		}
-		signed := fmt.Sprintf("router a 1.2.3.4 443 0 80\nfingerprint %X\n%s\nmaster-key-ed25519 %s\nsigning-key\n%sntor-onion-key %s\nrouter-signature\n",
-			fingerprint, inside, goodB64, rsaPublicKeyPEM(&key.PublicKey), goodB64)
-		text := before + signed + rsaSignaturePEM(t, "SIGNATURE", key, []byte(signed)) + after
-		info, ed25519ID, err := parseAuthorityDescriptor(text, fingerprint)
-		if err != nil {
-			if before+inside+after == "" {
-				t.Fatalf("parseAuthorityDescriptor: %v", err)
-			}
-			return
-		}
-		if !bytes.Equal(info.NtorOnionKey[:], good) || !bytes.Equal(ed25519ID[:], good) || info.Address != "1.2.3.4" || info.ORPort != 443 {
-			t.Fatalf("accepted fields that nobody signed: %+v, %x", info, ed25519ID)
 		}
 	})
 }
