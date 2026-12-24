@@ -3,7 +3,10 @@ package main
 import (
 	"net"
 	"net/netip"
+	"os"
+	"runtime"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -11,20 +14,20 @@ import (
 	"github.com/cvsouth/tor-go/directory"
 )
 
-// network is one that the computer can be on.
-type network struct{ ipv4, ipv6 bool }
-
 var noNetwork, onlyIPv4, onlyIPv6, bothIPs = network{}, network{ipv4: true}, network{ipv6: true}, network{ipv4: true, ipv6: true}
 
+// forbidsIPv4 is a network with both after a VPN has forbidden IPv4.
+var forbidsIPv4 = network{ipv6: true, forbidden: true}
+
 // routes is for routeWatch.find.
-func (n network) routes() (ipv4, ipv6 bool) { return n.ipv4, n.ipv6 }
+func (n network) routes() network { return n }
 
 // moving has the watch report the routes of a computer that is on the given network, until
 // moveTo is called.
 func moving(w *routeWatch, at network) (moveTo func(network)) {
 	var now atomic.Value
 	now.Store(at)
-	w.find = func() (ipv4, ipv6 bool) { return now.Load().(network).routes() }
+	w.find = func() network { return now.Load().(network) }
 	return func(next network) { now.Store(next) }
 }
 
@@ -59,6 +62,15 @@ func TestRouteWatch(t *testing.T) {
 		"the wait starts again": {
 			{onlyIPv6, wait - time.Second, offline}, {onlyIPv4, time.Second, overIPv4},
 			{onlyIPv6, wait - time.Second, offline}, {noNetwork, time.Second, offline},
+			{onlyIPv6, wait, offline}, {onlyIPv6, time.Hour, overIPv6},
+		},
+		"IPv4 is forbidden": {
+			{bothIPs, time.Hour, overIPv4}, {forbidsIPv4, time.Hour, offline}, {bothIPs, time.Hour, overIPv4},
+			{network{forbidden: true}, time.Hour, offline}, {onlyIPv4, time.Hour, overIPv4},
+		},
+		"IPv4 is forbidden on a network without it": {
+			{onlyIPv6, wait, offline}, {onlyIPv6, time.Hour, overIPv6}, {forbidsIPv4, time.Hour, offline},
+			{onlyIPv6, wait - time.Second, offline}, {forbidsIPv4, time.Hour, offline},
 			{onlyIPv6, wait, offline}, {onlyIPv6, time.Hour, overIPv6},
 		},
 	} {
@@ -137,6 +149,7 @@ func TestWaitAtStart(t *testing.T) {
 		"only IPv6":         {onlyIPv6, onlyIPv6, ipv4Patience, true},
 		"IPv4 comes up":     {onlyIPv6, bothIPs, change, false},
 		"network goes away": {onlyIPv6, noNetwork, change, false},
+		"IPv4 is forbidden": {forbidsIPv4, forbidsIPv4, 0, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -160,7 +173,7 @@ func TestWaitAtStart(t *testing.T) {
 func TestUsable(t *testing.T) {
 	for _, tc := range []struct {
 		name, from4, from6 string
-		ipv4, ipv6         bool
+		ipv4, ipv6         bool // want, if no route forbids connections
 	}{
 		{"no network", "", "", false, false},
 		{"IPv4 behind a router", "192.168.1.2", "", true, false},
@@ -175,8 +188,12 @@ func TestUsable(t *testing.T) {
 	} {
 		from4, _ := netip.ParseAddr(tc.from4)
 		from6, _ := netip.ParseAddr(tc.from6)
-		if ipv4, ipv6 := usable(from4, from6); ipv4 != tc.ipv4 || ipv6 != tc.ipv6 {
-			t.Errorf("%s: IPv4 %v, IPv6 %v; want %v, %v", tc.name, ipv4, ipv6, tc.ipv4, tc.ipv6)
+		if got, want := usable(from4, from6, false), (network{ipv4: tc.ipv4, ipv6: tc.ipv6}); got != want {
+			t.Errorf("%s: got %+v, want %+v", tc.name, got, want)
+		}
+		ipv4 := tc.ipv4 && !from4.IsLinkLocalUnicast()
+		if got, want := usable(from4, from6, true), (network{ipv4: ipv4, ipv6: tc.ipv6, forbidden: !ipv4}); got != want {
+			t.Errorf("%s, and a route that forbids connections: got %+v, want %+v", tc.name, got, want)
 		}
 	}
 }
@@ -197,9 +214,62 @@ func TestRoutesTo(t *testing.T) {
 		{[]netip.AddrPort{ipv6}, false, hasIPv6},
 		{[]netip.AddrPort{ipv4, ipv6, ipv4}, true, hasIPv6},
 	} {
-		if is4, is6 := routesTo(tc.addrs); is4 != tc.is4 || is6 != tc.is6 {
-			t.Errorf("%v: IPv4 %v, IPv6 %v; want %v, %v", tc.addrs, is4, is6, tc.is4, tc.is6)
+		if got, want := routesTo(tc.addrs, routeFrom), (network{ipv4: tc.is4, ipv6: tc.is6}); got != want {
+			t.Errorf("%v: got %+v, want %+v", tc.addrs, got, want)
 		}
+	}
+}
+
+// TestNetworkFromRoutes checks what the client makes of the routes of several computers.
+func TestNetworkFromRoutes(t *testing.T) {
+	const none, forbids, home, tunnel, own6 = "none", "forbids", "192.168.1.2", "10.8.0.2", "2001:db8:5::2"
+	authority, other, authority6 := netip.MustParseAddrPort("198.51.100.1:443"), netip.MustParseAddrPort("198.51.100.2:443"), netip.MustParseAddrPort("[2001:db8:7::1]:443")
+	for _, tc := range []struct {
+		name                       string
+		example4, authority, other string // where the routes start
+		own6                       string
+		want                       network
+	}{
+		{"no VPN", home, home, home, own6, bothIPs},
+		{"VPN is up", tunnel, tunnel, tunnel, own6, bothIPs},
+		{"VPN is down", forbids, forbids, forbids, own6, forbidsIPv4},
+		{"VPN is down, no IPv6", forbids, forbids, forbids, none, network{forbidden: true}},
+		{"no IPv4", none, none, none, own6, onlyIPv6},
+		{"blocks addresses for documentation, no IPv4", forbids, none, none, own6, onlyIPv6},
+		{"blocks addresses for documentation", forbids, home, home, own6, bothIPs},
+		{"blocks an authority", home, forbids, forbids, own6, bothIPs},
+		{"blocks an authority and addresses for documentation", forbids, forbids, home, own6, bothIPs},
+		{"no network", none, none, none, none, noNetwork},
+	} {
+		routes := map[netip.AddrPort]string{exampleIPv4: tc.example4, authority: tc.authority, other: tc.other, exampleIPv6: tc.own6, authority6: tc.own6}
+		got := routesTo([]netip.AddrPort{exampleIPv4, exampleIPv6, authority, authority6, other}, func(addr netip.AddrPort) (netip.Addr, bool) {
+			from, _ := netip.ParseAddr(routes[addr])
+			return from, routes[addr] == forbids
+		})
+		if got != tc.want {
+			t.Errorf("%s: got %+v, want %+v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestMeansNoRoute checks which errors mean that there is no route.
+func TestMeansNoRoute(t *testing.T) {
+	for no, want := range map[syscall.Errno]bool{
+		syscall.ENETUNREACH: true, syscall.EAFNOSUPPORT: true,
+		syscall.EACCES: false, syscall.EINVAL: false, syscall.EHOSTUNREACH: false, syscall.EPERM: false,
+	} {
+		err := &net.OpError{Op: "dial", Net: "udp", Err: os.NewSyscallError("connect", no)}
+		if got := meansNoRoute(err); got != want {
+			t.Errorf("%v: got %v, want %v", err, got, want)
+		}
+	}
+
+	// See what this system says, if it has no route. That of macOS has other errors for IPv6.
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(exampleIPv6))
+	if err == nil {
+		_ = conn.Close()
+	} else if runtime.GOOS != "darwin" && !meansNoRoute(err) {
+		t.Errorf("%#v counts as a route", err)
 	}
 }
 
