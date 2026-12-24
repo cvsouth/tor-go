@@ -145,6 +145,8 @@ func testSteering(t *testing.T, way, isolation string) {
 		t.Errorf("%d exits got something of others in %v, want 6 to 14", len(exits), length)
 	}
 	// Lookups must not use up the circuits that can be added for connections.
+	n.mu.Lock() // The pool may still build one
+	defer n.mu.Unlock()
 	if n.built > 50 && isolation == dnsIsolation {
 		t.Errorf("%d circuits were built in %v", n.built, length)
 	}
