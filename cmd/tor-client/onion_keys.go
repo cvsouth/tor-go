@@ -191,14 +191,14 @@ func parseOnionKey(text string) (service [32]byte, key *ecdh.PrivateKey, err err
 func runOnionAuthKey(dir, address string, stdout, stderr io.Writer) int {
 	key, isNew, err := onionKeyFor(dir, address)
 	if err != nil {
-		fmt.Fprintf(stderr, "no key for the onion service: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "no key for the onion service: %v\n", err)
 		return 1
 	}
 	if isNew {
-		fmt.Fprintln(stderr, "Made a new key pair. The private key is in the directory given with -onion-auth-dir.")
+		_, _ = fmt.Fprintln(stderr, "Made a new key pair. The private key is in the directory given with -onion-auth-dir.")
 	}
-	fmt.Fprintln(stderr, "Give this public key to the owner of the onion service, who has to add it to the clients that it lets in:")
-	fmt.Fprintf(stdout, "descriptor:x25519:%s\n", onionKeyEncoding.EncodeToString(key.PublicKey().Bytes()))
+	_, _ = fmt.Fprintln(stderr, "Give this public key to the owner of the onion service, who has to add it to the clients that it lets in:")
+	_, _ = fmt.Fprintf(stdout, "descriptor:x25519:%s\n", onionKeyEncoding.EncodeToString(key.PublicKey().Bytes()))
 	return 0
 }
 

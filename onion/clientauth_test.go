@@ -265,7 +265,7 @@ func TestClientKeyIsNotLogged(t *testing.T) {
 		}
 		pubkey, _ := DecodeOnion(c.svc.addr)
 		for _, secret := range [][]byte{pubkey[:], c.svc.blinded[:], right.Bytes(), right.PublicKey().Bytes(), wrong.Bytes(), wrong.PublicKey().Bytes()} {
-			for _, s := range []string{hex.EncodeToString(secret), base64.StdEncoding.EncodeToString(secret)[:40], base32.StdEncoding.EncodeToString(secret)[:50], strings.Trim(fmt.Sprint(secret), "[]")} {
+			for _, s := range []string{hex.EncodeToString(secret), base64.StdEncoding.EncodeToString(secret)[:40], base32.StdEncoding.EncodeToString(secret)[:50], strings.Trim(fmt.Sprintf("%d", secret), "[]")} {
 				if strings.Contains(strings.ToLower(text), strings.ToLower(s)) {
 					t.Errorf("the log contains %s:\n%s", s, text)
 				}
