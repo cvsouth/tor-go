@@ -1,14 +1,18 @@
 package link
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"log/slog"
-	"net"
+	"net/netip"
 	"testing"
 	"time"
+
+	"github.com/cvsouth/tor-go/cell"
 )
 
 // buildTestTorCert creates a valid Ed25519 Tor certificate for testing.
@@ -349,29 +353,19 @@ func TestNegotiateVersion(t *testing.T) {
 	}
 }
 
+// TestBuildNetInfo compares the cell with what a C Tor client sends: no time and no
+// address of its own, as they would help to recognize it.
 func TestBuildNetInfo(t *testing.T) {
-	ip := net.ParseIP("1.2.3.4").To4()
-	c := buildNetInfo(ip)
-
-	p := c.Payload()
-	// Timestamp should be zero (avoid fingerprinting)
-	if p[0] != 0 || p[1] != 0 || p[2] != 0 || p[3] != 0 {
-		t.Fatal("timestamp should be zero")
-	}
-	// ATYPE = IPv4 (0x04)
-	if p[4] != 0x04 {
-		t.Fatalf("ATYPE = %d, want 4", p[4])
-	}
-	// ALEN = 4
-	if p[5] != 0x04 {
-		t.Fatalf("ALEN = %d, want 4", p[5])
-	}
-	// IP address
-	if p[6] != 1 || p[7] != 2 || p[8] != 3 || p[9] != 4 {
-		t.Fatalf("IP = %d.%d.%d.%d, want 1.2.3.4", p[6], p[7], p[8], p[9])
-	}
-	// NMYADDR = 0
-	if p[10] != 0 {
-		t.Fatalf("NMYADDR = %d, want 0", p[10])
+	for addr, want := range map[string]string{
+		"1.2.3.4":        "00000000" + "0404" + "01020304" + "00",
+		"::ffff:1.2.3.4": "00000000" + "0404" + "01020304" + "00",
+		"2001:db8::5":    "00000000" + "0610" + "20010db8000000000000000000000005" + "00",
+	} {
+		c := buildNetInfo(netip.MustParseAddr(addr))
+		payload := make([]byte, cell.MaxPayloadLen)
+		_, _ = hex.Decode(payload, []byte(want))
+		if c.Command() != cell.CmdNetInfo || c.CircID() != 0 || !bytes.Equal(c.Payload(), payload) {
+			t.Errorf("%s: got %x", addr, c)
+		}
 	}
 }

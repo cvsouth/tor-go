@@ -172,7 +172,7 @@ func TestGuardsUseNextWhileFirstFails(t *testing.T) {
 // it makes circuits so rarely that there is never a recent one to show that the network
 // is up. The pool of an idle client replaces its circuits every ten minutes.
 func TestGuardsReturnWithFewCircuits(t *testing.T) {
-	for _, pause := range []time.Duration{networkUpInterval + time.Second, 24 * time.Hour} {
+	for _, pause := range []time.Duration{time.Minute, 11 * time.Minute, 24 * time.Hour} {
 		synctest.Test(t, func(t *testing.T) {
 			n := newGuardNet(t, 300)
 			first, _ := n.connect(&exit)
@@ -191,6 +191,78 @@ func TestGuardsReturnWithFewCircuits(t *testing.T) {
 				t.Errorf("client connected to %d guards, want 2", len(n.tried))
 			}
 		})
+	}
+}
+
+// TestGuardsDeadFirstGuardFewCircuits is about a first guard that is gone for good, and a
+// client that makes a circuit now and then. It must not wait for that guard each time.
+func TestGuardsDeadFirstGuardFewCircuits(t *testing.T) {
+	failed, circuits := 0, 0
+	for range 30 { // The waits are random
+		synctest.Test(t, func(t *testing.T) {
+			n := newGuardNet(t, 300)
+			first, _ := n.connect(&exit)
+			n.works = func(id [20]byte) bool { return id != first }
+			for start := time.Now(); time.Since(start) < 2*day; time.Sleep(75 * time.Minute) {
+				n.renewConsensus()
+				for circuits++; ; failed++ {
+					if _, used := n.connect(&exit); used {
+						break
+					}
+				}
+			}
+			if len(n.tried) != 2 {
+				t.Errorf("client connected to %d guards, want 2", len(n.tried))
+			}
+		})
+	}
+	if failed > circuits/2 {
+		t.Errorf("client tried the dead guard %d times for %d circuits, want at most half as often", failed, circuits)
+	}
+}
+
+// TestGuardsOutageAfterOtherWorked is about a guard that worked once, but that the client
+// cannot turn to in an outage. That it has not failed since does not show that the network
+// is up, so the failures of the others must not add up.
+func TestGuardsOutageAfterOtherWorked(t *testing.T) {
+	for name, leave := range map[string]func(n *guardNet, known [][20]byte){
+		"no longer listed": func(n *guardNet, known [][20]byte) {
+			n.works = func(id [20]byte) bool { return id == known[1] }
+			n.keepConnecting(time.Minute)
+			n.relay(known[1]).Flags.Guard = false
+		},
+		"new, and not needed after all": func(n *guardNet, known [][20]byte) {
+			n.works = func(id [20]byte) bool { return !slices.Contains(known, id) }
+			for id := known[0]; slices.Contains(known, id) || id == [20]byte{}; time.Sleep(time.Second) {
+				id, _ = n.connect(&exit)
+			}
+		},
+	} {
+		for i := range 8 {
+			synctest.Test(t, func(t *testing.T) {
+				n := newGuardNet(t, 50)
+				first, _ := n.connect(&exit)
+				known := n.sampled()[:primaryGuards]
+				leave(n, known)
+				n.works = func([20]byte) bool { return true }
+				n.renewConsensus()
+				n.keepConnecting(time.Minute)
+				n.mustUse(first)
+				time.Sleep(20 * time.Minute)
+
+				n.works = func([20]byte) bool { return false }
+				n.keepConnecting(2*time.Hour + time.Duration(i)*1300*time.Millisecond)
+				n.works = func(id [20]byte) bool { return id == known[2] } // The first one to be back
+				n.renewConsensus()
+				if id, used := n.keepConnecting(time.Minute); !used || id != known[2] {
+					t.Fatalf("%s: client uses %x (%v), want %x", name, id[:2], used, known[2][:2])
+				}
+				n.works = func([20]byte) bool { return true }
+				if id, used := n.connect(&exit); !used || id != first {
+					t.Errorf("%s: client uses %x (%v) after the outage, want its first guard %x at once", name, id[:2], used, first[:2])
+				}
+			})
+		}
 	}
 }
 
@@ -258,6 +330,37 @@ func TestGuardsAfterOutage(t *testing.T) {
 				n.mustUse(first)
 			})
 		}
+	}
+}
+
+// TestGuardsFailureLongAfterOutage checks that a guard which failed in an outage, and again
+// much later, is not left alone for long: the first failure says nothing about it.
+func TestGuardsFailureLongAfterOutage(t *testing.T) {
+	for range 5 { // The waits are random
+		synctest.Test(t, func(t *testing.T) {
+			n := newGuardNet(t, 300)
+			first, _ := n.connect(&exit)
+			second := n.sampled()[1]
+			n.works = func([20]byte) bool { return false }
+			n.keepConnecting(time.Minute)
+			for id := second; id != first; time.Sleep(time.Second) {
+				id, _ = n.connect(&exit)
+			}
+			time.Sleep(8 * time.Hour)
+			n.renewConsensus()
+			n.works = func(id [20]byte) bool { return id == second }
+			if id, used := n.keepConnecting(time.Minute); !used || id != second {
+				t.Fatalf("client uses %x (%v), want its second guard %x", id[:2], used, second[:2])
+			}
+			if id, _ := n.connect(&exit); id != first {
+				t.Fatalf("client connected to %x, want its first guard %x", id[:2], first[:2])
+			}
+			n.mustUse(second)
+
+			n.works = func([20]byte) bool { return true }
+			time.Sleep(90 * time.Second)
+			n.mustUse(first)
+		})
 	}
 }
 
@@ -452,7 +555,7 @@ func TestGuardsFollowNewConsensus(t *testing.T) {
 			fail()
 			n.replaceConsensus(func() { change(n.relay(first)) })
 			got, err := n.guards.Select(n.consensus, &exit)
-			if err != nil || !reflect.DeepEqual(got, n.relay(first)) {
+			if err != nil || !reflect.DeepEqual(got.Relay, n.relay(first)) {
 				t.Errorf("new %s: client selected %+v, %v; want the guard as the new consensus lists it", name, got, err)
 			}
 			n.mustUse(first)

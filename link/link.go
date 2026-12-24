@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"math/big"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -212,7 +213,7 @@ func (l *Link) runReadLoop() {
 		c, err := l.Reader.ReadCell()
 		if err != nil {
 			slog.Debug("link read loop exiting", "addr", l.RelayAddr, "err", err)
-			l.noteReadError(err)
+			l.noteError(err)
 			return
 		}
 		l.heard()
@@ -379,18 +380,13 @@ func handshake(dial func(addr string) (net.Conn, error), addr string, expectedEd
 	logger.Debug("received relay NETINFO") // Its content is not logged: it has our own address
 
 	// Step 6: Send our NETINFO
-	host, _, err := net.SplitHostPort(addr)
+	relayAddr, err := netip.ParseAddrPort(addr)
 	if err != nil {
 		_ = tlsConn.Close()
 		return nil, fmt.Errorf("parse relay addr: %w", err)
 	}
-	relayIP := net.ParseIP(host).To4()
-	if relayIP == nil {
-		_ = tlsConn.Close()
-		return nil, fmt.Errorf("relay IP not IPv4: %s", host)
-	}
 
-	ourNetinfo := buildNetInfo(relayIP)
+	ourNetinfo := buildNetInfo(relayAddr.Addr())
 	logger.Debug("sending NETINFO")
 	if err := cw.WriteCell(ourNetinfo); err != nil {
 		_ = tlsConn.Close()
@@ -409,12 +405,12 @@ func handshake(dial func(addr string) (net.Conn, error), addr string, expectedEd
 		padder:               padding,
 	}
 
-	// Clear handshake deadline; from here on each write has its own.
-	tcpConn.onTimeout = func() {
-		l.lost.Store(true)
-		l.destroy()
+	// From here on, only writes have deadlines.
+	tcpConn.onError = func(err error) {
+		l.noteError(err)
+		l.destroy() // before the sender hears of it, who may look for another link at once
 	}
-	_ = tlsConn.SetDeadline(time.Time{})
+	tcpConn.endHandshake()
 	logger.Debug("handshake complete")
 
 	return l, nil
@@ -433,11 +429,13 @@ func randomServerName() string {
 // peer's TLS certificate.
 func dialTLS(dial func(addr string) (net.Conn, error), addr string, logger *slog.Logger) (*tls.Conn, *deadlineConn, [32]byte, error) {
 	logger.Debug("connecting", "addr", addr)
+	began := time.Now()
 	rawConn, err := dial(addr)
 	if err != nil {
 		return nil, nil, [32]byte{}, fmt.Errorf("tcp dial: %w", err)
 	}
 	tcpConn := &deadlineConn{Conn: rawConn, timeout: writeTimeout}
+	tcpConn.startHandshake(time.Since(began))
 
 	tlsConfig := &tls.Config{
 		ServerName: randomServerName(),
@@ -457,8 +455,6 @@ func dialTLS(dial func(addr string) (net.Conn, error), addr string, logger *slog
 	}
 
 	tlsConn := tls.Client(tcpConn, tlsConfig)
-	// Set deadline for entire handshake phase
-	_ = tlsConn.SetDeadline(time.Now().Add(30 * time.Second))
 	if err := tlsConn.Handshake(); err != nil {
 		_ = tcpConn.Close()
 		return nil, nil, [32]byte{}, fmt.Errorf("tls handshake: %w", err)
@@ -522,7 +518,7 @@ func readExpectedCell(cr *cell.Reader, expected uint8, logger *slog.Logger) (cel
 }
 
 // buildNetInfo creates a client NETINFO cell.
-func buildNetInfo(relayIP net.IP) cell.Cell {
+func buildNetInfo(relayIP netip.Addr) cell.Cell {
 	c := cell.NewFixedCell(0, cell.CmdNetInfo)
 	p := c.Payload()
 	// Timestamp = 0 (avoid fingerprinting)
@@ -530,11 +526,13 @@ func buildNetInfo(relayIP net.IP) cell.Cell {
 	p[1] = 0
 	p[2] = 0
 	p[3] = 0
-	// OTHERADDR = relay's IPv4
+	// OTHERADDR = relay's address, as far as we know. NMYADDR after it stays 0.
+	ip := relayIP.Unmap().AsSlice()
 	p[4] = 0x04 // ATYPE IPv4
-	p[5] = 0x04 // ALEN = 4
-	copy(p[6:10], relayIP)
-	// NMYADDR = 0
-	p[10] = 0x00
+	if len(ip) == 16 {
+		p[4] = 0x06 // ATYPE IPv6
+	}
+	p[5] = byte(len(ip)) // ALEN
+	copy(p[6:], ip)
 	return c
 }
