@@ -483,8 +483,11 @@ func TestDNSLimits(t *testing.T) {
 			d.expect(dnsAnswer{1, codeFailure, typeA, from})
 		}
 		d.checkNoneLeft()
-		if n.built > 5 {
-			t.Errorf("%d circuits were built", n.built)
+		n.mu.Lock() // The pool may still build one
+		built := n.built
+		n.mu.Unlock()
+		if built > 5 {
+			t.Errorf("%d circuits were built", built)
 		}
 		for _, msg := range []string{"too many DNS questions", "DNS lookup failed"} {
 			if strings.Count(log.String(), `level=WARN msg="`+msg) != 1 {
