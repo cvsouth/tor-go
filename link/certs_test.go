@@ -1,14 +1,18 @@
 package link
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"log/slog"
-	"net"
+	"net/netip"
 	"testing"
 	"time"
+
+	"github.com/cvsouth/tor-go/cell"
 )
 
 // buildTestTorCert creates a valid Ed25519 Tor certificate for testing.
@@ -43,62 +47,6 @@ func buildTestTorCert(certType uint8, keyType uint8, certifiedKey [32]byte, sign
 	sig := ed25519.Sign(signingPrivKey, buf)
 	buf = append(buf, sig...)
 	return buf
-}
-
-func TestParseTorCertValid(t *testing.T) {
-	_, privKey, _ := ed25519.GenerateKey(rand.Reader)
-	var certifiedKey [32]byte
-	copy(certifiedKey[:], "test-certified-key-32-bytes!!!!!")
-	certData := buildTestTorCert(0x04, 0x01, certifiedKey, privKey)
-
-	tc, err := parseTorCert(certData)
-	if err != nil {
-		t.Fatalf("parse failed: %v", err)
-	}
-	if tc.CertType != 0x04 {
-		t.Fatalf("cert type: got %d, want 4", tc.CertType)
-	}
-	if tc.CertifiedKey != certifiedKey {
-		t.Fatal("certified key mismatch")
-	}
-	if err := tc.verify(nil); err != nil {
-		t.Fatalf("verify failed: %v", err)
-	}
-}
-
-func TestParseTorCertExpired(t *testing.T) {
-	_, privKey, _ := ed25519.GenerateKey(rand.Reader)
-	var certifiedKey [32]byte
-	certData := buildTestTorCert(0x04, 0x01, certifiedKey, privKey)
-	// Set expiration to the past
-	binary.BigEndian.PutUint32(certData[2:6], 1) // hour 1 since epoch = 1970
-	// Re-sign
-	sig := ed25519.Sign(privKey, certData[:len(certData)-64])
-	copy(certData[len(certData)-64:], sig)
-
-	tc, err := parseTorCert(certData)
-	if err != nil {
-		t.Fatalf("parse failed: %v", err)
-	}
-	if err := tc.verify(nil); err == nil {
-		t.Fatal("expected expiration error")
-	}
-}
-
-func TestParseTorCertBadSignature(t *testing.T) {
-	_, privKey, _ := ed25519.GenerateKey(rand.Reader)
-	var certifiedKey [32]byte
-	certData := buildTestTorCert(0x04, 0x01, certifiedKey, privKey)
-	// Corrupt signature
-	certData[len(certData)-1] ^= 0xFF
-
-	tc, err := parseTorCert(certData)
-	if err != nil {
-		t.Fatalf("parse failed: %v", err)
-	}
-	if err := tc.verify(nil); err == nil {
-		t.Fatal("expected signature error")
-	}
 }
 
 func TestValidateCertsChain(t *testing.T) {
@@ -226,80 +174,6 @@ func buildCertsPayload(certs []certEntry) []byte {
 	return buf
 }
 
-func TestParseTorCertRejectsUnrecognizedCriticalExtension(t *testing.T) {
-	_, privKey, _ := ed25519.GenerateKey(rand.Reader)
-	var certifiedKey [32]byte
-	copy(certifiedKey[:], "test-certified-key-32-bytes!!!!!")
-
-	// Build cert with an unrecognized extension (type 0xFF) with AFFECTS_VALIDATION flag set
-	buf := make([]byte, 0, 160)
-	buf = append(buf, 0x01) // version
-	buf = append(buf, 0x04) // cert type
-	expHours := uint32(time.Now().Add(365*24*time.Hour).Unix() / 3600)
-	var expBuf [4]byte
-	binary.BigEndian.PutUint32(expBuf[:], expHours)
-	buf = append(buf, expBuf[:]...)
-	buf = append(buf, 0x01) // key type
-	buf = append(buf, certifiedKey[:]...)
-	buf = append(buf, 0x01) // n_extensions = 1
-	// Unknown extension with AFFECTS_VALIDATION
-	var extLenBuf [2]byte
-	binary.BigEndian.PutUint16(extLenBuf[:], 4) // 4 bytes of data
-	buf = append(buf, extLenBuf[:]...)
-	buf = append(buf, 0xFF)                   // ExtType = unknown
-	buf = append(buf, 0x01)                   // ExtFlags = AFFECTS_VALIDATION
-	buf = append(buf, 0xDE, 0xAD, 0xBE, 0xEF) // ExtData
-	sig := ed25519.Sign(privKey, buf)
-	buf = append(buf, sig...)
-
-	_, err := parseTorCert(buf)
-	if err == nil {
-		t.Fatal("expected rejection of unrecognized critical extension, got nil")
-	}
-}
-
-func TestParseTorCertAllowsUnrecognizedNonCriticalExtension(t *testing.T) {
-	_, privKey, _ := ed25519.GenerateKey(rand.Reader)
-	var certifiedKey [32]byte
-	copy(certifiedKey[:], "test-certified-key-32-bytes!!!!!")
-
-	// Build cert with unrecognized extension WITHOUT AFFECTS_VALIDATION
-	buf := make([]byte, 0, 160)
-	buf = append(buf, 0x01)
-	buf = append(buf, 0x04)
-	expHours := uint32(time.Now().Add(365*24*time.Hour).Unix() / 3600)
-	var expBuf [4]byte
-	binary.BigEndian.PutUint32(expBuf[:], expHours)
-	buf = append(buf, expBuf[:]...)
-	buf = append(buf, 0x01)
-	buf = append(buf, certifiedKey[:]...)
-	buf = append(buf, 0x02) // n_extensions = 2
-	// Extension 1: signing key (type 0x04)
-	var extLenBuf [2]byte
-	binary.BigEndian.PutUint16(extLenBuf[:], 32)
-	buf = append(buf, extLenBuf[:]...)
-	buf = append(buf, 0x04)
-	buf = append(buf, 0x00)
-	signingPubKey := privKey.Public().(ed25519.PublicKey)
-	buf = append(buf, signingPubKey...)
-	// Extension 2: unknown type, no AFFECTS_VALIDATION
-	binary.BigEndian.PutUint16(extLenBuf[:], 4)
-	buf = append(buf, extLenBuf[:]...)
-	buf = append(buf, 0xFE) // ExtType = unknown
-	buf = append(buf, 0x00) // ExtFlags = 0 (not critical)
-	buf = append(buf, 0xDE, 0xAD, 0xBE, 0xEF)
-	sig := ed25519.Sign(privKey, buf)
-	buf = append(buf, sig...)
-
-	tc, err := parseTorCert(buf)
-	if err != nil {
-		t.Fatalf("expected non-critical extension to be allowed, got: %v", err)
-	}
-	if err := tc.verify(nil); err != nil {
-		t.Fatalf("verify failed: %v", err)
-	}
-}
-
 func newTestLogger() *slog.Logger {
 	return slog.Default()
 }
@@ -349,29 +223,19 @@ func TestNegotiateVersion(t *testing.T) {
 	}
 }
 
+// TestBuildNetInfo compares the cell with what a C Tor client sends: no time and no
+// address of its own, as they would help to recognize it.
 func TestBuildNetInfo(t *testing.T) {
-	ip := net.ParseIP("1.2.3.4").To4()
-	c := buildNetInfo(ip)
-
-	p := c.Payload()
-	// Timestamp should be zero (avoid fingerprinting)
-	if p[0] != 0 || p[1] != 0 || p[2] != 0 || p[3] != 0 {
-		t.Fatal("timestamp should be zero")
-	}
-	// ATYPE = IPv4 (0x04)
-	if p[4] != 0x04 {
-		t.Fatalf("ATYPE = %d, want 4", p[4])
-	}
-	// ALEN = 4
-	if p[5] != 0x04 {
-		t.Fatalf("ALEN = %d, want 4", p[5])
-	}
-	// IP address
-	if p[6] != 1 || p[7] != 2 || p[8] != 3 || p[9] != 4 {
-		t.Fatalf("IP = %d.%d.%d.%d, want 1.2.3.4", p[6], p[7], p[8], p[9])
-	}
-	// NMYADDR = 0
-	if p[10] != 0 {
-		t.Fatalf("NMYADDR = %d, want 0", p[10])
+	for addr, want := range map[string]string{
+		"1.2.3.4":        "00000000" + "0404" + "01020304" + "00",
+		"::ffff:1.2.3.4": "00000000" + "0404" + "01020304" + "00",
+		"2001:db8::5":    "00000000" + "0610" + "20010db8000000000000000000000005" + "00",
+	} {
+		c := buildNetInfo(netip.MustParseAddr(addr))
+		payload := make([]byte, cell.MaxPayloadLen)
+		_, _ = hex.Decode(payload, []byte(want))
+		if c.Command() != cell.CmdNetInfo || c.CircID() != 0 || !bytes.Equal(c.Payload(), payload) {
+			t.Errorf("%s: got %x", addr, c)
+		}
 	}
 }

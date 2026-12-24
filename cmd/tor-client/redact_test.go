@@ -105,9 +105,9 @@ func TestFailedAttemptsDoNotFillLog(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			cb := &circuitBuilder{logger: logger, consensus: latestConsensus()}
 			cb.consensus.Relays = []directory.Relay{pathRelay(1, "10.1.0.1", directory.RelayFlags{Exit: true}), pathRelay(2, "10.2.0.1", directory.RelayFlags{})}
+			cb.links.Dial = func(addr string) (net.Conn, error) { return nil, fmt.Errorf("no way to %s", addr) }
 			for i := range 20 {
-				// Connecting to an address with two ports fails at once, without a network.
-				guard := pathRelay(byte(10+i), fmt.Sprintf("192.0.2.%d:1", i), directory.RelayFlags{Guard: true})
+				guard := pathRelay(byte(10+i), fmt.Sprintf("192.0.2.%d", i), directory.RelayFlags{Guard: true})
 				cb.consensus.Relays = append(cb.consensus.Relays, guard)
 			}
 			for start := time.Now(); time.Since(start) < 10*time.Minute; time.Sleep(time.Second) {
@@ -120,7 +120,7 @@ func TestFailedAttemptsDoNotFillLog(t *testing.T) {
 	if n := strings.Count(normal, message); n < 9 || n > 10 {
 		t.Errorf("%d warnings in 10 minutes, want one a minute:\n%s", n, normal)
 	}
-	if first, _, _ := strings.Cut(normal, "\n"); !strings.Contains(first, message) || !strings.Contains(first, "too many colons") {
+	if first, _, _ := strings.Cut(normal, "\n"); !strings.Contains(first, message) || !strings.Contains(first, "no way to [relay]") {
 		t.Errorf("the first line does not say what went wrong: %s", first)
 	}
 	if n := strings.Count(debug, message); n < 50 {

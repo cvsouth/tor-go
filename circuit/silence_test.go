@@ -2,6 +2,8 @@ package circuit
 
 import (
 	"bufio"
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"testing"
@@ -15,10 +17,13 @@ import (
 
 // silentCircuit returns a circuit of one hop on a watched link on which nothing ever
 // arrives.
-func silentCircuit(t *testing.T) *Circuit {
+func silentCircuit(t *testing.T) *Circuit { return silentCircuitTo(t, io.Discard) }
+
+// silentCircuitTo is silentCircuit on a link that writes to w.
+func silentCircuitTo(t *testing.T, w io.Writer) *Circuit {
 	pr, pw := io.Pipe()
 	t.Cleanup(func() { _ = pw.Close() })
-	l := link.NewTestLink(cell.NewReader(bufio.NewReader(pr)), cell.NewWriter(io.Discard))
+	l := link.NewTestLink(cell.NewReader(bufio.NewReader(pr)), cell.NewWriter(w))
 	l.Watch(nil)
 	l.StartReadLoop()
 	c, _, _ := testDispatchCircuit(0x80000001)
@@ -47,7 +52,7 @@ func TestCellsThatNeedAnAnswer(t *testing.T) {
 		"EXTEND2": {func(c *Circuit) { _ = c.Extend(silentRelay, nil) }, true},
 	}
 	for cmd, want := range map[uint8]bool{
-		RelayBegin: true, RelayBeginDir: true, RelayEstablishRendezvous: true, RelayIntroduce1: true,
+		RelayBegin: true, RelayBeginDir: true, RelayResolve: true, RelayEstablishRendezvous: true, RelayIntroduce1: true,
 		RelayData: false, RelaySendMe: false, RelayEnd: false,
 	} {
 		tests[fmt.Sprintf("relay command %d", cmd)] = test{func(c *Circuit) { _ = c.SendRelay(cmd, 1, nil) }, want}
@@ -69,6 +74,28 @@ func TestCellsThatNeedAnAnswer(t *testing.T) {
 				time.Sleep(CreateTimeout)
 			})
 		})
+	}
+}
+
+// TestEndedLinkRefusesStreams checks that a circuit takes no streams once its link has
+// ended, although the circuit itself has not been told yet.
+func TestEndedLinkRefusesStreams(t *testing.T) {
+	pr, pw := io.Pipe()
+	c, _, _ := testDispatchCircuit(0x80000001)
+	c.Link = link.NewTestLink(cell.NewReader(bufio.NewReader(pr)), cell.NewWriter(io.Discard))
+	if !c.AcceptsStreams() {
+		t.Error("circuit takes no streams although its link works")
+	}
+	c.Link.StartReadLoop()
+	_ = pw.Close()
+	<-c.Link.LinkDone()
+	select {
+	case <-c.Done():
+		t.Fatal("the circuit has been told, so this test shows nothing")
+	default:
+	}
+	if c.AcceptsStreams() {
+		t.Error("circuit takes streams although its link has ended")
 	}
 }
 
@@ -125,6 +152,77 @@ func TestSetupEndsOnSilentLink(t *testing.T) {
 			})
 		})
 	}
+}
+
+// stuckWriter is a connection that takes nothing any more, until it is closed.
+type stuckWriter chan struct{}
+
+func (w stuckWriter) Write(p []byte) (int, error) {
+	<-w
+	return 0, io.ErrClosedPipe
+}
+
+// TestRequestsEndOnStuckLink checks that a cell that has to be answered does not wait
+// for longer than the answer would, if the connection died while there was more to send
+// than the system takes.
+func TestRequestsEndOnStuckLink(t *testing.T) {
+	tests := map[string]func(c *Circuit) error{
+		"CREATE2": func(c *Circuit) error { _, err := Create(c.Link, silentRelay, nil); return err },
+		"EXTEND2": func(c *Circuit) error { return c.Extend(silentRelay, nil) },
+	}
+	for _, cmd := range []uint8{RelayBegin, RelayBeginDir, RelayResolve, RelayEstablishRendezvous, RelayIntroduce1} {
+		tests[fmt.Sprintf("relay command %d", cmd)] = func(c *Circuit) error { return c.SendRelay(cmd, 1, nil) }
+	}
+	for name, send := range tests {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := make(stuckWriter)
+				defer close(w)
+				c := silentCircuitTo(t, w)
+				start := time.Now()
+				if err := send(c); !errors.Is(err, errSilent) {
+					t.Errorf("error %v, want %v", err, errSilent)
+				}
+				if took := time.Since(start); took != silenceLimit {
+					t.Errorf("gave up after %v, want %v", took, silenceLimit)
+				}
+			})
+		})
+	}
+}
+
+// lateWriter is a connection that takes nothing until open is closed.
+type lateWriter struct {
+	open  chan struct{}
+	cells chan cell.Cell
+}
+
+func (w lateWriter) Write(p []byte) (int, error) {
+	<-w.open
+	w.cells <- bytes.Clone(p)
+	return len(p), nil
+}
+
+// TestLateCreateIsUndone checks that the relay is told to end a circuit that nobody
+// waits for any more, if the connection recovers and CREATE2 is sent after all.
+func TestLateCreateIsUndone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := lateWriter{open: make(chan struct{}), cells: make(chan cell.Cell, 10)}
+		c := silentCircuitTo(t, w)
+		if _, err := Create(c.Link, silentRelay, nil); !errors.Is(err, errSilent) {
+			t.Errorf("Create: %v, want %v", err, errSilent)
+		}
+		close(w.open)
+		synctest.Wait()
+		sent := map[uint8]uint32{} // the circuit of each command
+		for len(w.cells) > 0 {
+			c := <-w.cells
+			sent[c.Command()] = c.CircID()
+		}
+		if id := sent[cell.CmdCreate2]; id == 0 || sent[cell.CmdDestroy] != id {
+			t.Errorf("CREATE2 for circuit %x and DESTROY for %x", id, sent[cell.CmdDestroy])
+		}
+	})
 }
 
 func waitCircuitDone(t *testing.T, c *Circuit) {

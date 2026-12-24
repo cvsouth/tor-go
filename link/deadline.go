@@ -10,11 +10,12 @@ import (
 )
 
 // writeTimeout is how long one write to a relay may block before the link is
-// treated as dead. A write only blocks while the send buffer is full, and it
-// resumes once part of the buffer has drained, so this is a limit on making no
-// progress at all, not on how long a transfer takes. A minute leaves room for
-// congested links and for short outages that TCP recovers from.
-const writeTimeout = 60 * time.Second
+// treated as dead. A write only blocks while the system holds as much as it may
+// (see limitUnsent), and it resumes once part of that has been sent. So this is a
+// limit on making no progress at all, not on how long a transfer takes. It leaves
+// uploads time for outages that TCP recovers from. If somebody waits for an answer
+// meanwhile, the link is closed earlier (see deadAfter).
+const writeTimeout = 5 * time.Minute
 
 const (
 	// handshakeTimeout is for the whole handshake after the connection was accepted.
@@ -38,8 +39,8 @@ const (
 // time, so senders waiting their turn do not extend the deadline of a stuck one.
 type deadlineConn struct {
 	net.Conn
-	timeout   time.Duration
-	onTimeout func() // called when a write times out; set before the link is shared
+	timeout time.Duration
+	onError func(error) // called when a write fails; set before the link is shared
 
 	mu       sync.Mutex // orders changes of explicit with the deadline on Conn
 	explicit bool       // a caller's own write deadline is in force
@@ -86,8 +87,8 @@ func (c *deadlineConn) readWithin(d time.Duration, p []byte) (int, error) {
 	return c.Conn.Read(p)
 }
 
-// Write writes p. A TLS connection is unusable after a write has timed out, so
-// a timeout closes the connection, which also ends the link's read loop.
+// Write writes p. A TLS connection is unusable after a write has failed, so that
+// closes the connection, which also ends the link's read loop.
 func (c *deadlineConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	if !c.explicit {
@@ -95,11 +96,11 @@ func (c *deadlineConn) Write(p []byte) (int, error) {
 	}
 	c.mu.Unlock()
 
-	n, err := c.Conn.Write(p)
-	if errors.Is(err, os.ErrDeadlineExceeded) {
+	n, err := writeWithin(c.Conn, p)
+	if err != nil {
 		_ = c.Close()
-		if c.onTimeout != nil {
-			c.onTimeout()
+		if c.onError != nil {
+			c.onError(err)
 		}
 	}
 	return n, err

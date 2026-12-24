@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"filippo.io/edwards25519"
+
+	"github.com/cvsouth/tor-go/directory"
 )
 
 func TestTimePeriodBasic(t *testing.T) {
@@ -133,5 +135,23 @@ func TestBuildBlindNonce(t *testing.T) {
 	}
 	if string(nonce[:9]) != "key-blind" {
 		t.Fatalf("nonce prefix: got %q", nonce[:9])
+	}
+}
+
+func TestPeriodOver(t *testing.T) {
+	// Time periods start at 12:00 UTC.
+	morning := time.Date(2026, 3, 2, 9, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		validAfter time.Time
+		over       time.Time // from when on services do not publish for its period
+	}{
+		{morning, time.Date(2026, 3, 3, 0, 0, 0, 0, time.UTC)},
+		{morning.Add(3 * time.Hour), time.Date(2026, 3, 4, 0, 0, 0, 0, time.UTC)},
+		{morning.Add(14 * time.Hour), time.Date(2026, 3, 4, 0, 0, 0, 0, time.UTC)},
+	} {
+		consensus := &directory.Consensus{ValidAfter: tc.validAfter}
+		if PeriodOver(consensus, tc.over.Add(-time.Minute)) || !PeriodOver(consensus, tc.over) {
+			t.Errorf("valid from %v: the period is not over from %v", tc.validAfter, tc.over)
+		}
 	}
 }

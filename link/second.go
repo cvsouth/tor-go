@@ -20,9 +20,9 @@ type countedLink struct {
 	lostAt time.Time
 }
 
-// noteReadError notes the error that ends the read loop. Unless one side has closed the
-// link, the relay may not know that it has ended.
-func (l *Link) noteReadError(err error) {
+// noteError notes the error that ends the link. Unless one side has closed the link, the
+// relay may not know that it has ended.
+func (l *Link) noteError(err error) {
 	select {
 	case <-l.done:
 	default:

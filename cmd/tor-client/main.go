@@ -10,10 +10,10 @@ import (
 	"log/slog"
 	"math/rand"
 	"net"
-	"net/netip"
 	"os"
 	"os/signal"
 	"runtime"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -74,7 +74,7 @@ func main() {
 			saveMicrodescriptors(consensus, cache, logger)
 		}, hasNetwork, requests)
 	}()
-	pool := circpool.NewPool(&poolBuilder{cb: cb, started: requests.started}, circpool.PoolConfig{Size: 3, Logger: logger})
+	pool := circpool.NewPool(&poolBuilder{cb: cb, requests: requests}, circpool.PoolConfig{Size: 3, Logger: logger})
 	assigner := circpool.NewAssigner(pool)
 
 	// It runs from the beginning, as startUp has to know of requests. They wait.
@@ -254,11 +254,13 @@ func fetchNewerConsensus(
 	fmt.Println("Fetching consensus...")
 	best, held, expired := current, current, 0
 	var bestData *bootstrapData
+	var errs []error // one for each server, nil if it sent something valid
 	for server := range inTurn(servers) {
 		data, consensus, err := fetchVerified(server, held, fetch, verify)
 		if errors.Is(err, directory.ErrBadDiff) {
 			held = nil
 		}
+		errs = append(errs, err)
 		if err != nil {
 			logger.Warn("consensus fetch failed", "directory", server.name, "error", err)
 			continue
@@ -281,13 +283,23 @@ func fetchNewerConsensus(
 
 	switch {
 	case best == nil, best == current && (expired == 0 || checkClock(current) == nil):
-		return nil, errors.New("no directory supplied a valid new consensus")
+		return nil, notSupplied(errs)
 	case !best.ReasonablyLive():
 		return nil, checkClock(best)
 	case best == current:
 		return current, nil
 	}
 	return cacheConsensus(best, bestData, cache, logger), nil
+}
+
+// notSupplied returns the error for when no server supplied a valid new consensus, given
+// what became of each. It wraps errNotConnected if none could be reached.
+func notSupplied(errs []error) error {
+	err := errors.New("no directory supplied a valid new consensus")
+	if slices.ContainsFunc(errs, func(err error) bool { return !errors.Is(err, errNotConnected) }) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", err, errNotConnected)
 }
 
 // fetchVerified fetches a consensus from the server and verifies it.
@@ -490,12 +502,12 @@ func runSOCKSProxy(
 ) error {
 	fmt.Printf("\nStarting SOCKS5 proxy on %s...\n", ln.Addr())
 
-	onions := newOnionClient(cb, logger)
+	onions := newOnionClient(cb, requests, logger)
 	srv := &socks.Server{
 		Logger:   logger,
 		Assigner: assigner,
-		OnionDialer: func(req circpool.Request) (io.ReadWriteCloser, error) {
-			return onions.Connect(req.Host, req.Port, req.Isolation)
+		OnionDialContext: func(ctx context.Context, req circpool.Request) (io.ReadWriteCloser, error) {
+			return onions.ConnectContext(ctx, req.Host, req.Port, req.Isolation)
 		},
 		WaitReady: requests.wait,
 	}
@@ -518,8 +530,8 @@ func runSOCKSProxy(
 	return nil
 }
 
-func newOnionClient(cb *circuitBuilder, logger *slog.Logger) *onion.Client {
-	onions := onion.NewClient(cb, cb.currentConsensus, logger)
+func newOnionClient(cb *circuitBuilder, requests *appRequests, logger *slog.Logger) *onion.Client {
+	onions := onion.NewClient(cb, func() *directory.Consensus { return requests.freshConsensus(cb, true) }, logger)
 	onions.SecondLink = cb.links.MayBeSecond
 	return onions
 }
@@ -530,7 +542,7 @@ func relayInfoFromConsensus(relay *directory.Relay) *descriptor.RelayInfo {
 		NtorOnionKey: relay.NtorOnionKey,
 		Address:      relay.Address,
 		ORPort:       relay.ORPort,
-		IPv6:         netip.AddrPortFrom(relay.IPv6, relay.IPv6ORPort),
+		IPv6:         relay.IPv6AddrPort(),
 		Ed25519ID:    relay.Ed25519ID,
 	}
 }
@@ -538,8 +550,8 @@ func relayInfoFromConsensus(relay *directory.Relay) *descriptor.RelayInfo {
 // poolBuilder wraps circuitBuilder to implement circpool.ExitBuilder.
 // It builds circuits with a random exit that allows the port.
 type poolBuilder struct {
-	cb      *circuitBuilder
-	started <-chan struct{} // if not nil, builds wait until it is closed
+	cb       *circuitBuilder
+	requests *appRequests // if not nil, builds wait until the client has what it needs
 }
 
 func (pb *poolBuilder) Build() (*circuit.Circuit, io.Closer, error) {
@@ -548,8 +560,9 @@ func (pb *poolBuilder) Build() (*circuit.Circuit, io.Closer, error) {
 }
 
 func (pb *poolBuilder) BuildExit(port uint16) (*circuit.Circuit, io.Closer, func(uint16) bool, error) {
-	if pb.started != nil {
-		<-pb.started
+	if pb.requests != nil {
+		<-pb.requests.started
+		pb.requests.freshConsensus(pb.cb, false)
 	}
 	built, exit, err := pb.cb.buildOrdinaryCircuit(buildAttempts, func(consensus *directory.Consensus, guard *directory.Relay) (*directory.Relay, error) {
 		return selectExit(consensus, port, guard)
@@ -631,17 +644,17 @@ const defaultSlowAttempt = 3 * time.Second
 // vanguards-lite has for clients: guard, second-layer relay, rendezvous point; or
 // guard, second-layer relay, middle, target.
 func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
-	return cb.buildOnionCircuit(nil, target)
+	return cb.BuildCircuitContext(context.Background(), nil, target)
 }
 
 // ExtendCircuit implements onion.Extender.
 func (cb *circuitBuilder) ExtendCircuit(built *onion.BuiltCircuit, target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
-	return cb.buildOnionCircuit(built, target)
+	return cb.BuildCircuitContext(context.Background(), built, target)
 }
 
-// buildOnionCircuit makes the first attempt to reach target with ready, a circuit
-// without a target, if that is not nil.
-func (cb *circuitBuilder) buildOnionCircuit(ready *onion.BuiltCircuit, target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
+// BuildCircuitContext implements onion.ContextBuilder. It makes the first attempt to reach
+// target with ready, a circuit without a target, if that is not nil.
+func (cb *circuitBuilder) BuildCircuitContext(ctx context.Context, ready *onion.BuiltCircuit, target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
 	begun := make(chan *onion.BuiltCircuit, 1)
 	if ready != nil {
 		begun <- ready
@@ -657,17 +670,17 @@ func (cb *circuitBuilder) buildOnionCircuit(ready *onion.BuiltCircuit, target *d
 		return nil, fmt.Errorf("%w: %w", onion.ErrNoEntry, checkClock(c))
 	}
 	if target == nil {
-		return cb.build(circuitAttempts{left: buildAttempts}, func() (*unfinishedCircuit, error) {
+		return cb.build(circuitAttempts{left: buildAttempts}.until(ctx), func() (*unfinishedCircuit, error) {
 			return cb.beginOnionCircuit(nil)
 		})
 	}
 	// The part that the target has no influence on is built first, with attempts of its
 	// own.
-	return cb.build(toTarget, func() (*unfinishedCircuit, error) {
+	return cb.build(toTarget.until(ctx), func() (*unfinishedCircuit, error) {
 		built, ok := <-begun
 		if !ok {
 			var err error
-			built, err = cb.build(toMiddle, func() (*unfinishedCircuit, error) {
+			built, err = cb.build(toMiddle.until(ctx), func() (*unfinishedCircuit, error) {
 				return cb.beginOnionCircuit(&target.NodeID)
 			})
 			if err != nil {
@@ -705,10 +718,10 @@ var toTarget = circuitAttempts{left: targetAttempts, beginFailures: buildFailure
 func (cb *circuitBuilder) buildOrdinaryCircuit(circuits int, chooseLastHop lastHopChooser) (built *onion.BuiltCircuit, lastHop *directory.Relay, err error) {
 	var lastHops sync.Map // An attempt may still add to it when build returns
 	built, err = cb.build(circuitAttempts{left: circuits}, func() (*unfinishedCircuit, error) {
-		path, err := cb.selectOrdinaryPath(chooseLastHop)
-		c, err := cb.beginCircuit(path, err)
+		guard, rest, err := cb.selectOrdinaryPath(chooseLastHop)
+		c, err := cb.beginCircuit(guard, rest, err)
 		if err == nil {
-			lastHops.Store(c.BuiltCircuit, path[len(path)-1])
+			lastHops.Store(c.BuiltCircuit, rest[len(rest)-1])
 		}
 		return c, err
 	})
@@ -746,6 +759,8 @@ func (cb *circuitBuilder) build(attempts circuitAttempts, begin func() (*unfinis
 			go cb.attempt(begin, created, results, done)
 		}
 		select {
+		case <-attempts.stop:
+			attempts.left, attempts.stop = 0, nil
 		case <-slow.C:
 			attempts.slow()
 		case <-created:
@@ -818,10 +833,17 @@ type circuitAttempts struct {
 	running int
 	left    int // circuits that may still be begun; one more may come if it is 0
 
-	slowGuard     time.Duration // give up if a guard takes longer to fail; never if 0
+	stop          <-chan struct{} // no more may be begun after it is closed; nil if it never is
+	slowGuard     time.Duration   // give up if a guard takes longer to fail; never if 0
 	beginFailures int
 	failures      int // of circuits that were begun
 	lastFailure   time.Time
+}
+
+// until returns a with stop set, so that no attempts are begun when ctx is done.
+func (a circuitAttempts) until(ctx context.Context) circuitAttempts {
+	a.stop = ctx.Done()
+	return a
 }
 
 // start reports whether to make another attempt now.
@@ -866,24 +888,24 @@ func (a *circuitAttempts) failed(r attemptResult) bool {
 	return a.running == 0 && a.left <= 0
 }
 
-// beginCircuit has the guard of a path create a circuit. It takes the results of the
-// function that selects the path. Only this step says anything about the guard: the
-// other relays can fail too.
-func (cb *circuitBuilder) beginCircuit(path []*directory.Relay, err error) (*unfinishedCircuit, error) {
+// beginCircuit has the guard create a circuit for a path that goes on with the rest. It
+// takes the results of the function that selects the path. Only this step says anything
+// about the guard: the other relays can fail too.
+func (cb *circuitBuilder) beginCircuit(guard *pathselect.FirstHop, rest []*directory.Relay, err error) (*unfinishedCircuit, error) {
 	if err != nil {
 		return nil, fmt.Errorf("select path: %w", err)
 	}
-	c, err := cb.createFirstHop(path[0])
+	c, err := cb.createFirstHop(guard)
 	if err != nil {
 		return nil, err
 	}
-	if !cb.guards.Succeeded(path[0].Identity) {
+	if !cb.guards.Succeeded(guard.Identity) {
 		_ = c.Close()
 		return nil, errors.New("a guard that was used before may work again")
 	}
 	c.ExtendByEd25519ID = cb.currentConsensus().ExtendByEd25519ID()
 	begun := &unfinishedCircuit{BuiltCircuit: &onion.BuiltCircuit{Circuit: c.Circuit, LinkCloser: c}}
-	for _, relay := range path[1:] {
+	for _, relay := range rest {
 		begun.rest = append(begun.rest, relayInfoFromConsensus(relay))
 	}
 	return begun, nil
@@ -918,17 +940,17 @@ func (cb *circuitBuilder) extendCircuit(c *unfinishedCircuit) (*onion.BuiltCircu
 // selectOnionPath selects the first three relays of a circuit for an onion service. It
 // ends at a rendezvous point, or before target if that is not nil. The guard does not
 // depend on the target. A service could otherwise find out which guard it is.
-func (cb *circuitBuilder) selectOnionPath(target *[20]byte) ([]*directory.Relay, error) {
+func (cb *circuitBuilder) selectOnionPath(target *[20]byte) (*pathselect.FirstHop, []*directory.Relay, error) {
 	consensus := cb.currentConsensus() // One snapshot, as it may be replaced at any time
 	guard, err := cb.guards.Select(consensus, nil)
 	if err != nil {
-		return nil, fmt.Errorf("select guard: %w", err)
+		return nil, nil, fmt.Errorf("select guard: %w", err)
 	}
 	second, third, err := cb.vanguards.Select(consensus, guard.Identity, target)
 	if err != nil {
-		return nil, fmt.Errorf("select relays after the guard: %w", err)
+		return nil, nil, fmt.Errorf("select relays after the guard: %w", err)
 	}
-	return []*directory.Relay{guard, second, third}, nil
+	return guard, []*directory.Relay{second, third}, nil
 }
 
 // lastHopChooser chooses a last hop that can be on a path with the guard.
@@ -936,21 +958,21 @@ type lastHopChooser func(consensus *directory.Consensus, guard *directory.Relay)
 
 // selectOrdinaryPath selects the guard before the last hop. Otherwise the client would
 // use another guard for each last hop that is near the first one.
-func (cb *circuitBuilder) selectOrdinaryPath(chooseLastHop lastHopChooser) ([]*directory.Relay, error) {
+func (cb *circuitBuilder) selectOrdinaryPath(chooseLastHop lastHopChooser) (*pathselect.FirstHop, []*directory.Relay, error) {
 	consensus := cb.currentConsensus() // One snapshot, as it may be replaced at any time
 	guard, err := cb.guards.Select(consensus, nil)
 	if err != nil {
-		return nil, fmt.Errorf("select guard: %w", err)
+		return nil, nil, fmt.Errorf("select guard: %w", err)
 	}
-	lastHop, err := chooseLastHop(consensus, guard)
+	lastHop, err := chooseLastHop(consensus, guard.Relay)
 	if err != nil {
-		return nil, fmt.Errorf("select last hop: %w", err)
+		return nil, nil, fmt.Errorf("select last hop: %w", err)
 	}
-	middle, err := pathselect.SelectMiddle(consensus, guard, lastHop)
+	middle, err := pathselect.SelectMiddle(consensus, guard.Relay, lastHop)
 	if err != nil {
-		return nil, fmt.Errorf("select middle: %w", err)
+		return nil, nil, fmt.Errorf("select middle: %w", err)
 	}
-	return []*directory.Relay{guard, middle, lastHop}, nil
+	return guard, []*directory.Relay{middle, lastHop}, nil
 }
 
 // multiHandler fans out slog records to multiple handlers.

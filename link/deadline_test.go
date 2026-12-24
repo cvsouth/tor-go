@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cvsouth/tor-go/cell"
@@ -108,6 +109,23 @@ func TestRelayThatStopsReadingKillsLink(t *testing.T) {
 	t.Run("cells in the queue", func(t *testing.T) { testStalledRelay(t, 40) })
 }
 
+// An upload goes on after the network was away for a few minutes, like an open stream on
+// which nothing is waiting to be sent.
+func TestWriteSurvivesOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, relay := net.Pipe()
+		defer func() { _ = relay.Close() }()
+		go func() {
+			time.Sleep(4 * time.Minute)
+			_, _ = relay.Read(make([]byte, 1000))
+		}()
+		conn := &deadlineConn{Conn: client, timeout: writeTimeout}
+		if _, err := conn.Write(make([]byte, 1000)); err != nil {
+			t.Errorf("Write: %v", err)
+		}
+	})
+}
+
 // testStalledRelay uses a relay that sends the given number of cells and then
 // neither reads nor writes.
 func testStalledRelay(t *testing.T, cells int) {
@@ -161,6 +179,43 @@ func testStalledRelay(t *testing.T, cells int) {
 	}
 	if _, err := l.RegisterCircuit(circID + 1); err == nil {
 		t.Fatal("link still accepts circuits after a write timed out")
+	}
+}
+
+// TestFailedWriteEndsLink verifies that a link takes no more circuits as soon as a write
+// on it has failed. Its read loop may notice later, and a request that looks for another
+// circuit in the meantime must not get one on the same link.
+func TestFailedWriteEndsLink(t *testing.T) {
+	l := dialFakeRelay(t, func(c *tls.Conn, _ *cell.Reader) {
+		_ = c.NetConn().(*net.TCPConn).SetLinger(0) // so that closing it sends a reset
+	})
+	// The read loop does not run, so only the write can notice.
+	for start := time.Now(); l.Writer.WriteCell(cell.NewFixedCell(0x80000001, cell.CmdRelay)) == nil; {
+		if time.Since(start) > 10*time.Second {
+			t.Fatal("no write failed after the relay had reset the connection")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-l.LinkDone():
+	default:
+		t.Error("link still counts as open after a write failed")
+	}
+	if !l.lost.Load() {
+		t.Error("link does not count as lost, though the reset need not have come from the relay")
+	}
+}
+
+// TestClosedLinkIsNotLost verifies that a write which fails because this end has closed
+// the link does not make it count as lost: the relay is told.
+func TestClosedLinkIsNotLost(t *testing.T) {
+	l := dialFakeRelay(t, func(*tls.Conn, *cell.Reader) { <-t.Context().Done() })
+	_ = l.Close()
+	if _, err := l.conn.NetConn().Write([]byte("x")); err == nil {
+		t.Fatal("write on a closed link worked")
+	}
+	if l.lost.Load() {
+		t.Error("link counts as lost")
 	}
 }
 

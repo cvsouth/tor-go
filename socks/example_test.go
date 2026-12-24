@@ -149,11 +149,11 @@ func (b *circuitBuilder) Build() (*circuit.Circuit, io.Closer, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	exit, err := pathselect.SelectExit(b.consensus, guard)
+	exit, err := pathselect.SelectExit(b.consensus, guard.Relay)
 	if err != nil {
 		return nil, nil, err
 	}
-	middle, err := pathselect.SelectMiddle(b.consensus, guard, exit)
+	middle, err := pathselect.SelectMiddle(b.consensus, guard.Relay, exit)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -181,10 +181,10 @@ func (b *circuitBuilder) Build() (*circuit.Circuit, io.Closer, error) {
 }
 
 // connect creates a circuit to the guard, and reports it if the guard fails.
-func (b *circuitBuilder) connect(guard *directory.Relay) (*circuit.Circuit, *link.Share, error) {
+func (b *circuitBuilder) connect(guard *pathselect.FirstHop) (*circuit.Circuit, *link.Share, error) {
 	began := time.Now()
 	share, err := b.links.Get(link.Relay{
-		Addr:      fmt.Sprintf("%s:%d", guard.Address, guard.ORPort),
+		Addr:      guard.Addr.String(),
 		Identity:  guard.Identity,
 		Ed25519ID: guard.Ed25519ID,
 	}, nil)
@@ -192,7 +192,7 @@ func (b *circuitBuilder) connect(guard *directory.Relay) (*circuit.Circuit, *lin
 		b.guards.Failed(guard.Identity, began)
 		return nil, nil, err
 	}
-	circ, err := circuit.Create(share.Link, relayInfo(guard), nil)
+	circ, err := circuit.Create(share.Link, relayInfo(guard.Relay), nil)
 	if err != nil {
 		if share.CreateFailed() {
 			b.guards.Failed(guard.Identity, began)
