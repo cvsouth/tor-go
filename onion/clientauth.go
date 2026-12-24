@@ -53,15 +53,20 @@ func decryptSecondLayer(outer *DescriptorOuter, firstLayer string, blindedKey, s
 	text, err := decrypt(nil)
 	if errors.Is(err, errDescriptorMAC) {
 		// The service has signed this layer, so the cookie must be missing.
+		//
+		// After other errors than the two below, the client asks more HSDirs, which the
+		// service may see. So no other error must depend on whether there is a key: as in C
+		// Tor, the lines for clients are parsed before, and descriptorCookie has no errors.
+		var ephemeral *ecdh.PublicKey
+		var clients []authClient
+		if ephemeral, clients, err = parseAuthClients(firstLayer); err != nil {
+			return nil, fmt.Errorf("parse first layer: %w", err)
+		}
 		key := clientKey()
 		if key == nil {
 			return nil, ErrNeedsClientKey
 		}
-		var cookie []byte
-		if cookie, err = descriptorCookie(firstLayer, key, subcred); err != nil {
-			return nil, fmt.Errorf("parse first layer: %w", err)
-		}
-		if text, err = decrypt(cookie); errors.Is(err, errDescriptorMAC) {
+		if text, err = decrypt(descriptorCookie(ephemeral, clients, key, subcred)); errors.Is(err, errDescriptorMAC) {
 			return nil, ErrWrongClientKey
 		}
 	}
@@ -71,16 +76,12 @@ func decryptSecondLayer(outer *DescriptorOuter, firstLayer string, blindedKey, s
 	return text, nil
 }
 
-// descriptorCookie returns the descriptor cookie from the first layer of a descriptor, or
-// nil if it has none for the client with this key.
-func descriptorCookie(firstLayer string, key *ecdh.PrivateKey, subcred [32]byte) ([]byte, error) {
-	ephemeral, clients, err := parseAuthClients(firstLayer)
-	if err != nil {
-		return nil, err
-	}
+// descriptorCookie returns the descriptor cookie from what parseAuthClients returned, or
+// nil if there is none for the client with this key.
+func descriptorCookie(ephemeral *ecdh.PublicKey, clients []authClient, key *ecdh.PrivateKey, subcred [32]byte) []byte {
 	id, cookieKey, err := cookieKeys(key, ephemeral, subcred)
 	if err != nil {
-		return nil, err
+		return nil // This ephemeral key gives every client the same secret, so it is for none
 	}
 	for _, c := range clients {
 		if subtle.ConstantTimeCompare(c.id, id) != 1 {
@@ -88,13 +89,13 @@ func descriptorCookie(firstLayer string, key *ecdh.PrivateKey, subcred [32]byte)
 		}
 		block, err := aes.NewCipher(cookieKey)
 		if err != nil {
-			return nil, err
+			return nil
 		}
 		cookie := make([]byte, cookieLen)
 		cipher.NewCTR(block, c.iv).XORKeyStream(cookie, c.encryptedCookie)
-		return cookie, nil
+		return cookie
 	}
-	return nil, nil
+	return nil
 }
 
 // cookieKeys derives what identifies a client in a descriptor, and the key that the

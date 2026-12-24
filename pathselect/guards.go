@@ -1,6 +1,7 @@
 package pathselect
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/big"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -64,8 +66,9 @@ var ErrNoGuard = errors.New("no entry guard to try yet")
 //
 // The zero value is ready for use and keeps its guards in memory only.
 type Guards struct {
-	Dir    string       // Directory for the state file; empty for none
-	Logger *slog.Logger // slog.Default() if nil
+	Dir    string        // Directory for the state file; empty for none
+	Logger *slog.Logger  // slog.Default() if nil
+	Routes func() Routes // Returns the present ones; always IPv4 only if nil
 
 	mu        sync.Mutex
 	loaded    bool
@@ -73,6 +76,8 @@ type Guards struct {
 	warnings  warnlimit.Limit      // about saving
 	sample    []*guard             // In order of preference: used guards first, then as sampled
 	consensus *directory.Consensus // The latest one that Select was given
+	routes    Routes               // The latest ones; see updateRoutes
+	version   ipVersion            // Of the last connection that the client used
 }
 
 // guard is a sampled guard. The exported fields are kept in the state file. Their
@@ -84,14 +89,19 @@ type guard struct {
 	UsedOn        time.Time `json:"used_on,omitzero"`        // First used; zero if never
 	UnlistedSince time.Time `json:"unlisted_since,omitzero"` // Zero if listed
 
-	relay        *directory.Relay // In the current consensus; nil if not listed as a guard
-	workedAt     time.Time        // Last success; zero if it failed since
-	failingSince time.Time        // First failure since it last worked; zero if none
-	failedAt     time.Time        // Last failure
-	retryDelay   time.Duration    // Wait after failedAt
-	networkWasUp bool             // Whether the last failure was its own; see latestSuccess
-	silentAt     time.Time        // When a link to it last went silent, by the wall clock
-	silentDelay  time.Duration    // retryDelay if that was a failure; Succeeded does not reset it
+	relay    *directory.Relay // In the current consensus; nil if not listed as a guard
+	contacts [2]contact       // Over IPv4 and over IPv6
+}
+
+// contact is what happened when the client connected to a guard over one version of IP.
+type contact struct {
+	workedAt     time.Time     // Last success; zero if it failed since
+	failingSince time.Time     // First failure since it last worked; zero if none
+	failedAt     time.Time     // Last failure
+	retryDelay   time.Duration // Wait after failedAt
+	networkWasUp [2]bool       // At the last failure, over IPv4 and over IPv6; see latestSuccess
+	silentAt     time.Time     // When a link to it last went silent, by the wall clock
+	silentDelay  time.Duration // retryDelay if that was a failure; Succeeded does not reset it
 }
 
 // relayID is an RSA identity, written in hex.
@@ -121,42 +131,38 @@ func (s *Guards) Select(consensus *directory.Consensus, lastHop *directory.Relay
 		return nil, err
 	}
 
+	s.updateRoutes()
 	candidates := s.candidates(lastHop, now)
-	lastWorked := latestSuccess(candidates)
-	var selected *guard
-	for _, g := range candidates {
-		if !s.due(g, lastWorked, now) {
-			continue
-		}
-		if !lastWorked.IsZero() {
-			selected = g
-			break
-		}
-		// Take turns while nothing works. Always starting with the first guard would
-		// leave no time for the others if connecting to it takes long to fail.
-		if selected == nil || g.failedAt.Before(selected.failedAt) {
-			selected = g
-		}
-	}
-	if selected == nil {
+	worked, failed := latestSuccess(candidates), latestFailure(candidates)
+	candidates = slices.DeleteFunc(candidates, func(g way) bool { return !s.due(g, worked, failed, now) })
+	if len(candidates) == 0 {
 		return nil, ErrNoGuard
 	}
+	selected := candidates[0]
+	if worked == ([2]time.Time{}) {
+		// Take turns while nothing works, also between IPv4 and IPv6. Always starting with the
+		// first guard would leave no time for the others if connecting to it takes long to fail.
+		selected = slices.MinFunc(candidates, func(a, b way) int {
+			return cmp.Or(failed[a.version].Compare(failed[b.version]), a.failedAt.Compare(b.failedAt))
+		})
+	}
 	relay := *selected.relay
-	return firstHop(&relay), nil
+	return &FirstHop{Relay: &relay, Addr: address(&relay, selected.version)}, nil
 }
 
 // candidates returns the guards that suit a circuit to lastHop and that the client
 // may contact now, in order of preference.
-func (s *Guards) candidates(lastHop *directory.Relay, now time.Time) []*guard {
-	var candidates []*guard
+func (s *Guards) candidates(lastHop *directory.Relay, now time.Time) []way {
+	var candidates []way
 	var lastFailing time.Time // When the last of the guards ahead began to fail
 	newGuards := true
 	delay := newGuardDelay
-	for _, g := range s.sample {
-		if g.relay == nil {
+	for _, sampled := range s.sample {
+		g, ok := s.usual(sampled)
+		if !ok {
 			continue
 		}
-		known := s.known(g)
+		known := s.known(sampled)
 		if !g.relay.HasNtorKey {
 			// Its microdescriptor is missing. If the client knows the guard, that is
 			// no reason to turn to a new one.
@@ -179,17 +185,17 @@ func (s *Guards) candidates(lastHop *directory.Relay, now time.Time) []*guard {
 			lastFailing = g.failingSince
 		}
 	}
-	return candidates
+	return s.addOthers(candidates, now)
 }
 
 // Failed reports that a connection to the guard could not be made, or that it did
 // not create a circuit. The attempt began at the given time: attempts at the same
 // time fail for the same reason, so only the first of these failures counts.
-func (s *Guards) Failed(identity [20]byte, began time.Time) {
+func (s *Guards) Failed(hop *FirstHop, began time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g := s.find(identity)
-	if g == nil || !began.After(g.failedAt) { // They can be equal, as some clocks tick coarsely
+	g, ok := s.find(hop.Identity, hop.Addr)
+	if !ok || !began.After(g.failedAt) { // They can be equal, as some clocks tick coarsely
 		return
 	}
 	now := time.Now()
@@ -202,16 +208,17 @@ func (s *Guards) Failed(identity [20]byte, began time.Time) {
 	s.fail(g, now, waited)
 }
 
-// Silent reports that a link to the guard, opened at the given time, has gone silent:
+// Silent reports that a link to the guard at addr, opened at the given time, has gone silent:
 // the guard no longer answers, although the connection is open. Once, that says nothing
 // about the guard, as the connection can have died while the computer was suspended. But
 // it is a failure if the next link soon goes silent too, even if the guard created
 // circuits on it. This is meant for link.Links.OnSilent.
-func (s *Guards) Silent(identity [20]byte, opened time.Time) {
+func (s *Guards) Silent(identity [20]byte, addr string, opened time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g := s.find(identity)
-	if g == nil {
+	addrPort, err := netip.ParseAddrPort(addr)
+	g, ok := s.find(identity, addrPort)
+	if err != nil || !ok {
 		return
 	}
 	now := time.Now()
@@ -233,53 +240,58 @@ func (s *Guards) Silent(identity [20]byte, opened time.Time) {
 
 // fail notes a failure of the guard, which the client had left alone for the given time
 // because of earlier ones. Caller must hold s.mu.
-func (s *Guards) fail(g *guard, now time.Time, waited time.Duration) {
+func (s *Guards) fail(g way, now time.Time, waited time.Duration) {
 	g.workedAt = time.Time{}
 	g.failedAt = now
 	if g.failingSince.IsZero() {
 		g.failingSince = now
 	}
-	g.networkWasUp = !latestSuccess(s.candidates(nil, now)).IsZero()
+	worked := latestSuccess(s.candidates(nil, now))
+	g.networkWasUp = [2]bool{!worked[ipv4].IsZero(), !worked[ipv6].IsZero()}
 	// During an outage, failures say nothing about the guard and must not add up.
-	if g.networkWasUp || g.retryDelay == 0 {
-		g.retryDelay = nextDelay(waited, s.known(g))
+	if g.networkWasUp != ([2]bool{}) || g.retryDelay == 0 {
+		g.retryDelay = nextDelay(waited, s.known(g.guard))
 	}
 }
 
 // Succeeded reports that the guard created a circuit. If it returns false, close
 // that circuit and select a guard again: a guard that the client would rather use
 // may only have failed because the network was down.
-func (s *Guards) Succeeded(identity [20]byte) bool {
+func (s *Guards) Succeeded(hop *FirstHop) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g := s.find(identity)
-	if g == nil {
+	g, ok := s.find(hop.Identity, hop.Addr)
+	if !ok {
 		return true
 	}
 	now := time.Now()
 	g.workedAt = now
 	g.forgetFailures()
 
-	retry := false
-	for _, ahead := range s.sample[:slices.Index(s.sample, g)] {
-		if s.known(ahead) && ahead.retryDelay > 0 && !ahead.networkWasUp {
+	i := slices.Index(s.sample, g.guard)
+	known, retry := s.known(g.guard), false
+	for _, ahead := range s.knownWays(s.sample[:i+1]) {
+		if ahead != g && ahead.retryDelay > 0 && !ahead.networkWasUp[g.version] {
 			// One that went silent creates circuits, so trying it at once would show
 			// nothing. It can wait, unless the client would have to use a new guard.
-			if !ahead.failedAt.Equal(ahead.silentAt) || !s.known(g) {
+			if !ahead.failedAt.Equal(ahead.silentAt) || !known {
 				ahead.retryDelay = 0
 			}
 			retry = true
 		}
 	}
-	if retry && !s.known(g) {
+	if retry && !known {
 		return false
+	}
+	if g.version != s.version {
+		s.version = g.version
+		s.logger().Info("entry guards are now reached over " + g.version.String())
 	}
 
 	if g.UsedOn.IsZero() {
 		// Move it behind the guards that were used before it.
 		unused := slices.IndexFunc(s.sample, func(other *guard) bool { return other.UsedOn.IsZero() })
-		i := slices.Index(s.sample, g)
-		s.sample = slices.Insert(slices.Delete(s.sample, i, i+1), unused, g)
+		s.sample = slices.Insert(slices.Delete(s.sample, i, i+1), unused, g.guard)
 		g.UsedOn = randomPast(now, sampledLifetime/10)
 		s.unsaved = true
 		s.save()
@@ -287,22 +299,33 @@ func (s *Guards) Succeeded(identity [20]byte) bool {
 	return true
 }
 
-func (g *guard) forgetFailures() {
-	g.failingSince, g.failedAt, g.retryDelay = time.Time{}, time.Time{}, 0
+func (c *contact) forgetFailures() {
+	c.failingSince, c.failedAt, c.retryDelay = time.Time{}, time.Time{}, 0
 }
 
-func (s *Guards) find(identity [20]byte) *guard {
+// find returns the guard and the version of IP that addr belongs to.
+func (s *Guards) find(identity [20]byte, addr netip.AddrPort) (w way, ok bool) {
 	i := slices.IndexFunc(s.sample, func(g *guard) bool { return g.Identity == identity })
 	if i < 0 {
-		return nil
+		return way{}, false
 	}
-	return s.sample[i]
+	return s.sample[i].over(versionOf(addr)), true
+}
+
+// knownWays returns the ways to reach those of the guards that the client knows.
+func (s *Guards) knownWays(guards []*guard) (ways []way) {
+	for _, g := range guards {
+		if usual, ok := s.usual(g); ok && s.known(g) {
+			ways = append(ways, usual)
+		}
+	}
+	return append(ways, s.others(ways)...)
 }
 
 // known reports whether the client may contact the guard at any time: it has used
-// it before, or it is one of the first listed guards.
+// it before, or it is one of the first guards that are listed and can be reached.
 func (s *Guards) known(g *guard) bool {
-	if g.relay == nil {
+	if _, ok := s.usual(g); !ok {
 		return false
 	}
 	if !g.UsedOn.IsZero() {
@@ -310,7 +333,7 @@ func (s *Guards) known(g *guard) bool {
 	}
 	primary := 0
 	for _, other := range s.sample {
-		if other.relay == nil {
+		if _, ok := s.usual(other); !ok {
 			continue
 		}
 		if primary++; primary > primaryGuards {
@@ -323,36 +346,49 @@ func (s *Guards) known(g *guard) bool {
 	return false
 }
 
-// latestSuccess returns when one of the candidates last worked and has not failed since. If
-// there is one, the network counts as up, and the failure of another guard as its own.
-// Otherwise the network may be down. It does not matter how long ago the guard worked, as
-// the client may make few circuits: if the network has gone down, the client turns to
-// that guard next, and it fails too. This is why others than the candidates do not count.
-func latestSuccess(candidates []*guard) time.Time {
-	var last time.Time
+// latestSuccess returns when one of the candidates last worked and has not failed since,
+// over IPv4 and over IPv6. If there is one, the network counts as up, and the failure of
+// another guard as its own. Otherwise the network may be down. It does not matter how long
+// ago the guard worked, as the client may make few circuits: if the network has gone down,
+// the client turns to that guard next, and it fails too. This is why others than the
+// candidates do not count.
+func latestSuccess(candidates []way) (last [2]time.Time) {
 	for _, g := range candidates {
-		if g.workedAt.After(last) {
-			last = g.workedAt
+		if g.workedAt.After(last[g.version]) {
+			last[g.version] = g.workedAt
+		}
+	}
+	return last
+}
+
+// latestFailure returns when one of the candidates last failed, over IPv4 and over IPv6.
+func latestFailure(candidates []way) (last [2]time.Time) {
+	for _, g := range candidates {
+		if g.failedAt.After(last[g.version]) {
+			last[g.version] = g.failedAt
 		}
 	}
 	return last
 }
 
 // due reports whether it is time to try the guard. If the guard did not fail, it is.
-func (s *Guards) due(g *guard, lastWorked, now time.Time) bool {
+func (s *Guards) due(g way, worked, failed [2]time.Time, now time.Time) bool {
 	if g.failedAt.IsZero() {
 		return true
 	}
-	delay := g.retryDelay
-	if !lastWorked.IsZero() {
-		// Failing can take longer than the delay. Use a guard that works before
-		// trying this one again.
-		return now.Sub(g.failedAt) >= delay && !lastWorked.Before(g.failedAt)
+	delay, lastFailed := g.retryDelay, g.failedAt
+	if worked == ([2]time.Time{}) {
+		if s.known(g.guard) {
+			delay = min(delay, outageRetry)
+		}
+		return now.Sub(g.failedAt) >= delay
 	}
-	if s.known(g) {
-		delay = min(delay, outageRetry)
+	if worked[g.version].IsZero() {
+		lastFailed = failed[g.version] // It is the version of IP that fails, so try one guard at a time
 	}
-	return now.Sub(g.failedAt) >= delay
+	// Failing can take longer than the delay. Use a guard that works before
+	// trying this one again.
+	return now.Sub(g.failedAt) >= delay && (!worked[ipv4].Before(lastFailed) || !worked[ipv6].Before(lastFailed))
 }
 
 // nextDelay returns how long to wait for the next retry, using the "decorrelated
@@ -385,9 +421,11 @@ func (s *Guards) update(consensus *directory.Consensus, now time.Time) error {
 	}
 	for _, g := range s.sample {
 		relay := listed[g.Identity]
-		if relay != nil && (g.relay == nil || !sameContact(relay, g.relay)) {
-			// It is back, or has another address or key, so it may well work now.
-			g.forgetFailures()
+		for _, version := range []ipVersion{ipv4, ipv6} {
+			if relay != nil && (g.relay == nil || !sameContact(relay, g.relay, version)) {
+				// It is back, or has another address or key, so it may well work now.
+				g.contacts[version].forgetFailures()
+			}
 		}
 		g.relay = relay
 	}
@@ -403,8 +441,8 @@ func (s *Guards) update(consensus *directory.Consensus, now time.Time) error {
 }
 
 // sameContact reports whether connecting to the relay takes the same address and keys.
-func sameContact(a, b *directory.Relay) bool {
-	return a.Address == b.Address && a.ORPort == b.ORPort && a.Ed25519ID == b.Ed25519ID && a.NtorOnionKey == b.NtorOnionKey
+func sameContact(a, b *directory.Relay, version ipVersion) bool {
+	return address(a, version) == address(b, version) && a.Ed25519ID == b.Ed25519ID && a.NtorOnionKey == b.NtorOnionKey
 }
 
 // canBeGuard reports whether the consensus lists the relay as a guard, and it is
@@ -466,7 +504,7 @@ func (s *Guards) fill(consensus *directory.Consensus, listed map[relayID]*direct
 	var weights []int64
 	for i := range consensus.Relays {
 		r := &consensus.Relays[i]
-		if canBeGuard(r) && s.find(r.Identity) == nil {
+		if canBeGuard(r) && !slices.ContainsFunc(s.sample, func(g *guard) bool { return g.Identity == r.Identity }) {
 			candidates = append(candidates, r)
 			weights = append(weights, guardWeight(consensus, r))
 		}

@@ -100,7 +100,7 @@ func testConsensus() *directory.Consensus {
 func testRelay(id byte, bandwidth int64, flags directory.RelayFlags) directory.Relay {
 	flags.Fast, flags.Running, flags.Valid = true, true, true
 	return directory.Relay{
-		Address: fmt.Sprintf("10.%d.0.1", id), Identity: [20]byte{id}, Bandwidth: bandwidth, Flags: flags,
+		Address: fmt.Sprintf("10.%d.0.1", id), ORPort: 9001, Identity: [20]byte{id}, Bandwidth: bandwidth, Flags: flags,
 		HasNtorKey: true, HasEd25519: true, Ed25519ID: [32]byte{id},
 	}
 }

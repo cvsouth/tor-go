@@ -1,10 +1,15 @@
 package atomicfile
 
 import (
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -65,6 +70,46 @@ func TestWriteFails(t *testing.T) {
 	}
 	if err := Write(filepath.Join(dir, "missing", "a.json"), []byte("data")); err == nil {
 		t.Error("no error for a directory that does not exist")
+	}
+}
+
+// TestCreate verifies that a file is never replaced, also where there are no hard links.
+func TestCreate(t *testing.T) {
+	noLink := func(oldname, newname string) error {
+		return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: errors.ErrUnsupported}
+	}
+	for name, link := range map[string]func(oldname, newname string) error{"hard links": os.Link, "no hard links": noLink} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "a.key")
+			var created atomic.Int32
+			var wg sync.WaitGroup
+			for i := range 8 {
+				wg.Go(func() {
+					data := fmt.Sprint("from ", i)
+					switch err := create(path, []byte(data), link); {
+					case err == nil:
+						created.Add(1)
+						check(t, path, data)
+					case !errors.Is(err, fs.ErrExist):
+						t.Error(err)
+					}
+				})
+			}
+			wg.Wait()
+			if n := created.Load(); n != 1 {
+				t.Errorf("%d of 8 calls succeeded, want 1", n)
+			}
+			if got := names(t, dir); !slices.Equal(got, []string{"a.key"}) {
+				t.Errorf("the directory has %q", got)
+			}
+			if info, err := os.Stat(path); runtime.GOOS != "windows" && (err != nil || info.Mode().Perm() != 0600) {
+				t.Errorf("the new file: %v, %v; want mode 600", info, err)
+			}
+			if err := create(filepath.Join(dir, "missing", "a.key"), nil, link); err == nil || errors.Is(err, fs.ErrExist) {
+				t.Errorf("the error for a directory that does not exist is %v", err)
+			}
+		})
 	}
 }
 
