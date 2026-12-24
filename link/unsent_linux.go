@@ -22,6 +22,9 @@ func limitUnsent(_, _ string, c syscall.RawConn) error {
 	})
 }
 
+// beforeSend is only set in programs that are built with the race detector.
+var beforeSend func(fd int)
+
 // writeWithin writes p like conn.Write, but keeps to the limit. The system only looks at
 // it when it begins a new packet, and it would add up to 64 kB to the last one that is
 // waiting. MSG_EOR has each write end its packet.
@@ -37,6 +40,9 @@ func writeWithin(conn net.Conn, p []byte) (int, error) {
 	written := 0
 	var failed error
 	err = raw.Write(func(fd uintptr) bool {
+		if beforeSend != nil {
+			beforeSend(int(fd))
+		}
 		for written < len(p) {
 			var n int
 			n, failed = syscall.SendmsgN(int(fd), p[written:], nil, nil, syscall.MSG_EOR|syscall.MSG_NOSIGNAL)
