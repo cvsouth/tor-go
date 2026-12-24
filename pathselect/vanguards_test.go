@@ -346,3 +346,24 @@ func TestVanguardsConcurrentUse(t *testing.T) {
 		t.Errorf("second layer has %d relays, want %d", n, secondLayerSize)
 	}
 }
+
+// TestVanguardsPreferFast checks that a relay is used less only while a circuit takes long
+// to be extended to it.
+func TestVanguardsPreferFast(t *testing.T) {
+	var v Vanguards
+	c := vanguardNet(30)
+	all := secondHops(t, &v, c)
+	for id := range all {
+		relay := [20]byte{id}
+		v.Slow(relay, 1)
+		v.Slow(relay, 1)
+		v.Slow(relay, -1)
+		if hops := secondHops(t, &v, c); hops[id] || len(hops) != len(all)-1 {
+			t.Errorf("client uses %v while %d is slow, want the others of %v", hops, id, all)
+		}
+		v.Slow(relay, -1)
+		if hops := secondHops(t, &v, c); len(hops) != len(all) {
+			t.Errorf("client uses %v after %d was slow, want all of %v", hops, id, all)
+		}
+	}
+}

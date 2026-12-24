@@ -14,6 +14,7 @@ import (
 	"hash"
 	"io"
 	"log/slog"
+	mathrand "math/rand/v2"
 	"net"
 	"slices"
 	"strconv"
@@ -100,7 +101,7 @@ type Circuit struct {
 	ID             uint32
 	Link           *link.Link
 	Hops           []*Hop
-	RelayEarlySent int // tracks RELAY_EARLY cells sent (max 8)
+	RelayEarlySent int // counts RELAY_EARLY cells up to MaxRelayEarly; begins at 0 or 1
 
 	// ExtendByEd25519ID makes Extend name the next relay by its Ed25519 identity too, if
 	// that is known, so that the relay before it checks both identities. Set it to what
@@ -256,6 +257,7 @@ func create(
 		ID:               circID,
 		Link:             l,
 		Hops:             []*Hop{hop},
+		RelayEarlySent:   mathrand.IntN(2), // C Tor too sends 8 or 7 on a circuit
 		streams:          make(map[uint16]*StreamReceiver),
 		done:             make(chan struct{}),
 		circWindow:       initCircWindow,
@@ -378,6 +380,10 @@ var (
 	errDestroyedByRelay = errors.New("circuit destroyed by relay")
 )
 
+// ErrNoAnswer is in the errors of Extend if nothing came back on the circuit. This need not
+// be the relay's fault: the link to the guard may have failed.
+var ErrNoAnswer = errors.New("no cell received")
+
 // receiveSetupRelay reads one relay cell while the circuit is being set up. Every
 // message that setup waits for (EXTENDED2, RENDEZVOUS_ESTABLISHED, INTRODUCE_ACK,
 // RENDEZVOUS2) is sent by the hop that is the last one at that moment, so a cell
@@ -417,7 +423,7 @@ func (c *Circuit) receiveRelayBefore(deadline time.Time) (hopIdx int, relayCmd u
 	for {
 		incoming, rerr := readCellBefore(reader, deadline)
 		if rerr != nil {
-			return 0, 0, 0, nil, nil, fmt.Errorf("read cell: %w", rerr)
+			return 0, 0, 0, nil, nil, fmt.Errorf("%w: %w", ErrNoAnswer, rerr)
 		}
 
 		cmd := incoming.Command()

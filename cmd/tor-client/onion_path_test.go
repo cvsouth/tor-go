@@ -19,6 +19,7 @@ import (
 
 // pathLog records which relays circuits are extended to.
 type pathLog struct {
+	guard *loopbackRelay
 	mu    sync.Mutex
 	paths map[uint32][][20]byte // By circuit ID, without the guard
 	// answer, if set, returns whether a circuit can be extended along the path.
@@ -51,7 +52,7 @@ func (l *pathLog) take() (paths [][][20]byte) {
 // as middle relays.
 func onionNet(t *testing.T) (*circuitBuilder, *pathLog) {
 	relay := newLoopbackRelay(t)
-	log := &pathLog{paths: make(map[uint32][][20]byte)}
+	log := &pathLog{guard: relay, paths: make(map[uint32][][20]byte)}
 	relay.onExtend = log.onExtend
 	cb := relay.circuitBuilder()
 	consensus := *cb.consensus

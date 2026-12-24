@@ -2,7 +2,10 @@ package onion
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ecdh"
+	"crypto/sha3"
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
@@ -10,6 +13,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -55,13 +60,17 @@ func TestDescriptorCookie(t *testing.T) {
 		"no ephemeral key":       {lines{clientLine}, malformed},
 		"empty ephemeral key":    {lines{"desc-auth-ephemeral-key", clientLine}, malformed},
 		"short ephemeral key":    {lines{"desc-auth-ephemeral-key AAAA", clientLine}, malformed},
-		"zero ephemeral key":     {lines{"desc-auth-ephemeral-key " + strings.Repeat("A", 43), clientLine}, malformed},
+		"zero ephemeral key":     {lines{"desc-auth-ephemeral-key " + strings.Repeat("A", 43), clientLine}, none},
 		"two ephemeral keys":     {lines{keyLine, keyLine, clientLine}, malformed},
 		"client without cookie":  {lines{keyLine, clientLine, "auth-client AAAAAAAAAAA AAAAAAAAAAAAAAAAAAAAAA"}, malformed},
 		"client with a short id": {lines{keyLine, clientLine, strings.Replace(clientLine, " ", " AAAA ", 1)}, malformed},
 		"client not in base64":   {lines{keyLine, clientLine, strings.Replace(clientLine, "AQ", "!!", 1)}, malformed},
 	} {
-		got, err := descriptorCookie(strings.Join(tc.lines, "\n")+"\n\x00\x00", key, subcred)
+		ephemeral, clients, err := parseAuthClients(strings.Join(tc.lines, "\n") + "\n\x00\x00")
+		var got []byte
+		if err == nil {
+			got = descriptorCookie(ephemeral, clients, key, subcred)
+		}
 		if (err != nil) != (tc.want == malformed) || err == nil && hex.EncodeToString(got) != tc.want {
 			t.Errorf("%s: got %x, %v; want %s", name, got, err, tc.want)
 		}
@@ -108,6 +117,13 @@ func TestAuthorizedDescriptorGenuine(t *testing.T) {
 	}
 }
 
+// withLines returns the service's descriptor with these lines about clients in it.
+func (s *simService) withLines(t testing.TB, lines string, cookie ...byte) string {
+	t.Helper()
+	middle := lines + "encrypted\n" + s.encryptLayer(t, s.introText(), "hsdir-encrypted-data", cookie...)
+	return s.signDescriptor(s.outerLayer(t, s.signingCert(), middle))
+}
+
 // checkFails checks that a connection fails with an error that wraps want.
 func (c *clientTest) checkFails(isolation string, want error) {
 	c.Helper()
@@ -126,9 +142,9 @@ func TestClientKey(t *testing.T) {
 		c.svc.clients = []*ecdh.PublicKey{simClientKey(t).PublicKey(), alice.PublicKey()}
 		var key *ecdh.PrivateKey
 
-		// As with C Tor, one HSDir is asked and nothing else happens.
+		// Two HSDirs are asked, and nothing else happens.
 		c.checkFails("", ErrNeedsClientKey)
-		c.checkNetwork(0, 1)
+		c.checkNetwork(0, 2)
 		c.ClientKey = func(service [32]byte) *ecdh.PrivateKey {
 			if want, _ := DecodeOnion(c.svc.addr); service != want {
 				t.Errorf("asked for the key for %x, want %x", service, want)
@@ -138,7 +154,7 @@ func TestClientKey(t *testing.T) {
 		c.checkFails("", ErrNeedsClientKey)
 		key = bob
 		c.checkFails("", ErrWrongClientKey)
-		c.checkNetwork(0, 3)
+		c.checkNetwork(0, 6)
 		c.checkOpen(0)
 
 		// The next connection uses a key that was not there before. It is for all tokens,
@@ -148,7 +164,7 @@ func TestClientKey(t *testing.T) {
 			conn := c.connect(isolation)
 			c.checkWorks(conn, "hello")
 			_ = conn.Close()
-			c.checkNetwork(1+i, 4+i)
+			c.checkNetwork(1+i, 7+i)
 		}
 	})
 }
@@ -164,10 +180,7 @@ func TestClientKeyNotNeeded(t *testing.T) {
 		}
 		c.svc.clients = []*ecdh.PublicKey{key.PublicKey()}
 		lines, _ := c.svc.authLines(t)
-		c.network.hsdir = func(int) string {
-			middle := lines + "encrypted\n" + c.svc.encryptLayer(t, c.svc.introText(), "hsdir-encrypted-data")
-			return c.svc.signDescriptor(c.svc.outerLayer(t, c.svc.signingCert(), middle))
-		}
+		c.network.hsdir = func(int) string { return c.svc.withLines(t, lines) }
 		conn := c.connect("")
 		c.checkWorks(conn, "hello")
 		_ = conn.Close()
@@ -231,6 +244,134 @@ func TestClientKeyChanges(t *testing.T) {
 	})
 }
 
+// TestClientKeyHSDirsDiffer has HSDirs that disagree about whether the service lets the
+// client in. That happens when one of them has missed the last descriptor, or keeps an old one
+// on purpose. The service of Arti also gives each of them its own revision.
+func TestClientKeyHSDirsDiffer(t *testing.T) {
+	const none, broken = "", "broken"
+	for name, tc := range map[string]struct {
+		// hsdirs has the revisions, in the order in which the client asks for them. With a
+		// plus, the descriptor lets the client in. The other HSDirs have none.
+		hsdirs []string
+		works  bool
+		asked  int
+	}{
+		"first has an old one":             {[]string{"5", "6+"}, true, 2},
+		"changed twice in a second":        {[]string{"5", "5+"}, true, 2},
+		"others have none":                 {[]string{none, "5", none, broken, "6+"}, true, 5},
+		"not let in":                       {[]string{"5", "5", "6+"}, false, 2},
+		"not let in, second is newer":      {[]string{"5", "6", "7+"}, false, 2},
+		"not let in, second is older":      {[]string{"5", "4", "6+"}, false, 2},
+		"no longer let in":                 {[]string{"6", "5+", "7+"}, false, 2},
+		"not let in, only one HSDir knows": {[]string{"5"}, false, 6},
+	} {
+		t.Run(name, func(t *testing.T) {
+			testClient(t, 3, func(c *clientTest) {
+				key := simClientKey(c.T)
+				c.ClientKey = func([32]byte) *ecdh.PrivateKey { return key }
+				c.network.hsdir = func(n int) string {
+					if n > len(tc.hsdirs) {
+						return none
+					}
+					revision, letIn := strings.CutSuffix(tc.hsdirs[n-1], "+")
+					var err error
+					if c.svc.revision, err = strconv.ParseUint(revision, 10, 64); err != nil {
+						return revision // none or broken
+					}
+					c.svc.clients = []*ecdh.PublicKey{simClientKey(c.T).PublicKey()}
+					if letIn {
+						c.svc.clients = append(c.svc.clients, key.PublicKey())
+					}
+					return c.svc.descriptor(c.T)
+				}
+				if tc.works {
+					conn := c.connect("")
+					c.checkWorks(conn, "hello")
+					_ = conn.Close()
+					c.checkNetwork(1, tc.asked)
+				} else {
+					c.checkFails("", ErrWrongClientKey)
+					c.checkNetwork(0, tc.asked)
+				}
+				for _, relay := range c.consensus.Relays {
+					if n := c.network.builtTo(relay.Address); n > 1 {
+						t.Errorf("the client asked an HSDir %d times", n)
+					}
+				}
+			})
+		})
+	}
+}
+
+// TestClientKeyIsNotVisible has a service that tries to find out whether a client has a key
+// that the service does not know. The client has to do the same with and without one.
+func TestClientKeyIsNotVisible(t *testing.T) {
+	type descriptor struct {
+		svc    *simService
+		n      int    // The nth HSDir that is asked has it
+		lines  string // about clients
+		cookie []byte
+	}
+	malformed := func(d descriptor) string { return strings.Replace(d.lines, "auth-client ", "auth-client A", 1) }
+	// The secret that a client shares with one of these ephemeral keys is always 0.
+	zero, one := strings.Repeat("A", 43), "AQ"+strings.Repeat("A", 41)
+	ephemeralKey := regexp.MustCompile("(desc-auth-ephemeral-key) .*")
+	withKey := func(d descriptor, key string) string { return ephemeralKey.ReplaceAllString(d.lines, "$1 "+key) }
+
+	for name, tc := range map[string]struct {
+		lines func(d descriptor) string // instead of d.lines
+		asked int                       // HSDirs. After all 6, the error is about the descriptor.
+	}{
+		"others are let in": {func(d descriptor) string { return d.lines }, 2},
+		"nobody is":         {func(d descriptor) string { return d.lines[:strings.Index(d.lines, "auth-client")] }, 2},
+		"malformed line":    {malformed, 6},
+		"no ephemeral key":  {func(d descriptor) string { return withKey(d, "") }, 6},
+		"ephemeral key 0":   {func(d descriptor) string { return withKey(d, zero) }, 2},
+		"ephemeral key 1":   {func(d descriptor) string { return withKey(d, one) }, 2},
+		"line for all keys": {func(d descriptor) string {
+			keys := sha3.SumSHAKE256(append(d.svc.subcred[:], make([]byte, 32)...), clientIDLen+cookieKeyLen)
+			block, err := aes.NewCipher(keys[clientIDLen:])
+			if err != nil {
+				t.Error(err)
+			}
+			encrypted := make([]byte, cookieLen)
+			cipher.NewCTR(block, make([]byte, aes.BlockSize)).XORKeyStream(encrypted, d.cookie)
+			b64 := base64.RawStdEncoding.EncodeToString
+			return withKey(d, one) + "auth-client " + b64(keys[:clientIDLen]) + " " + zero[:22] + " " + b64(encrypted) + "\n"
+		}, 2},
+		"others at each HSDir": {func(d descriptor) string {
+			d.svc.revision--
+			if d.n%2 == 1 {
+				return malformed(d)
+			}
+			return d.lines
+		}, 4},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var circuits [2]int
+			for i, key := range []*ecdh.PrivateKey{nil, simClientKey(t)} {
+				testClient(t, 3, func(c *clientTest) {
+					c.ClientKey = func([32]byte) *ecdh.PrivateKey { return key }
+					c.svc.clients = []*ecdh.PublicKey{simClientKey(c.T).PublicKey()}
+					c.network.hsdir = func(n int) string {
+						lines, cookie := c.svc.authLines(c.T)
+						return c.svc.withLines(c.T, tc.lines(descriptor{c.svc, n, lines, cookie}), cookie...)
+					}
+					_, err := c.Connect(c.svc.addr, 80, "")
+					if err == nil || errors.Is(err, []error{ErrNeedsClientKey, ErrWrongClientKey}[i]) != (tc.asked < 6) {
+						t.Errorf("with key %v: %v", key != nil, err)
+					}
+					c.checkNetwork(0, tc.asked)
+					circuits[i] = len(c.network.built)
+				})
+			}
+			if circuits[0] != circuits[1] {
+				t.Errorf("%d circuits without a key, and %d with one", circuits[0], circuits[1])
+			}
+		})
+	}
+}
+
 // TestClientKeyIsNotLogged checks that the log and the errors name neither the service nor
 // the key.
 func TestClientKeyIsNotLogged(t *testing.T) {
@@ -252,8 +393,7 @@ func TestClientKeyIsNotLogged(t *testing.T) {
 		connect(wrong)
 		c.network.hsdir = func(int) string { // Malformed only for clients that need a key
 			lines, cookie := c.svc.authLines(t)
-			middle := strings.ReplaceAll(lines, "auth-client ", "auth-client A") + "encrypted\n" + c.svc.encryptLayer(t, c.svc.introText(), "hsdir-encrypted-data", cookie...)
-			return c.svc.signDescriptor(c.svc.outerLayer(t, c.svc.signingCert(), middle))
+			return c.svc.withLines(t, strings.ReplaceAll(lines, "auth-client ", "auth-client A"), cookie...)
 		}
 		connect(right)
 		c.network.hsdir = nil

@@ -344,3 +344,59 @@ func TestAnswerDueOnQuietLink(t *testing.T) {
 		}
 	})
 }
+
+// TestHadTime checks that a relay only counts as having had time to answer if it answers a
+// test before that time and one after it.
+func TestHadTime(t *testing.T) {
+	for _, end := range []string{"second test is answered", "link ends", "not needed any more"} {
+		t.Run(end, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := newLinkNet(t)
+				l, cells := n.get(testRelay).Link, n.serve(false)
+				done, result := make(chan struct{}), make(chan bool, 1)
+				go func() { result <- l.HadTime(done) }()
+				var last cell.Cell
+				checkTests := func(want int, when string) {
+					t.Helper()
+					synctest.Wait()
+					got := 0
+					for len(cells) > 0 {
+						if c := <-cells; c.Command() == cell.CmdCreateFast {
+							last = c
+							got++
+						}
+					}
+					if got != want || len(result) != 0 {
+						t.Errorf("%s: relay got %d more tests, want %d; HadTime has returned: %v", when, got, want, len(result) != 0)
+					}
+				}
+				answer := func() { _, _ = n.relays[0].Write(cell.NewFixedCell(last.CircID(), cell.CmdCreatedFast)) }
+
+				checkTests(1, "at the start")
+				time.Sleep(20 * time.Second) // Something holds up the test and what was sent before it
+				checkTests(0, "before the answer")
+				answer()
+				time.Sleep(10*time.Second - time.Millisecond)
+				checkTests(0, "just before the relay had 10 seconds")
+				if end == "not needed any more" {
+					close(done)
+					time.Sleep(time.Millisecond)
+				} else {
+					time.Sleep(time.Millisecond)
+					checkTests(1, "after 10 seconds")
+				}
+				if end == "second test is answered" {
+					answer()
+				}
+				synctest.Wait()
+				if want := end != "link ends"; (len(result) != 0) != want {
+					t.Errorf("HadTime has returned: %v, want %v", !want, want)
+				}
+				_ = l.Close()
+				if got, want := <-result, end == "second test is answered"; got != want {
+					t.Errorf("HadTime returned %v, want %v", got, want)
+				}
+			})
+		})
+	}
+}
