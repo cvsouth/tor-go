@@ -212,7 +212,7 @@ func (l *Link) runReadLoop() {
 		c, err := l.Reader.ReadCell()
 		if err != nil {
 			slog.Debug("link read loop exiting", "addr", l.RelayAddr, "err", err)
-			l.noteReadError(err)
+			l.noteError(err)
 			return
 		}
 		l.heard()
@@ -409,12 +409,12 @@ func handshake(dial func(addr string) (net.Conn, error), addr string, expectedEd
 		padder:               padding,
 	}
 
-	// Clear handshake deadline; from here on each write has its own.
-	tcpConn.onTimeout = func() {
-		l.lost.Store(true)
-		l.destroy()
+	// From here on, only writes have deadlines.
+	tcpConn.onError = func(err error) {
+		l.noteError(err)
+		l.destroy() // before the sender hears of it, who may look for another link at once
 	}
-	_ = tlsConn.SetDeadline(time.Time{})
+	tcpConn.endHandshake()
 	logger.Debug("handshake complete")
 
 	return l, nil
@@ -433,11 +433,13 @@ func randomServerName() string {
 // peer's TLS certificate.
 func dialTLS(dial func(addr string) (net.Conn, error), addr string, logger *slog.Logger) (*tls.Conn, *deadlineConn, [32]byte, error) {
 	logger.Debug("connecting", "addr", addr)
+	began := time.Now()
 	rawConn, err := dial(addr)
 	if err != nil {
 		return nil, nil, [32]byte{}, fmt.Errorf("tcp dial: %w", err)
 	}
 	tcpConn := &deadlineConn{Conn: rawConn, timeout: writeTimeout}
+	tcpConn.startHandshake(time.Since(began))
 
 	tlsConfig := &tls.Config{
 		ServerName: randomServerName(),
@@ -457,8 +459,6 @@ func dialTLS(dial func(addr string) (net.Conn, error), addr string, logger *slog
 	}
 
 	tlsConn := tls.Client(tcpConn, tlsConfig)
-	// Set deadline for entire handshake phase
-	_ = tlsConn.SetDeadline(time.Now().Add(30 * time.Second))
 	if err := tlsConn.Handshake(); err != nil {
 		_ = tcpConn.Close()
 		return nil, nil, [32]byte{}, fmt.Errorf("tls handshake: %w", err)
