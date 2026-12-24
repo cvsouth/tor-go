@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/base64"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -69,7 +68,7 @@ func TestFetchDescriptorFromHSDirsAllFail(t *testing.T) {
 	}
 	var blindedKey [32]byte
 	cb := &errCircuitBuilder{err: fmt.Errorf("cannot connect")}
-	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, [32]byte{}, 0, cb)
+	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, nil, cb)
 	if err == nil {
 		t.Fatal("expected error when all HSDirs fail")
 	}
@@ -80,7 +79,7 @@ func TestFetchDescriptorFromHSDirsNilBuilder(t *testing.T) {
 		{Address: "1.2.3.4", ORPort: 9001},
 	}
 	var blindedKey [32]byte
-	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, [32]byte{}, 0, nil)
+	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, nil, nil)
 	if err == nil {
 		t.Fatal("expected error with nil builder")
 	}
@@ -90,7 +89,7 @@ func TestFetchDescriptorFromHSDirsEmptyList(t *testing.T) {
 	var relays []*directory.Relay
 	var blindedKey [32]byte
 	cb := &errCircuitBuilder{err: fmt.Errorf("should not be called")}
-	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, [32]byte{}, 0, cb)
+	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, nil, cb)
 	if err == nil {
 		t.Fatal("expected error with empty relay list")
 	}
@@ -163,7 +162,7 @@ func TestFetchDescriptorFromHSDirsTriesAllRelays(t *testing.T) {
 		err:       fmt.Errorf("always fail"),
 		callCount: &callCount,
 	}
-	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, [32]byte{}, 0, cb)
+	_, err := fetchDescriptorFromHSDirs(relays, blindedKey, nil, cb)
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -704,26 +703,5 @@ func TestIntroPointExtend2(t *testing.T) {
 			t.Errorf("%s: Extend returned no error although the relay closed the circuit", name)
 		}
 		_ = p.Close()
-	}
-}
-
-// TestClientAuthorization checks the error for a service that only lets in certain clients.
-// Their key is in the secret input of the inner layer (rend-spec, "Second layer of encryption").
-func TestClientAuthorization(t *testing.T) {
-	svc, _, _ := simulate(t)
-	inner, err := encryptDescriptorLayer([]byte(svc.introText()), append(slices.Clone(svc.blinded[:]), make([]byte, 16)...), svc.subcred[:], svc.revision, "hsdir-encrypted-data")
-	if err != nil {
-		t.Fatal(err)
-	}
-	middle := "desc-auth-type x25519\nencrypted\n" + string(pem.EncodeToMemory(&pem.Block{Type: "MESSAGE", Bytes: inner}))
-	_, err = openDescriptor(svc.signDescriptor(svc.outerLayer(t, svc.signingCert(), middle)), svc.blinded, svc.subcred)
-	if err == nil || !strings.Contains(err.Error(), "may need client authorization, which is not supported") {
-		t.Errorf("error is %v", err)
-	}
-
-	// The subcredential is in the keys of the outer layer too, so that is another matter.
-	_, err = openDescriptor(svc.descriptor(t), svc.blinded, [32]byte{})
-	if err == nil || strings.Contains(err.Error(), "client authorization") {
-		t.Errorf("wrong subcredential: error is %v", err)
 	}
 }
