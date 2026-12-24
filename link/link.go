@@ -212,7 +212,7 @@ func (l *Link) runReadLoop() {
 		c, err := l.Reader.ReadCell()
 		if err != nil {
 			slog.Debug("link read loop exiting", "addr", l.RelayAddr, "err", err)
-			l.noteReadError(err)
+			l.noteError(err)
 			return
 		}
 		l.heard()
@@ -410,9 +410,9 @@ func handshake(dial func(addr string) (net.Conn, error), addr string, expectedEd
 	}
 
 	// From here on, only writes have deadlines.
-	tcpConn.onTimeout = func() {
-		l.lost.Store(true)
-		l.destroy()
+	tcpConn.onError = func(err error) {
+		l.noteError(err)
+		l.destroy() // before the sender hears of it, who may look for another link at once
 	}
 	tcpConn.endHandshake()
 	logger.Debug("handshake complete")
