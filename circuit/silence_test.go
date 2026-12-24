@@ -72,6 +72,28 @@ func TestCellsThatNeedAnAnswer(t *testing.T) {
 	}
 }
 
+// TestEndedLinkRefusesStreams checks that a circuit takes no streams once its link has
+// ended, although the circuit itself has not been told yet.
+func TestEndedLinkRefusesStreams(t *testing.T) {
+	pr, pw := io.Pipe()
+	c, _, _ := testDispatchCircuit(0x80000001)
+	c.Link = link.NewTestLink(cell.NewReader(bufio.NewReader(pr)), cell.NewWriter(io.Discard))
+	if !c.AcceptsStreams() {
+		t.Error("circuit takes no streams although its link works")
+	}
+	c.Link.StartReadLoop()
+	_ = pw.Close()
+	<-c.Link.LinkDone()
+	select {
+	case <-c.Done():
+		t.Fatal("the circuit has been told, so this test shows nothing")
+	default:
+	}
+	if c.AcceptsStreams() {
+		t.Error("circuit takes streams although its link has ended")
+	}
+}
+
 // TestSilentLinkRefusesStreams checks that an open stream goes on when the link has
 // gone silent, and that there are no new ones.
 func TestSilentLinkRefusesStreams(t *testing.T) {
