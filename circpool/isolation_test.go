@@ -560,6 +560,43 @@ func TestNamesThatDoNotExistDoNotReplaceCircuitsForEver(t *testing.T) {
 	}
 }
 
+// TestNamesThatDoNotExistBlameNobody checks that such names do not add up at the exits that
+// they are tried on after the one in use, which opens other streams. If they did, a circuit
+// would be given up for nothing, and one whose exit is broken could not be for a while.
+func TestNamesThatDoNotExistBlameNobody(t *testing.T) {
+	for _, isolation := range []string{"", "alice"} {
+		a := testAssigner(t, &mockBuilder{}, PoolConfig{Size: 3})
+		good := Request{Host: "good.com", Port: 443, Isolation: isolation}
+		first := assign(t, a, good)
+		seen := map[*circuit.Circuit]bool{first: true}
+		for i := range 5 * maxUnresolved {
+			req := Request{Host: fmt.Sprintf("missing%d.com", i), Port: 443, Isolation: isolation, Avoid: []*circuit.Circuit{first}}
+			a.Unresolved(req, first, false)
+			for range 2 {
+				circ := assign(t, a, req)
+				a.Unresolved(req, circ, false)
+				req.Avoid, seen[circ] = append(req.Avoid, circ), true
+			}
+			a.Opened(first)
+		}
+		if len(seen) != 3 {
+			t.Errorf("isolation %q: names were tried on %d circuits, want 3", isolation, len(seen))
+		}
+
+		// An exit that is really broken is still noticed, although others work.
+		for i := range maxUnresolved {
+			req := Request{Host: fmt.Sprintf("name%d.com", i), Port: 443, Isolation: isolation, Avoid: []*circuit.Circuit{first}}
+			other := assign(t, a, req)
+			a.Unresolved(req, other, false) // when it was asked before
+			a.Unresolved(req, first, true)
+			a.Opened(other)
+		}
+		if assign(t, a, good) == first {
+			t.Errorf("isolation %q: a circuit whose exit does not work was kept", isolation)
+		}
+	}
+}
+
 // TestExitThatDoesNotAnswerIsGivenUp checks what it takes for that: a host can be dead
 // itself, and a caller may only have waited for a moment.
 func TestExitThatDoesNotAnswerIsGivenUp(t *testing.T) {

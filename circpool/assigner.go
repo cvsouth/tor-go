@@ -380,15 +380,21 @@ func (a *Assigner) mayReplace(req Request) bool {
 	return true
 }
 
-// Opened reports that a stream was opened on circ. So its exit can resolve names,
-// and those that no exit could resolve do not count against it. The stream also
-// counts as use of the circuit if it ends before the next sweep.
+// Opened reports that a stream was opened on circ. So its exit can resolve names, and
+// those that neither it nor another exit could resolve count against nobody. The stream
+// also counts as use of the circuit if it ends before the next sweep.
 func (a *Assigner) Opened(circ *circuit.Circuit) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if u := a.find(circ); u != nil {
 		u.use()
-		maps.DeleteFunc(u.unresolved, func(_ string, resolvable bool) bool { return !resolvable })
+		for host := range u.unresolved {
+			for other := range a.circuits {
+				if !other.unresolved[host] {
+					delete(other.unresolved, host)
+				}
+			}
+		}
 	}
 }
 
