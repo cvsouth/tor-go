@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cvsouth/tor-go/onion"
@@ -272,6 +274,52 @@ func TestOnionAuthKey(t *testing.T) {
 	if keys, problems, err := readOnionKeys(dir); len(keys) != 2 || len(problems) != 0 || err != nil {
 		t.Errorf("the client reads %d keys, %q, %v", len(keys), problems, err)
 	}
+}
+
+// TestOnionAuthKeyAtOnce has several runs that all find no key for the service. The public
+// key that each of them prints must be that of the private key that is kept.
+func TestOnionAuthKeyAtOnce(t *testing.T) {
+	for range 10 {
+		dir := keyDir(t, nil)
+		printed := make([]string, 8)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range printed {
+			wg.Go(func() {
+				<-start
+				printed[i] = authKey(t, dir, service1, 0)
+			})
+		}
+		close(start)
+		wg.Wait()
+		kept := authKey(t, dir, service1, 0)
+		for _, line := range printed {
+			if line != kept {
+				t.Fatalf("a run printed %q, but the key that is kept is %q", line, kept)
+			}
+		}
+	}
+}
+
+// TestOnionAuthKeyWaits has another run that has not yet finished its file, which can happen
+// where there are no hard links.
+func TestOnionAuthKeyWaits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const name = service1 + ".auth_private"
+		dir := keyDir(t, map[string]string{name: ""})
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			writeKeyFile(t, dir, name, keyLine1)
+		}()
+		_, key, err := parseOnionKey(keyLine1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "descriptor:x25519:" + onionKeyEncoding.EncodeToString(key.PublicKey().Bytes()) + "\n"
+		if printed := authKey(t, dir, service1, 0); printed != want {
+			t.Errorf("printed %q, want %q", printed, want)
+		}
+	})
 }
 
 func checkMode(t *testing.T, path string, want os.FileMode) {
