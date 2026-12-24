@@ -244,6 +244,9 @@ type BuiltCircuit struct {
 	Circuit    *circuit.Circuit
 	LinkCloser io.Closer             // Ends this circuit, but not others on the same link
 	LastHop    *descriptor.RelayInfo // Info about the last relay in the circuit
+	// Path has the identities of the relays after the first. The circuit is not extended
+	// to one of these: relays do not extend one to themselves or to the relay before them.
+	Path [][20]byte
 }
 
 // CircuitBuilder abstracts the ability to build a Tor circuit.
@@ -259,6 +262,14 @@ type CircuitBuilder interface {
 	BuildCircuit(target *descriptor.RelayInfo) (*BuiltCircuit, error)
 }
 
+// An Extender is a CircuitBuilder that can extend a circuit to its target later. A Client
+// then has circuits begun before it knows where they are to end.
+type Extender interface {
+	// ExtendCircuit is like BuildCircuit, but uses a circuit that BuildCircuit built
+	// without a target, and closes it if that fails.
+	ExtendCircuit(built *BuiltCircuit, target *descriptor.RelayInfo) (*BuiltCircuit, error)
+}
+
 // ErrNoEntry means that a CircuitBuilder did not get past the first relay, for example
 // because the computer is offline. A Client then builds the circuit again until that
 // works or the time for the connection is up, and does not blame the target.
@@ -267,35 +278,88 @@ var ErrNoEntry = errors.New("cannot enter the Tor network")
 // timedBuilder is a CircuitBuilder that stops at the end of ctx: a build in
 // progress is abandoned and every circuit it has built is closed, which ends
 // whatever is waiting on one. A build to a target is abandoned after targetTimeout.
-// Each build waits for its turn in the queue. It is for one connection, which builds
-// one circuit at a time.
+// Each build waits for its turn in the queue. It is for one connection.
 type timedBuilder struct {
 	ctx       context.Context
 	builder   CircuitBuilder
 	queue     *buildQueue
 	isolation string
+	prepared  chan *BuiltCircuit // The outcomes of the builds that prepare began; nil if one failed
 
 	// Guarded by queue.mu.
-	arrival int           // 1 for the first connection in the queue, and so on
-	builds  int           // How many it has begun
-	probe   bool          // The current one is for buildQueue.probing
-	turn    chan struct{} // Closed when the next one may begin
+	arrival int // 1 for the first connection in the queue, and so on
+	builds  int // How many it has begun
+	unused  int // How many of prepared no BuildCircuit has asked for
 }
 
-func (b *timedBuilder) BuildCircuit(target *descriptor.RelayInfo) (*BuiltCircuit, error) {
-	for {
-		if err := b.queue.wait(b); err != nil {
-			return nil, fmt.Errorf("build circuit: %w", err)
-		}
-		built, err := b.build(target)
-		b.queue.done(b, err)
-		if !errors.Is(err, ErrNoEntry) {
-			return built, err
-		}
+func newTimedBuilder(ctx context.Context, builder CircuitBuilder, queue *buildQueue, isolation string) *timedBuilder {
+	return &timedBuilder{
+		ctx: ctx, builder: builder, queue: queue, isolation: isolation,
+		prepared: make(chan *BuiltCircuit, connectBuilds),
 	}
 }
 
-func (b *timedBuilder) build(target *descriptor.RelayInfo) (*BuiltCircuit, error) {
+// prepare begins to build the circuits that a connection needs. All have the same path
+// up to the target: guard, second-layer relay, middle. So BuildCircuit can take any of
+// them, and the connection does not have to wait for them one after the other. A service
+// that does not exist costs no more circuits than otherwise, as each HSDir gets one.
+func (b *timedBuilder) prepare() {
+	if _, ok := b.builder.(Extender); !ok {
+		return
+	}
+	b.queue.mu.Lock()
+	defer b.queue.mu.Unlock()
+	for ; b.unused < connectBuilds; b.unused++ {
+		go func() {
+			built, _ := b.finish(nil, nil) // After an error, BuildCircuit tries again
+			b.prepared <- built
+		}()
+	}
+}
+
+// takePrepared returns a circuit from prepare that can be extended to target, or nil if
+// there is none.
+func (b *timedBuilder) takePrepared(target *descriptor.RelayInfo) *BuiltCircuit {
+	b.queue.mu.Lock()
+	if b.unused == 0 {
+		b.queue.mu.Unlock()
+		return nil
+	}
+	b.unused--
+	b.queue.mu.Unlock()
+	built := <-b.prepared
+	if built != nil && target != nil && slices.Contains(built.Path, target.NodeID) {
+		_ = built.LinkCloser.Close()
+		return nil
+	}
+	return built
+}
+
+func (b *timedBuilder) BuildCircuit(target *descriptor.RelayInfo) (*BuiltCircuit, error) {
+	built := b.takePrepared(target)
+	if built != nil && target == nil {
+		return built, nil
+	}
+	return b.finish(built, target)
+}
+
+// finish builds a circuit to target, from begun if that is not nil.
+func (b *timedBuilder) finish(begun *BuiltCircuit, target *descriptor.RelayInfo) (*BuiltCircuit, error) {
+	for {
+		turn, err := b.queue.wait(b, begun != nil)
+		if err != nil {
+			return nil, fmt.Errorf("build circuit: %w", err)
+		}
+		built, err := b.build(begun, target)
+		b.queue.done(turn, err)
+		if !errors.Is(err, ErrNoEntry) {
+			return built, err
+		}
+		begun = nil // It is closed
+	}
+}
+
+func (b *timedBuilder) build(begun *BuiltCircuit, target *descriptor.RelayInfo) (*BuiltCircuit, error) {
 	ctx := b.ctx
 	if target != nil {
 		var cancel context.CancelFunc
@@ -303,6 +367,9 @@ func (b *timedBuilder) build(target *descriptor.RelayInfo) (*BuiltCircuit, error
 		defer cancel()
 	}
 	built, err := within(ctx, func() (*BuiltCircuit, error) {
+		if begun != nil {
+			return b.builder.(Extender).ExtendCircuit(begun, target)
+		}
 		return b.builder.BuildCircuit(target)
 	}, func(built *BuiltCircuit) { _ = built.LinkCloser.Close() })
 	if err != nil {
@@ -380,24 +447,39 @@ func meetOnionService(result *ConnectResult, attempts int, builder CircuitBuilde
 	}
 	rand.Shuffle(len(candidates), func(i, j int) { candidates[i], candidates[j] = candidates[j], candidates[i] })
 
-	var rend *rendezvous
-	for i, c := range candidates[:min(len(candidates), attempts)] {
-		var err error
+	var rend *pendingRendezvous
+	var intro *BuiltCircuit // to the first candidate; nil until it is built
+	for attempt := 1; attempt <= attempts && len(candidates) > 0; attempt++ {
+		// Like C Tor, build both circuits at the same time.
 		if rend == nil {
-			if rend, err = establishRendezvous(builder, logger); err != nil {
-				logger.Warn("rendezvous point failed", "error", err)
-				lastErr = err
+			rend = beginRendezvous(builder, logger)
+		}
+		c := candidates[0]
+		var err error
+		if intro == nil {
+			logger.Debug("building intro circuit", "attempt", attempt)
+			if intro, err = builder.BuildCircuit(c.relay); err != nil {
+				logger.Warn("intro point failed", "attempt", attempt, "error", err)
+				lastErr = fmt.Errorf("build intro circuit: %w", err)
+				candidates = candidates[1:]
 				continue
 			}
 		}
+		if <-rend.done; rend.err != nil {
+			logger.Warn("rendezvous point failed", "error", rend.err)
+			lastErr = rend.err
+			rend = nil
+			continue
+		}
 
-		logger.Debug("trying introduction point", "attempt", i+1)
-		err = tryIntroPoint(c.ip, c.relay, result.Subcred, rend, builder, logger)
+		err = introduce(c.ip, result.Subcred, rend.rendezvous, intro, logger)
+		_ = intro.LinkCloser.Close()
 		if err == nil {
 			return rend.BuiltCircuit, nil
 		}
-		logger.Warn("intro point failed", "attempt", i+1, "error", err)
+		logger.Warn("intro point failed", "attempt", attempt, "error", err)
 		lastErr = err
+		candidates, intro = candidates[1:], nil
 
 		if rend.introduced {
 			// The service may have seen the cookie, and it drops an introduction
@@ -407,8 +489,15 @@ func meetOnionService(result *ConnectResult, attempts int, builder CircuitBuilde
 		}
 	}
 
+	if intro != nil {
+		_ = intro.LinkCloser.Close()
+	}
 	if rend != nil {
-		_ = rend.LinkCloser.Close()
+		go func() { // It may take a while until it is done
+			if <-rend.done; rend.err == nil {
+				_ = rend.LinkCloser.Close()
+			}
+		}()
 	}
 	return nil, fmt.Errorf("all introduction points failed: %w", lastErr)
 }
@@ -447,6 +536,22 @@ type rendezvous struct {
 	cookie     [20]byte
 	linkSpecs  []byte // of the rendezvous point, for INTRODUCE1
 	introduced bool   // cookie has been sent to an introduction point
+}
+
+// pendingRendezvous is a rendezvous that is being established.
+type pendingRendezvous struct {
+	done chan struct{} // Closed when the others are set
+	*rendezvous
+	err error
+}
+
+func beginRendezvous(builder CircuitBuilder, logger *slog.Logger) *pendingRendezvous {
+	p := &pendingRendezvous{done: make(chan struct{})}
+	go func() {
+		defer close(p.done)
+		p.rendezvous, p.err = establishRendezvous(builder, logger)
+	}()
+	return p
 }
 
 // establishRendezvous builds a circuit to a random relay and makes that relay a
@@ -490,12 +595,12 @@ func (r *rendezvous) establish(logger *slog.Logger) error {
 	return nil
 }
 
-func tryIntroPoint(
+// introduce has the service join rend, by way of the circuit to the introduction point ip.
+func introduce(
 	ip IntroPoint,
-	relay *descriptor.RelayInfo,
 	subcred [32]byte,
 	rend *rendezvous,
-	builder CircuitBuilder,
+	introBuilt *BuiltCircuit,
 	logger *slog.Logger,
 ) error {
 	// Build the INTRODUCE1 payload.
@@ -516,14 +621,6 @@ func tryIntroPoint(
 	if err != nil {
 		return fmt.Errorf("build INTRODUCE1: %w", err)
 	}
-
-	// Build a circuit to the introduction point.
-	logger.Debug("building intro circuit")
-	introBuilt, err := builder.BuildCircuit(relay)
-	if err != nil {
-		return fmt.Errorf("build intro circuit: %w", err)
-	}
-	defer func() { _ = introBuilt.LinkCloser.Close() }()
 
 	// Send INTRODUCE1 on the intro circuit.
 	logger.Debug("sending INTRODUCE1")

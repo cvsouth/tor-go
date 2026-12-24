@@ -101,6 +101,9 @@ func NewClient(builder CircuitBuilder, consensus func() *directory.Consensus, lo
 // errClientClosed is what Connect returns after Close.
 var errClientClosed = fmt.Errorf("onion client is closed: %w", net.ErrClosed)
 
+// errTimeUp is why an attempt to connect to a service ended that took connectTimeout.
+var errTimeUp = fmt.Errorf("gave up after %v", connectTimeout)
+
 // Close closes the circuits that no stream uses, and ends all calls of Connect with
 // an error that wraps net.ErrClosed. It does not wait.
 //
@@ -136,11 +139,16 @@ func (c *Client) connectStream(address string, port uint16, isolation string) (i
 		return nil, fmt.Errorf("decode .onion address: %w", err)
 	}
 	key := serviceKey{pubkey, isolation}
-	ctx, cancel := context.WithTimeout(c.ctx, connectTimeout)
+	deadline := time.Now().Add(connectTimeout)
+	ctx, cancel := context.WithDeadline(c.ctx, deadline)
 	defer cancel()
 
 	for retried := false; ; retried = true {
 		circ, err := c.circuit(ctx, key)
+		for errors.Is(err, errTimeUp) && time.Now().Before(deadline) {
+			// That attempt had begun before this connection, which has time for another.
+			circ, err = c.circuit(ctx, key)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -210,7 +218,7 @@ func (c *Client) circuit(ctx context.Context, key serviceKey) (*sharedCircuit, e
 		return circ, circ.err
 	case <-ctx.Done():
 		c.release(circ, false)
-		return nil, fmt.Errorf("gave up after %v: %w", connectTimeout, ctx.Err())
+		return nil, fmt.Errorf("%w: %w", errTimeUp, ctx.Err())
 	}
 }
 
@@ -331,16 +339,19 @@ func (c *Client) rendezvous(key serviceKey, known *ConnectResult) (*BuiltCircuit
 		return nil, nil, errClientClosed
 	}
 	if timer.Stop() {
+		if err != nil {
+			giveUp() // so that nothing is left of the circuits
+		}
 		return built, desc, err
 	}
 	if err == nil { // the timeout has just closed the new circuit
 		err = context.DeadlineExceeded
 	}
-	return nil, nil, fmt.Errorf("gave up after %v: %w", connectTimeout, err)
+	return nil, nil, fmt.Errorf("%w: %w", errTimeUp, err)
 }
 
 func (c *Client) tryRendezvous(ctx context.Context, key serviceKey, known *ConnectResult) (*BuiltCircuit, *ConnectResult, error) {
-	builder := &timedBuilder{ctx: ctx, builder: c.builder, queue: &c.builds, isolation: key.isolation}
+	builder := newTimedBuilder(ctx, c.builder, &c.builds, key.isolation)
 	latest := func() (*directory.Consensus, error) { // nil at the end of ctx
 		return within(ctx, func() (*directory.Consensus, error) { return c.consensus(), nil }, func(*directory.Consensus) {})
 	}
@@ -362,7 +373,7 @@ func (c *Client) tryRendezvous(ctx context.Context, key serviceKey, known *Conne
 	}
 }
 
-func (c *Client) tryConsensus(consensus *directory.Consensus, pubkey [32]byte, known *ConnectResult, builder CircuitBuilder) (*BuiltCircuit, *ConnectResult, error) {
+func (c *Client) tryConsensus(consensus *directory.Consensus, pubkey [32]byte, known *ConnectResult, builder *timedBuilder) (*BuiltCircuit, *ConnectResult, error) {
 	blindedKey, err := blindForPeriod(pubkey, consensus)
 	if err != nil {
 		return nil, nil, err
@@ -386,6 +397,7 @@ func (c *Client) tryConsensus(consensus *directory.Consensus, pubkey [32]byte, k
 	// Logs must not record which services were visited. That rules out the address, and
 	// also the relays: only one service, or a few, use a given introduction point.
 	c.logger.Debug("resolving onion service")
+	builder.prepare()
 	desc, err := resolve(pubkey, blindedKey, consensus, minRevision, builder)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve onion service: %w", err)

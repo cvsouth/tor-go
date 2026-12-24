@@ -2,6 +2,9 @@ package main
 
 import (
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"slices"
 	"sync"
 	"testing"
@@ -10,6 +13,7 @@ import (
 	"github.com/cvsouth/tor-go/circuit"
 	"github.com/cvsouth/tor-go/descriptor"
 	"github.com/cvsouth/tor-go/directory"
+	"github.com/cvsouth/tor-go/onion"
 )
 
 // pathLog records which relays circuits are extended to.
@@ -312,4 +316,106 @@ func TestTargetIsSparedOtherFailures(t *testing.T) {
 	if len(paths) != buildFailures || len(reached) != 1 {
 		t.Errorf("%d attempts, of which %d reached the target; want %d and 1", len(paths), len(reached), buildFailures)
 	}
+}
+
+// TestExtendOnionCircuit checks that a circuit which was built before its target was known
+// becomes the one that BuildCircuit would have built.
+func TestExtendOnionCircuit(t *testing.T) {
+	cb, log := onionNet(t)
+	target := serviceRelay(cb, 200)
+	ready, err := cb.BuildCircuit(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := ready.Circuit.ID
+	built, err := cb.ExtendCircuit(ready, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := log.take()
+	if len(paths) != 1 || built.Circuit.ID != id || len(built.Circuit.Hops) != 4 || built.LastHop != target {
+		t.Errorf("%d circuits; the last has %d hops and ends at %x", len(paths), len(built.Circuit.Hops), built.LastHop.NodeID[:2])
+	}
+	if len(paths[0]) != 3 || !slices.Equal(built.Path, paths[0]) {
+		t.Errorf("the path after the guard is %x, and Path has %x", paths[0], built.Path)
+	}
+}
+
+// TestExtendOnionCircuitFails checks that there is one more attempt over another path, and
+// no more than that, if a circuit cannot be extended to its target.
+func TestExtendOnionCircuitFails(t *testing.T) {
+	for _, answersSecond := range []bool{true, false} {
+		cb, log := onionNet(t)
+		target := serviceRelay(cb, 200)
+		attempts := 0
+		log.answer = func(path [][20]byte) extendAnswer {
+			if path[len(path)-1] != target.NodeID {
+				return extendWorks
+			}
+			if attempts++; answersSecond && attempts == 2 {
+				return extendWorks
+			}
+			return extendRefused
+		}
+		ready, err := cb.BuildCircuit(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := ready.Circuit.ID
+		built, err := cb.ExtendCircuit(ready, target)
+		if (err == nil) != answersSecond || errors.Is(err, onion.ErrNoEntry) {
+			t.Errorf("target answers the second attempt: %v; got error %v", answersSecond, err)
+		}
+		if err == nil && (built.Circuit.ID == id || len(built.Circuit.Hops) != 4) {
+			t.Errorf("got circuit %x with %d hops, and the one that failed is %x", built.Circuit.ID, len(built.Circuit.Hops), id)
+		}
+		if paths := log.take(); len(paths) != targetAttempts || attempts != targetAttempts {
+			t.Errorf("%d circuits and %d attempts to reach the target, want %d of each", len(paths), attempts, targetAttempts)
+		}
+	}
+}
+
+// TestExtendOnionCircuitWithoutNetwork checks that a circuit which was lost in an outage is
+// not held against its target, and that one which cannot be used is closed.
+func TestExtendOnionCircuitWithoutNetwork(t *testing.T) {
+	for _, offline := range []bool{true, false} {
+		t.Run(fmt.Sprintf("offline: %v", offline), func(t *testing.T) {
+			relay := newLoopbackRelay(t)
+			cb := relay.circuitBuilder()
+			var conn net.Conn
+			cb.links.Dial = func(addr string) (_ net.Conn, err error) {
+				conn, err = net.Dial("tcp", addr)
+				return conn, err
+			}
+			ready, err := cb.BuildCircuit(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			closer := &closeNotifier{ready.LinkCloser, make(chan struct{}, 10)}
+			ready.LinkCloser = closer
+			if offline {
+				_ = relay.ln.Close()
+				_ = conn.Close()
+			} else {
+				old := *cb.currentConsensus()
+				old.ValidUntil = time.Now().Add(-25 * time.Hour)
+				cb.setConsensus(&old)
+			}
+			if _, err := cb.ExtendCircuit(ready, serviceRelay(cb, 200)); !errors.Is(err, onion.ErrNoEntry) {
+				t.Errorf("got error %v, want ErrNoEntry", err)
+			}
+			waitFor(t, "the circuit to be closed", closer.closed)
+		})
+	}
+}
+
+// closeNotifier sends to closed when it is closed.
+type closeNotifier struct {
+	io.Closer
+	closed chan struct{}
+}
+
+func (c *closeNotifier) Close() error {
+	c.closed <- struct{}{}
+	return c.Closer.Close()
 }
