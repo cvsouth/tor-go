@@ -14,6 +14,7 @@ import (
 	"hash"
 	"io"
 	"log/slog"
+	mathrand "math/rand/v2"
 	"net"
 	"slices"
 	"strconv"
@@ -100,7 +101,7 @@ type Circuit struct {
 	ID             uint32
 	Link           *link.Link
 	Hops           []*Hop
-	RelayEarlySent int // tracks RELAY_EARLY cells sent (max 8)
+	RelayEarlySent int // counts RELAY_EARLY cells up to MaxRelayEarly; begins at 0 or 1
 
 	// ExtendByEd25519ID makes Extend name the next relay by its Ed25519 identity too, if
 	// that is known, so that the relay before it checks both identities. Set it to what
@@ -256,6 +257,7 @@ func create(
 		ID:               circID,
 		Link:             l,
 		Hops:             []*Hop{hop},
+		RelayEarlySent:   mathrand.IntN(2), // C Tor too sends 8 or 7 on a circuit
 		streams:          make(map[uint16]*StreamReceiver),
 		done:             make(chan struct{}),
 		circWindow:       initCircWindow,

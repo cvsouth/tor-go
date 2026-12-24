@@ -78,6 +78,7 @@ type fakeCirc struct {
 	msgs      chan relayMsg // messages from the client, except EXTEND2
 	destroyed chan struct{} // receives a value for each DESTROY from the client
 	silent    atomic.Bool   // do not answer BEGIN and BEGIN_DIR with CONNECTED
+	early     []bool        // for each cell from the client, whether it was RELAY_EARLY; guarded by mu
 }
 
 // fakeNet is the relay side of one link.
@@ -210,12 +211,37 @@ func (n *fakeNet) handle(c cell.Cell) {
 		fc.destroyed <- struct{}{}
 	default:
 		if m, ok := fc.decrypt(c); ok {
+			fc.noteEarly(c.Command() == cell.CmdRelayEarly, m.cmd)
 			m.place = n.received
 			fc.handle(m)
 		} else {
 			n.t.Errorf("no hop recognized the client's cell")
 		}
 	}
+}
+
+// noteEarly checks what every relay does about RELAY_EARLY: it closes a circuit with more
+// than 8 of them, or with EXTEND2 in another cell.
+func (fc *fakeCirc) noteEarly(early bool, cmd uint8) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fc.early = append(fc.early, early)
+	if cmd == circuit.RelayExtend2 && !early {
+		fc.net.t.Error("client sent EXTEND2, but not as RELAY_EARLY")
+	}
+	if n := fc.earlyCells(); early && n > 8 {
+		fc.net.t.Errorf("client sent %d RELAY_EARLY cells on a circuit", n)
+	}
+}
+
+// earlyCells returns how many RELAY_EARLY cells have arrived. The caller holds mu.
+func (fc *fakeCirc) earlyCells() (n int) {
+	for _, early := range fc.early {
+		if early {
+			n++
+		}
+	}
+	return n
 }
 
 // decrypt peels the layers of a client cell until a hop recognizes it.

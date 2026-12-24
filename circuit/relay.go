@@ -94,10 +94,21 @@ func (c *Circuit) encryptRelayLocked(relayCmd uint8, streamID uint16, data []byt
 		c.Hops[i].kf.XORKeyStream(encrypted, encrypted)
 	}
 
-	// Build the RELAY cell
-	relayCell := cell.NewFixedCell(c.ID, cell.CmdRelay)
+	relayCell := cell.NewFixedCell(c.ID, c.relayCommandLocked(relayCmd))
 	copy(relayCell.Payload(), encrypted)
 	return relayCell, nil
+}
+
+// relayCommandLocked returns the command of the cell for the next relay message. As in C
+// Tor, the first cells that go past the guard are RELAY_EARLY, whatever is in them. If only
+// those with EXTEND2 were, the guard could count the relays of a circuit, and so recognize
+// those to an introduction point or a directory of onion services, which have one more.
+func (c *Circuit) relayCommandLocked(relayCmd uint8) uint8 {
+	if c.RelayEarlySent >= MaxRelayEarly || len(c.Hops) == 1 && relayCmd != RelayExtend2 {
+		return cell.CmdRelay
+	}
+	c.RelayEarlySent++
+	return cell.CmdRelayEarly
 }
 
 // DecryptRelay decrypts an incoming relay cell payload.
