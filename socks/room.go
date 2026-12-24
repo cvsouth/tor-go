@@ -9,12 +9,20 @@ import (
 // When all places are taken and another connection needs one, the server looks for those
 // that nobody uses any more. A web page can leave behind as many as it likes, by starting
 // uploads and ending them again.
+//
+// But an application that has closed its connection may still want the rest of the upload to
+// arrive: an FTP client closes it at the end of a file, and waits on another connection for the
+// server to say that it has the file. If the rest is lost, neither of them notices. So a few such
+// uploads have as much time as others.
 const (
+	// manyClosed is how many a user can have before they make room. FTP clients send up to 10
+	// files at once.
+	manyClosed = 20
 	// requestPatience is how long a connection can go without a complete request then.
 	// Applications send it at once, but browsers also open connections that they may need.
 	requestPatience = 3 * time.Second
-	// closedPatience is how long data can wait after an application has closed its connection.
-	// As long as it gets on, it has time, but only the last maxReadAhead can rely on that.
+	// closedPatience is how long one of many such uploads can have stood still before it makes
+	// room at once. Before others do, the server looks for one that has.
 	closedPatience = time.Second
 
 	// lookSize is how much further than usual the server reads to find out whether an
@@ -69,40 +77,63 @@ func (s *Server) makeRoom() (wait time.Duration) {
 	for i := range known {
 		known[i] = make(waits)
 	}
-	waiting := make(waits)
 	for u := range s.uploads {
 		state, since := u.appState()
 		known[state][u] = since
-		waiting[u] = u.waited()
 	}
-	if len(known[appGone]) > 0 {
-		s.endUpload(known[appGone].worst(stalledLimit))
+	surplus := known[appClosed].surplus(known[appThere])
+	if surplus != nil && known[appClosed][surplus] >= closedPatience {
+		s.endUpload(surplus)
 		return lookTime
 	}
 	if conn := s.withoutRequest(); conn != nil {
 		_ = conn.Close()
 		return lookTime
 	}
-	if len(known[appUnknown]) > 0 {
-		untold, found := checkSockets(known[appUnknown])
-		switch {
-		case found:
-			return 0
-		case len(untold) > 0 && s.further.Load() <= maxFurther-lookSize:
-			untold.worst(1).look()
-			return lookTime
-		}
+	wait, ok := s.findClosed(known[appUnknown])
+	if ok {
+		return wait
 	}
-	if len(known[appLeftMuch]) > 0 {
-		s.endUpload(known[appLeftMuch].worst(1))
+	if surplus != nil {
+		s.endUpload(surplus)
 		return lookTime
 	}
-	soon := len(known[appLeaving])+len(known[appLookedAt]) > 0 // there may be a place without this
-	if u := waiting.worst(stalledLimit); waiting[u] >= stalledLimit && !soon {
+	waiting := make(waits)
+	for u := range s.uploads {
+		waiting[u] = u.waited()
+	}
+	if u := waiting.worst(stalledLimit); waiting[u] >= stalledLimit {
 		s.endUpload(u)
 		s.Logger.Debug("ended a connection whose upload had stalled, to make room for another")
+		return time.Second
 	}
-	return time.Second
+	return wait
+}
+
+// findClosed finds out which applications have closed their connections, or begins to, and
+// returns when to call makeRoom again. It is not ok if it has found nothing. The caller holds
+// s.mu, which is free in the meantime.
+func (s *Server) findClosed(unknown waits) (wait time.Duration, ok bool) {
+	start := time.Now()
+	switch {
+	case len(unknown) == 0:
+		return time.Second, false
+	case start.Before(s.nextCheck):
+		return min(time.Second, s.nextCheck.Sub(start)), false
+	}
+	s.mu.Unlock()
+	untold, found := checkSockets(unknown)
+	s.mu.Lock()
+	// That can take 50 ms if the computer has many sockets, so spend a tenth of the time on it.
+	s.nextCheck = time.Now().Add(9 * time.Since(start))
+	switch {
+	case found:
+		return 0, true
+	case len(untold) > 0 && s.further.Load() <= maxFurther-lookSize:
+		untold.worst(1).look()
+		return lookTime, true
+	}
+	return time.Second, false
 }
 
 // endUpload ends a connection. The caller holds s.mu.
@@ -127,40 +158,24 @@ func (s *Server) withoutRequest() (oldest net.Conn) {
 type appState int
 
 const (
-	appThere    appState = iota
-	appUnknown           // more is waiting from it than the server reads, so nobody knows
-	appLookedAt          // the server has just begun to find out
-	appLeaving           // it has closed the connection, but the last data may only need a moment
-	appLeftMuch          // it has closed the connection, and much is left, which gets on
-	appGone              // it has closed the connection, and what is left does not get on
-	appStates   = iota
+	appThere   appState = iota
+	appUnknown          // more is waiting from it than the server reads, so nobody knows
+	appClosed           // it has closed the connection
+	appStates  = iota
 )
 
-// appState returns what is known about the application. If it has gone, it also returns for how
-// long nothing has got on, and if that is unknown, when the last look was. It counts as there
-// if it has been looked at not long ago.
+// appState returns what is known about the application. If it has closed the connection, it
+// also returns for how long the rest of the upload has not got on, and if that is unknown, when
+// the last look was. It counts as there if it has been looked at not long ago.
 func (u *upload) appState() (appState, time.Duration) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if !u.closed.IsZero() {
-		stuck := time.Since(u.gotOn)
-		if !u.leftover {
-			stuck = min(stuck, time.Since(u.closed))
-		}
-		switch {
-		case stuck >= closedPatience:
-			return appGone, stuck
-		case u.leftover:
-			return appLeftMuch, stuck
-		}
-		return appLeaving, stuck
-	}
 	looked := time.Since(u.looked)
 	switch {
+	case u.gone.Err() != nil:
+		return appClosed, time.Since(u.gotOn)
 	case u.full && u.held <= maxLook-lookSize && looked >= lookAgain:
 		return appUnknown, looked
-	case u.limit > maxReadAhead && looked < closedPatience:
-		return appLookedAt, looked
 	}
 	return appThere, 0
 }
@@ -198,4 +213,30 @@ func (w waits) worst(limit time.Duration) *upload {
 		}
 	}
 	return worst
+}
+
+// surplus returns one of the uploads whose applications have closed the connection, if a user
+// has more than manyClosed of them: one for a host that has so many too, or else for one to
+// which nobody has another connection, on which an application could wait for the end of the
+// upload. Of these, it is the one that has not got on for longest.
+func (w waits) surplus(there waits) *upload {
+	users, hosts, used := make(map[string]int), make(map[owner]int), make(map[owner]int)
+	for u := range w {
+		users[u.owner.user]++
+		hosts[u.owner]++
+	}
+	for u := range there {
+		used[u.owner] = 1
+	}
+	var surplus *upload
+	for u := range w {
+		if users[u.owner.user] > manyClosed && (surplus == nil || cmp.Or(
+			cmp.Compare(users[u.owner.user], users[surplus.owner.user]),
+			cmp.Compare(max(hosts[u.owner], manyClosed), max(hosts[surplus.owner], manyClosed)),
+			cmp.Compare(used[surplus.owner], used[u.owner]),
+			cmp.Compare(w[u], w[surplus])) > 0) {
+			surplus = u
+		}
+	}
+	return surplus
 }
