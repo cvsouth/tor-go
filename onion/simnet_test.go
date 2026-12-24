@@ -98,7 +98,7 @@ func newSimService(t testing.TB, period int64, introIPs ...string) *simService {
 		revision: 42,
 		identity: priv,
 	}
-	s.enterPeriod(t, period)
+	s.enterPeriod(t, period, defaultTimePeriodLength)
 
 	_, s.descKey = simKey(t)
 	for _, ip := range introIPs {
@@ -107,20 +107,20 @@ func newSimService(t testing.TB, period int64, introIPs ...string) *simService {
 	return s
 }
 
-// enterPeriod derives the service's keys for a time period.
-func (s *simService) enterPeriod(t testing.TB, period int64) {
+// enterPeriod derives the service's keys for a time period of the given length.
+func (s *simService) enterPeriod(t testing.TB, period, length int64) {
 	t.Helper()
 	pub := s.identity.Public().(ed25519.PublicKey)
 	id := [32]byte(pub)
 	var err error
-	if s.blinded, err = BlindPublicKey(id, period, defaultTimePeriodLength); err != nil {
+	if s.blinded, err = BlindPublicKey(id, period, length); err != nil {
 		t.Fatal(err)
 	}
 	s.subcred = Subcredential(id, s.blinded)
 
 	// The blinded private key is h * a, with h as in BlindPublicKey.
 	h := sha3.New256()
-	for _, b := range [][]byte{blindString, pub, ed25519Basepoint, buildBlindNonce(period, defaultTimePeriodLength)} {
+	for _, b := range [][]byte{blindString, pub, ed25519Basepoint, buildBlindNonce(period, length)} {
 		_, _ = h.Write(b)
 	}
 	hScalar, err := new(edwards25519.Scalar).SetBytesWithClamping(h.Sum(nil))

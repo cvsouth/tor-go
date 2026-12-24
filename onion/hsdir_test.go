@@ -98,6 +98,19 @@ func TestSelectHSDirs(t *testing.T) {
 	}
 }
 
+// TestSelectHSDirsParams checks that the consensus sets how many HSDirs a client asks,
+// within C Tor's limits.
+func TestSelectHSDirsParams(t *testing.T) {
+	for _, tc := range []struct{ replicas, spread, want int64 }{{4, 2, 8}, {0, 7, 7}, {17, 2, 32}, {3, 0, 3}, {1, 129, 128}} {
+		c := simConsensus(200)
+		c.Params = map[string]int64{"hsdir_n_replicas": tc.replicas, "hsdir_spread_fetch": tc.spread}
+		result, err := SelectHSDirs(c, [32]byte{0x42}, 16904, 1440, make([]byte, 32))
+		if err != nil || int64(len(result)) != tc.want {
+			t.Errorf("%d replicas and a spread of %d: %d HSDirs, %v; want %d", tc.replicas, tc.spread, len(result), err, tc.want)
+		}
+	}
+}
+
 func TestSelectHSDirsNoHSDir(t *testing.T) {
 	c := &directory.Consensus{
 		SharedRandCurrentValue: make([]byte, 32),
@@ -149,6 +162,20 @@ func TestGetSRVForClient(t *testing.T) {
 	}
 	if !bytes.Equal(srv, previous) {
 		t.Fatal("hour<12 should use previous SRV")
+	}
+
+	// Time periods of 6 hours begin at 0:00, 6:00, 12:00 and 18:00, and those of 2 days on
+	// 1 and 3 January 2020 at 12:00.
+	for _, tc := range []struct {
+		day, hour int
+		interval  int64
+		want      []byte
+	}{{1, 5, 360, previous}, {1, 6, 360, current}, {1, 14, 2880, current}, {2, 14, 2880, previous}, {3, 11, 2880, previous}, {3, 12, 2880, current}} {
+		c.ValidAfter = time.Date(2020, 1, tc.day, tc.hour, 0, 0, 0, time.UTC)
+		c.Params = map[string]int64{"hsdir_interval": tc.interval}
+		if srv, err := GetSRVForClient(c); err != nil || !bytes.Equal(srv, tc.want) {
+			t.Errorf("day %d, hour %d, periods of %d minutes: got %x, %v; want %x", tc.day, tc.hour, tc.interval, srv, err, tc.want)
+		}
 	}
 }
 

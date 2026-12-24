@@ -557,7 +557,7 @@ func TestClientNewTimePeriod(t *testing.T) {
 		next := *c.consensus
 		next.ValidAfter = next.ValidAfter.Add(defaultTimePeriodLength * time.Minute)
 		c.consensus = &next
-		c.svc.enterPeriod(t, TimePeriodFromConsensus(&next))
+		c.svc.enterPeriod(t, TimePeriodFromConsensus(&next), defaultTimePeriodLength)
 		_ = c.connect("").Close()
 		c.checkNetwork(2, 2)
 	})

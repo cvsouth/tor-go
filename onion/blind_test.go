@@ -23,6 +23,22 @@ func TestTimePeriodBasic(t *testing.T) {
 	}
 }
 
+// TestTimePeriodLength checks that the consensus sets the length of a time period, within
+// C Tor's limits. The number with the default length is an example in rend-spec-v3.
+func TestTimePeriodLength(t *testing.T) {
+	c := &directory.Consensus{ValidAfter: time.Date(2016, 4, 13, 12, 0, 0, 0, time.UTC)}
+	if got := TimePeriodFromConsensus(c); got != 16904 {
+		t.Errorf("default: period %d, want 16904", got)
+	}
+	const minutes = 16904 * 1440
+	for interval, length := range map[int64]int64{720: 720, 2880: 2880, 4: 5, -1: 5, 20000: 14400} {
+		c.Params = map[string]int64{"hsdir_interval": interval}
+		if got := TimePeriodFromConsensus(c); got != minutes/length {
+			t.Errorf("interval %d: period %d, want %d", interval, got, minutes/length)
+		}
+	}
+}
+
 func TestTimePeriodEpoch(t *testing.T) {
 	// At epoch + rotationTimeOffset minutes, tp should be 0
 	ts := time.Unix(rotationTimeOffset*60, 0)
@@ -144,12 +160,17 @@ func TestPeriodOver(t *testing.T) {
 	for _, tc := range []struct {
 		validAfter time.Time
 		over       time.Time // from when on services do not publish for its period
+		params     map[string]int64
 	}{
-		{morning, time.Date(2026, 3, 3, 0, 0, 0, 0, time.UTC)},
-		{morning.Add(3 * time.Hour), time.Date(2026, 3, 4, 0, 0, 0, 0, time.UTC)},
-		{morning.Add(14 * time.Hour), time.Date(2026, 3, 4, 0, 0, 0, 0, time.UTC)},
+		{morning, time.Date(2026, 3, 3, 0, 0, 0, 0, time.UTC), nil},
+		{morning.Add(3 * time.Hour), time.Date(2026, 3, 4, 0, 0, 0, 0, time.UTC), nil},
+		{morning.Add(14 * time.Hour), time.Date(2026, 3, 4, 0, 0, 0, 0, time.UTC), nil},
+		// From 12:00 to 18:00, but they only change over with the shared random value.
+		{morning.Add(3 * time.Hour), time.Date(2026, 3, 3, 0, 0, 0, 0, time.UTC), map[string]int64{"hsdir_interval": 360}},
+		// From 12:00 to 12:00 two days later.
+		{morning.Add(3 * time.Hour), time.Date(2026, 3, 5, 0, 0, 0, 0, time.UTC), map[string]int64{"hsdir_interval": 2880}},
 	} {
-		consensus := &directory.Consensus{ValidAfter: tc.validAfter}
+		consensus := &directory.Consensus{ValidAfter: tc.validAfter, Params: tc.params}
 		if PeriodOver(consensus, tc.over.Add(-time.Minute)) || !PeriodOver(consensus, tc.over) {
 			t.Errorf("valid from %v: the period is not over from %v", tc.validAfter, tc.over)
 		}

@@ -6,10 +6,12 @@ import (
 	"time"
 
 	"filippo.io/edwards25519"
+
+	"github.com/cvsouth/tor-go/directory"
 )
 
 const (
-	// Default time period length in minutes (1 day)
+	// Default time period length in minutes (1 day). See timePeriodLength.
 	defaultTimePeriodLength = 1440
 	// Rotation time offset: 12 voting periods of 60 minutes each = 720 minutes
 	rotationTimeOffset = 12 * 60
@@ -21,6 +23,21 @@ var blindString = []byte("Derive temporary signing key\x00")
 // ed25519Basepoint is the string representation of the Ed25519 basepoint B,
 // as specified in rend-spec-v3.
 var ed25519Basepoint = []byte("(15112221349535400772501151409588531511454012693041857206046113283949847762202, 46316835694926478169428394003475163141307993866256225615783033603165251855960)")
+
+// timePeriodLength returns how many minutes a time period has.
+func timePeriodLength(consensus *directory.Consensus) int64 {
+	return consensusParam(consensus, "hsdir_interval", defaultTimePeriodLength, 5, 14400)
+}
+
+// consensusParam returns a parameter of the consensus. The default and the limits are
+// those of C Tor.
+func consensusParam(consensus *directory.Consensus, name string, missing, lowest, highest int64) int64 {
+	value, ok := consensus.Params[name]
+	if !ok {
+		return missing
+	}
+	return min(max(value, lowest), highest)
+}
 
 // TimePeriod computes the current time period number.
 // tp = (minutes_since_epoch - rotation_time_offset) / time_period_length
