@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"math/rand"
 	"net"
-	"net/netip"
 	"os"
 	"os/signal"
 	"runtime"
@@ -530,7 +529,7 @@ func relayInfoFromConsensus(relay *directory.Relay) *descriptor.RelayInfo {
 		NtorOnionKey: relay.NtorOnionKey,
 		Address:      relay.Address,
 		ORPort:       relay.ORPort,
-		IPv6:         netip.AddrPortFrom(relay.IPv6, relay.IPv6ORPort),
+		IPv6:         relay.IPv6AddrPort(),
 		Ed25519ID:    relay.Ed25519ID,
 	}
 }
@@ -705,10 +704,10 @@ var toTarget = circuitAttempts{left: targetAttempts, beginFailures: buildFailure
 func (cb *circuitBuilder) buildOrdinaryCircuit(circuits int, chooseLastHop lastHopChooser) (built *onion.BuiltCircuit, lastHop *directory.Relay, err error) {
 	var lastHops sync.Map // An attempt may still add to it when build returns
 	built, err = cb.build(circuitAttempts{left: circuits}, func() (*unfinishedCircuit, error) {
-		path, err := cb.selectOrdinaryPath(chooseLastHop)
-		c, err := cb.beginCircuit(path, err)
+		guard, rest, err := cb.selectOrdinaryPath(chooseLastHop)
+		c, err := cb.beginCircuit(guard, rest, err)
 		if err == nil {
-			lastHops.Store(c.BuiltCircuit, path[len(path)-1])
+			lastHops.Store(c.BuiltCircuit, rest[len(rest)-1])
 		}
 		return c, err
 	})
@@ -866,24 +865,24 @@ func (a *circuitAttempts) failed(r attemptResult) bool {
 	return a.running == 0 && a.left <= 0
 }
 
-// beginCircuit has the guard of a path create a circuit. It takes the results of the
-// function that selects the path. Only this step says anything about the guard: the
-// other relays can fail too.
-func (cb *circuitBuilder) beginCircuit(path []*directory.Relay, err error) (*unfinishedCircuit, error) {
+// beginCircuit has the guard create a circuit for a path that goes on with the rest. It
+// takes the results of the function that selects the path. Only this step says anything
+// about the guard: the other relays can fail too.
+func (cb *circuitBuilder) beginCircuit(guard *pathselect.FirstHop, rest []*directory.Relay, err error) (*unfinishedCircuit, error) {
 	if err != nil {
 		return nil, fmt.Errorf("select path: %w", err)
 	}
-	c, err := cb.createFirstHop(path[0])
+	c, err := cb.createFirstHop(guard)
 	if err != nil {
 		return nil, err
 	}
-	if !cb.guards.Succeeded(path[0].Identity) {
+	if !cb.guards.Succeeded(guard.Identity) {
 		_ = c.Close()
 		return nil, errors.New("a guard that was used before may work again")
 	}
 	c.ExtendByEd25519ID = cb.currentConsensus().ExtendByEd25519ID()
 	begun := &unfinishedCircuit{BuiltCircuit: &onion.BuiltCircuit{Circuit: c.Circuit, LinkCloser: c}}
-	for _, relay := range path[1:] {
+	for _, relay := range rest {
 		begun.rest = append(begun.rest, relayInfoFromConsensus(relay))
 	}
 	return begun, nil
@@ -918,17 +917,17 @@ func (cb *circuitBuilder) extendCircuit(c *unfinishedCircuit) (*onion.BuiltCircu
 // selectOnionPath selects the first three relays of a circuit for an onion service. It
 // ends at a rendezvous point, or before target if that is not nil. The guard does not
 // depend on the target. A service could otherwise find out which guard it is.
-func (cb *circuitBuilder) selectOnionPath(target *[20]byte) ([]*directory.Relay, error) {
+func (cb *circuitBuilder) selectOnionPath(target *[20]byte) (*pathselect.FirstHop, []*directory.Relay, error) {
 	consensus := cb.currentConsensus() // One snapshot, as it may be replaced at any time
 	guard, err := cb.guards.Select(consensus, nil)
 	if err != nil {
-		return nil, fmt.Errorf("select guard: %w", err)
+		return nil, nil, fmt.Errorf("select guard: %w", err)
 	}
 	second, third, err := cb.vanguards.Select(consensus, guard.Identity, target)
 	if err != nil {
-		return nil, fmt.Errorf("select relays after the guard: %w", err)
+		return nil, nil, fmt.Errorf("select relays after the guard: %w", err)
 	}
-	return []*directory.Relay{guard, second, third}, nil
+	return guard, []*directory.Relay{second, third}, nil
 }
 
 // lastHopChooser chooses a last hop that can be on a path with the guard.
@@ -936,21 +935,21 @@ type lastHopChooser func(consensus *directory.Consensus, guard *directory.Relay)
 
 // selectOrdinaryPath selects the guard before the last hop. Otherwise the client would
 // use another guard for each last hop that is near the first one.
-func (cb *circuitBuilder) selectOrdinaryPath(chooseLastHop lastHopChooser) ([]*directory.Relay, error) {
+func (cb *circuitBuilder) selectOrdinaryPath(chooseLastHop lastHopChooser) (*pathselect.FirstHop, []*directory.Relay, error) {
 	consensus := cb.currentConsensus() // One snapshot, as it may be replaced at any time
 	guard, err := cb.guards.Select(consensus, nil)
 	if err != nil {
-		return nil, fmt.Errorf("select guard: %w", err)
+		return nil, nil, fmt.Errorf("select guard: %w", err)
 	}
-	lastHop, err := chooseLastHop(consensus, guard)
+	lastHop, err := chooseLastHop(consensus, guard.Relay)
 	if err != nil {
-		return nil, fmt.Errorf("select last hop: %w", err)
+		return nil, nil, fmt.Errorf("select last hop: %w", err)
 	}
-	middle, err := pathselect.SelectMiddle(consensus, guard, lastHop)
+	middle, err := pathselect.SelectMiddle(consensus, guard.Relay, lastHop)
 	if err != nil {
-		return nil, fmt.Errorf("select middle: %w", err)
+		return nil, nil, fmt.Errorf("select middle: %w", err)
 	}
-	return []*directory.Relay{guard, middle, lastHop}, nil
+	return guard, []*directory.Relay{middle, lastHop}, nil
 }
 
 // multiHandler fans out slog records to multiple handlers.
