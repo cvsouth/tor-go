@@ -28,7 +28,7 @@ import (
 )
 
 // maxConns is how many connections the server handles at once. One that waits for data
-// takes about 100 kB.
+// takes about 100 kB, and one whose upload has to wait up to 90 kB more.
 var maxConns = 1024 // Changed by tests
 
 // requestTimeout is how long it can take to receive a request and to connect to its
@@ -112,10 +112,11 @@ type Server struct {
 	refusals warnlimit.Limit
 	lookedUp lookedUp
 
-	mu     sync.Mutex             // guards open and closed
-	open   map[io.Closer]struct{} // the listeners and connections, which Close closes
-	closed bool
-	done   chan struct{} // closed by Close; made for the first listener
+	mu      sync.Mutex             // guards open, closed and uploads
+	open    map[io.Closer]struct{} // the listeners and connections, which Close closes
+	closed  bool
+	uploads map[*upload]struct{} // those in progress
+	done    chan struct{}        // closed by Close; made for the first listener
 }
 
 // ListenAndServe starts the SOCKS5 server.
@@ -246,19 +247,27 @@ func (s *Server) accept(ln net.Listener) (net.Conn, error) {
 }
 
 // waitForSlot takes one of the slots, which limit the number of connections. While
-// there is none, new connections wait. It returns false if the server is closed.
+// there is none, new connections wait, and uploads that have stalled make place for them.
+// It returns false if the server is closed.
 func (s *Server) waitForSlot(slots chan<- struct{}) bool {
 	select {
 	case slots <- struct{}{}:
 		return true
 	default:
 	}
-	s.Logger.Warn("too many connections: new ones wait until another ends", "limit", cap(slots))
-	select {
-	case slots <- struct{}{}:
-		return true
-	case <-s.done:
-		return false
+	const reason = "too many connections: new ones wait until another ends"
+	if s.refusals.Allow(reason) {
+		s.Logger.Warn(reason, "limit", cap(slots))
+	}
+	for {
+		s.endStalled()
+		select {
+		case slots <- struct{}{}:
+			return true
+		case <-time.After(time.Second):
+		case <-s.done:
+			return false
+		}
 	}
 }
 
@@ -303,7 +312,7 @@ func (s *Server) handleConn(rawConn net.Conn) {
 	torStream, reply, err := s.openStream(gone, req, target)
 	early := stopWatching()
 	if err != nil {
-		s.logFailure("connect failed", err)
+		s.logFailure("connect failed", reply, err)
 		sendReply(conn, reply)
 		return
 	}
@@ -314,10 +323,7 @@ func (s *Server) handleConn(rawConn net.Conn) {
 	// Clear deadline for data relay phase (streams have their own timeouts)
 	_ = conn.SetDeadline(time.Time{})
 
-	if len(early) > 0 {
-		_, _ = torStream.Write(early) // relay finds out if this fails
-	}
-	s.logEnd(relay(conn, torStream))
+	s.logEnd(s.relay(conn, torStream, req, early))
 }
 
 // watch reads from the connection of an application that waits for its reply, which is
@@ -342,32 +348,23 @@ func watch(conn net.Conn) (gone context.Context, stop func() []byte) {
 }
 
 // relay copies data in both directions until one side closes, then passes the
-// close on to the other. It closes remote; the caller closes conn. The error is what
-// reading from remote ended with, or nil at the end of the data.
-func relay(conn net.Conn, remote io.ReadWriteCloser) error {
-	closeRemote := sync.OnceFunc(func() { _ = remote.Close() })
-
-	go func() {
-		if _, err := io.Copy(remote, conn); errors.Is(err, io.ErrClosedPipe) {
-			// The relay has ended the stream, but the end of the response may still
-			// be waiting to be read, and closing the stream would discard it. Leave
-			// that to the code below, which sees the end too. Until then, take what
-			// the application sends: it may not read before it has sent everything.
-			_, _ = io.Copy(io.Discard, conn)
-			return
-		}
-		// The application closed, and all it sent has been passed on. Tor
-		// streams have no half-close, so end the stream, as C Tor does.
-		closeRemote()
-	}()
+// close on to the other. early is what the application has sent already. relay closes
+// remote; the caller closes conn. The error is what reading from remote ended with, or
+// nil at the end of the data.
+func (s *Server) relay(conn net.Conn, remote io.ReadWriteCloser, req circpool.Request, early []byte) error {
+	up := startUpload(conn, remote, req, early)
+	s.trackUpload(up)
+	defer s.untrackUpload(up)
 
 	fromRemote := &stickyReader{r: remote}
 	_, _ = io.Copy(conn, fromRemote)
-	// If that stopped because the application is gone, an upload may still be
-	// on its way. Keep reading, and so keep the stream open, until the goroutine
-	// above has sent it all.
-	_, _ = io.Copy(io.Discard, fromRemote)
-	closeRemote()
+	if fromRemote.err == nil {
+		// The application is gone, but an upload may still be on its way. Keep reading,
+		// and so keep the stream open, until it has been sent.
+		up.appClosed()
+		_, _ = io.Copy(io.Discard, fromRemote)
+	}
+	up.closeStream()
 
 	// The destination closed. Closing conn while the application is still
 	// sending would reset it, which can destroy the last bytes of the response
@@ -375,12 +372,27 @@ func relay(conn net.Conn, remote io.ReadWriteCloser) error {
 	if c, ok := conn.(interface{ CloseWrite() error }); ok {
 		_ = c.CloseWrite()
 		_ = conn.SetReadDeadline(time.Now().Add(lingerTimeout))
-		_, _ = io.Copy(io.Discard, conn)
+		<-up.allRead
 	}
 	if fromRemote.err == io.EOF {
 		return nil
 	}
 	return fromRemote.err
+}
+
+func (s *Server) trackUpload(u *upload) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.uploads == nil {
+		s.uploads = make(map[*upload]struct{})
+	}
+	s.uploads[u] = struct{}{}
+}
+
+func (s *Server) untrackUpload(u *upload) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.uploads, u)
 }
 
 // logEnd logs why a stream ended, if data may be missing.
@@ -515,7 +527,7 @@ func (s *Server) handleOnion(conn net.Conn, req circpool.Request) {
 			return s.OnionHandler(req.Host, req.Port)
 		}
 	default:
-		s.Logger.Error("no handler for .onion addresses")
+		s.logFailure("onion connect failed", replyHostUnreachable, errors.New("no handler for .onion addresses"))
 		sendReply(conn, replyHostUnreachable)
 		return
 	}
@@ -526,8 +538,9 @@ func (s *Server) handleOnion(conn net.Conn, req circpool.Request) {
 		if gone.Err() != nil {
 			err = errAppGone
 		}
-		s.logFailure("onion connect failed", err)
-		sendReply(conn, s.onionReply(err))
+		reply := s.onionReply(err)
+		s.logFailure("onion connect failed", reply, err)
+		sendReply(conn, reply)
 		return
 	}
 
@@ -536,10 +549,7 @@ func (s *Server) handleOnion(conn net.Conn, req circpool.Request) {
 	// Clear deadline for data relay phase
 	_ = conn.SetDeadline(time.Time{})
 
-	if len(early) > 0 {
-		_, _ = rwc.Write(early) // relay finds out if this fails
-	}
-	s.logEnd(relay(conn, rwc))
+	s.logEnd(s.relay(conn, rwc, req, early))
 }
 
 func splitHostPort(target string) (string, uint16) {

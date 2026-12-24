@@ -130,8 +130,9 @@ type Circuit struct {
 	setupWg         sync.WaitGroup // tracks in-flight ReceiveRelaySetup calls
 
 	// Circuit-level flow control (protected by streamsMu)
-	circDataReceived int // DATA cells received since last circuit SENDME
-	circWindow       int // Circuit-level receive window (init 1000)
+	circDataReceived int       // DATA cells received since last circuit SENDME
+	circWindow       int       // Circuit-level receive window (init 1000)
+	windowUsedUp     time.Time // when TryDecrementCircuitWindow last took the end of it
 
 	dataSent      int      // DATA cells encrypted so far; guarded by wmu
 	sendMeDigests [][]byte // digests that the next circuit SENDMEs must carry, oldest first; guarded by streamsMu
@@ -883,7 +884,9 @@ func (c *Circuit) TryDecrementCircuitWindow() bool {
 	if c.circWindow <= 0 {
 		return false
 	}
-	c.circWindow--
+	if c.circWindow--; c.circWindow == 0 {
+		c.windowUsedUp = time.Now()
+	}
 	return true
 }
 
@@ -895,8 +898,15 @@ func (c *Circuit) RestoreCircuitWindow() {
 	c.streamsMu.Unlock()
 }
 
+// windowStall is how long the last relay can leave all DATA that the send window allows
+// without a SENDME, until the circuit gets no new streams. They could send nothing. A relay
+// that works sends one for each 50 kB, so this only is too short for an uplink that takes
+// minutes for that.
+const windowStall = 2 * time.Minute
+
 // AcceptsStreams reports whether new streams can be opened on the circuit. When it
-// is not done yet but its link has gone silent, only the streams it has go on.
+// is not done yet but its link has gone silent, or the last relay has stopped
+// acknowledging DATA, only the streams it has go on.
 func (c *Circuit) AcceptsStreams() bool {
 	var linkDone <-chan struct{}
 	if c.Link != nil { // It is nil in tests
@@ -910,8 +920,10 @@ func (c *Circuit) AcceptsStreams() bool {
 	case <-c.LinkSilent():
 		return false
 	default:
-		return true
 	}
+	c.streamsMu.RLock()
+	defer c.streamsMu.RUnlock()
+	return c.circWindow > 0 || time.Since(c.windowUsedUp) < windowStall
 }
 
 // LinkSilent returns a channel that is closed when the link of the circuit goes
