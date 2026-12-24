@@ -79,10 +79,13 @@ func startConn(t *testing.T, n *fakeNetwork) (app net.Conn, wait func()) {
 func TestAttemptsEndWhenApplicationIsGone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var app net.Conn
+		var n *fakeNetwork
 		ready := make(chan struct{})
-		n := newFakeNetwork(func(int, string) int {
+		n = newFakeNetwork(func(int, string) int {
 			<-ready
 			_ = app.Close()
+			n.mu.Unlock() // The server does not wait for the answer, so the test goes on
+			defer n.mu.Lock()
 			synctest.Wait() // until the server has noticed
 			return endReasonResolveFailed
 		})

@@ -233,3 +233,28 @@ func waitCircuitDone(t *testing.T, c *Circuit) {
 		t.Error("circuit was not ended")
 	}
 }
+
+// TestUsedUpWindowTakesNoNewStreams checks that a circuit whose last relay has stopped
+// acknowledging DATA gets no new streams, until it does so again.
+func TestUsedUpWindowTakesNoNewStreams(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _, _ := testDispatchCircuit(0x80000001)
+		check := func(when string, want bool) {
+			t.Helper()
+			if got := c.AcceptsStreams(); got != want {
+				t.Errorf("%s: AcceptsStreams() = %v, want %v", when, got, want)
+			}
+		}
+		time.Sleep(time.Hour)
+		for c.TryDecrementCircuitWindow() {
+		}
+		check("the window has just been used up", true)
+		time.Sleep(windowStall - time.Second)
+		c.TryDecrementCircuitWindow() // a stream that waits asks again
+		check("before the limit", true)
+		time.Sleep(time.Second)
+		check("after the limit", false)
+		c.RestoreCircuitWindow()
+		check("DATA can be sent again", true)
+	})
+}

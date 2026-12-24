@@ -185,7 +185,7 @@ func BeginDir(circ *circuit.Circuit) (*Stream, error) {
 // does. So the request can go out right behind RELAY_BEGIN_DIR, which saves a round trip.
 // C Tor does the same for its directory requests.
 func BeginDirEarly(circ *circuit.Circuit) (*Stream, error) {
-	s, err := request(circ, circuit.RelayBeginDir, nil)
+	s, err := request(context.Background(), circ, circuit.RelayBeginDir, nil)
 	if err == nil {
 		s.early = true
 	}
@@ -194,7 +194,7 @@ func BeginDirEarly(circ *circuit.Circuit) (*Stream, error) {
 
 // beginCommon contains the shared logic for BeginContext and BeginDir.
 func beginCommon(ctx context.Context, circ *circuit.Circuit, cmd uint8, payload []byte) (*Stream, error) {
-	s, err := request(circ, cmd, payload)
+	s, err := request(ctx, circ, cmd, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -207,9 +207,9 @@ func beginCommon(ctx context.Context, circ *circuit.Circuit, cmd uint8, payload 
 	return s, nil
 }
 
-// request sends the relay a command with a new stream ID. The answer arrives on the
-// stream that it returns.
-func request(circ *circuit.Circuit, cmd uint8, payload []byte) (*Stream, error) {
+// request sends the relay a command with a new stream ID, unless ctx is done first. The
+// answer arrives on the stream that it returns.
+func request(ctx context.Context, circ *circuit.Circuit, cmd uint8, payload []byte) (*Stream, error) {
 	s := &Stream{
 		Circuit:            circ,
 		streamWindow:       initStreamWindow,
@@ -224,7 +224,20 @@ func request(circ *circuit.Circuit, cmd uint8, payload []byte) (*Stream, error) 
 		return nil, fmt.Errorf("register stream: %w", err)
 	}
 
-	if err := circ.SendRelay(cmd, s.ID, payload); err != nil {
+	sent := make(chan error, 1)
+	go func() { sent <- circ.SendRelay(cmd, s.ID, payload) }()
+	select {
+	case err = <-sent:
+	case <-ctx.Done():
+		// The line to the relay is blocked. The relay may still get the command later, so
+		// end the stream after it.
+		go func() {
+			<-sent
+			_ = s.Close()
+		}()
+		return nil, fmt.Errorf("send relay cmd %d: %w", cmd, ctx.Err())
+	}
+	if err != nil {
 		circ.UnregisterStream(s.ID)
 		return nil, fmt.Errorf("send relay cmd %d: %w", cmd, err)
 	}
@@ -560,9 +573,24 @@ func (s *Stream) Close() error {
 		close(s.doneCh)
 	})
 
-	defer s.Circuit.UnregisterStream(s.ID)
 	if s.ended() != nil {
+		s.Circuit.UnregisterStream(s.ID)
 		return nil
 	}
-	return s.Circuit.SendRelay(circuit.RelayEnd, s.ID, []byte{EndReasonMisc})
+	sent := make(chan error, 1)
+	go func() {
+		err := s.Circuit.SendRelay(circuit.RelayEnd, s.ID, []byte{EndReasonMisc})
+		s.Circuit.UnregisterStream(s.ID)
+		sent <- err
+	}()
+	select {
+	case err := <-sent:
+		return err
+	case <-time.After(closeTimeout):
+		return nil
+	}
 }
+
+// closeTimeout is how long Close waits until END has been sent. While the line to the relay
+// is blocked, that can take minutes. It is sent later then, if the link still works.
+const closeTimeout = time.Second
