@@ -33,8 +33,9 @@ func (s *Server) handleResolve(conn net.Conn, req circpool.Request) {
 	}
 
 	var addr netip.Addr
-	gone, stopWatching := watch(conn)
-	reply, err := s.tryCircuits(gone, req, func(ctx context.Context, circ *circuit.Circuit) error {
+	up := s.startReading(conn, req)
+	defer s.untrackUpload(up)
+	reply, err := s.tryCircuits(up.gone, req, func(ctx context.Context, circ *circuit.Circuit) error {
 		addrs, err := stream.ResolveContext(ctx, circ, req.Host)
 		if err != nil {
 			return err
@@ -44,7 +45,7 @@ func (s *Server) handleResolve(conn net.Conn, req circpool.Request) {
 		}
 		return err
 	})
-	stopWatching()
+	up.stop()
 	if err != nil {
 		s.logFailure("resolve failed", reply, err)
 		sendReply(conn, reply)
