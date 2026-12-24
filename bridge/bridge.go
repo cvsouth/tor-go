@@ -37,7 +37,7 @@ const maxEncodedArgs = 2 * 255
 // with it is said without quoting it.
 func Parse(line string) (Line, error) {
 	items := strings.Fields(line)
-	if len(items) > 0 && strings.EqualFold(items[0], "Bridge") {
+	for len(items) > 0 && strings.EqualFold(items[0], "Bridge") { // More than one is a slip, as no transport has that name
 		items = items[1:]
 	}
 	var b Line
