@@ -7,6 +7,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync/atomic"
 
 	"github.com/cvsouth/tor-go/directory"
 )
@@ -17,8 +18,9 @@ import (
 // them, but not the address of this computer or the bridges, which hideOwnAddress takes out.
 
 // bridgeNames replaces what could tell others which bridges the user has. main sets it
-// before anything is logged.
-var bridgeNames = strings.NewReplacer()
+// before anything is logged. It is nil if there are none. Tests replace it while clients
+// from other tests may still log.
+var bridgeNames atomic.Pointer[strings.Replacer]
 
 var (
 	// relayMark matches what may be an IPv4 address, a relay's identity or key in
@@ -59,7 +61,10 @@ func isLoopback(mark string) bool {
 }
 
 func hideOwnAddress(text string) string {
-	return ownAddress.ReplaceAllString(bridgeNames.Replace(text), "")
+	if names := bridgeNames.Load(); names != nil {
+		text = names.Replace(text)
+	}
+	return ownAddress.ReplaceAllString(text, "")
 }
 
 // logOptions returns options for a log handler that passes all text through hide.

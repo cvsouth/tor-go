@@ -800,10 +800,10 @@ func TestBridgesAreSecret(t *testing.T) {
 	n.bridges[1].down.Store(true)
 	lines[2].Identity[0] ^= 1
 	lines[3].Identity = [20]byte{}
-	t.Cleanup(func() { bridgeNames = strings.NewReplacer() })
+	t.Cleanup(func() { bridgeNames.Store(nil) })
 
 	for i, line := range lines {
-		bridgeNames = hideBridges(lines[i : i+1])
+		bridgeNames.Store(hideBridges(lines[i : i+1]))
 		var errs []error
 		normal, debug := captureLogs(t, func(logger *slog.Logger) {
 			saved := slog.Default()
