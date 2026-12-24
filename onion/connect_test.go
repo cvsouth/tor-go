@@ -302,24 +302,27 @@ func TestConnectOnionService(t *testing.T) {
 // a service: a client that is only offered forgeries must not go near the
 // introduction point they name.
 func TestConnectOnionServiceForgedDescriptor(t *testing.T) {
-	svc, network, consensus := simulate(t)
-	forged := forgeDescriptor(t, svc)
-	network.hsdir = func(int) string { return forged }
+	synctest.Test(t, func(t *testing.T) {
+		svc, network, consensus := simulate(t)
+		forged := forgeDescriptor(t, svc)
+		network.hsdir = func(int) string { return forged }
 
-	conn, err := ConnectOnionService(svc.addr, 80, consensus, network, simLogger)
-	if err == nil {
-		_ = conn.Close()
-		t.Fatal("connected to a forged service")
-	}
-	if !strings.Contains(err.Error(), "not signed by the blinded key") {
-		t.Errorf("unexpected error: %v", err)
-	}
-	if n := network.builtTo("10.6.6.6"); n != 0 {
-		t.Errorf("built %d circuits to the forger's introduction point", n)
-	}
-	if network.hsdirs != hsdirNReplicas*hsdirSpreadFetch {
-		t.Errorf("asked %d HSDirs, want %d", network.hsdirs, hsdirNReplicas*hsdirSpreadFetch)
-	}
+		conn, err := ConnectOnionService(svc.addr, 80, consensus, network, simLogger)
+		if err == nil {
+			_ = conn.Close()
+			t.Fatal("connected to a forged service")
+		}
+		if !strings.Contains(err.Error(), "not signed by the blinded key") {
+			t.Errorf("unexpected error: %v", err)
+		}
+		synctest.Wait() // for what goes on in the background
+		if n := network.builtTo("10.6.6.6"); n != 0 {
+			t.Errorf("built %d circuits to the forger's introduction point", n)
+		}
+		if network.hsdirs != hsdirNReplicas*hsdirSpreadFetch {
+			t.Errorf("asked %d HSDirs, want %d", network.hsdirs, hsdirNReplicas*hsdirSpreadFetch)
+		}
+	})
 }
 
 // TestResolveOnionServiceBadHSDir checks that a bad reply from one HSDir leads
@@ -392,6 +395,7 @@ func TestConnectOnionServiceRetry(t *testing.T) {
 				if err != nil {
 					t.Fatalf("ConnectOnionService: %v", err)
 				}
+				synctest.Wait() // for what goes on in the background
 				if len(network.intros) != 2 || network.builtTo("") != 2 {
 					t.Errorf("%d introductions and %d rendezvous circuits, want 2 of each", len(network.intros), network.builtTo(""))
 				}
@@ -481,22 +485,25 @@ func TestConnectOnionServiceSilentTargets(t *testing.T) {
 }
 
 func TestConnectOnionServiceLimitsAttempts(t *testing.T) {
-	const intros = 20 // the most a descriptor may list
-	svc, network, consensus := simulateIntros(t, intros)
-	network.introduce = func(int) simDelivery { return simRefused }
+	synctest.Test(t, func(t *testing.T) {
+		const intros = 20 // the most a descriptor may list
+		svc, network, consensus := simulateIntros(t, intros)
+		network.introduce = func(int) simDelivery { return simRefused }
 
-	if _, err := ConnectOnionService(svc.addr, 80, consensus, network, simLogger); err == nil {
-		t.Fatal("connected although every introduction was refused")
-	}
-	if len(network.intros) != maxIntroAttempts {
-		t.Errorf("%d introductions, want %d", len(network.intros), maxIntroAttempts)
-	}
-	if n, limit := len(network.built), 1+2*maxIntroAttempts; n > limit {
-		t.Errorf("%d circuits, want at most %d", n, limit)
-	}
-	if n := network.openCircuits(); n != 0 {
-		t.Errorf("%d circuits left open", n)
-	}
+		if _, err := ConnectOnionService(svc.addr, 80, consensus, network, simLogger); err == nil {
+			t.Fatal("connected although every introduction was refused")
+		}
+		synctest.Wait() // for what goes on in the background
+		if len(network.intros) != maxIntroAttempts {
+			t.Errorf("%d introductions, want %d", len(network.intros), maxIntroAttempts)
+		}
+		if n, limit := len(network.built), 1+2*maxIntroAttempts; n > limit {
+			t.Errorf("%d circuits, want at most %d", n, limit)
+		}
+		if n := network.openCircuits(); n != 0 {
+			t.Errorf("%d circuits left open", n)
+		}
+	})
 }
 
 func TestConnectOnionServiceTimeout(t *testing.T) {
@@ -577,16 +584,19 @@ func TestMeetOnionServiceSkipsUnusable(t *testing.T) {
 		"bad link specifiers": func(ip *IntroPoint) { ip.LinkSpecifiers = nil },
 	} {
 		t.Run(name, func(t *testing.T) {
-			ip := usable
-			alter(&ip)
-			_, network, _ := simulate(t)
-			_, err := meetOnionService(&ConnectResult{IntroPoints: []IntroPoint{ip}}, maxIntroAttempts, network, simLogger)
-			if err == nil {
-				t.Error("no error")
-			}
-			if len(network.built) != 0 {
-				t.Errorf("built circuits to %q", network.built)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				ip := usable
+				alter(&ip)
+				_, network, _ := simulate(t)
+				_, err := meetOnionService(&ConnectResult{IntroPoints: []IntroPoint{ip}}, maxIntroAttempts, network, simLogger)
+				if err == nil {
+					t.Error("no error")
+				}
+				synctest.Wait() // for what goes on in the background
+				if len(network.built) != 0 {
+					t.Errorf("built circuits to %q", network.built)
+				}
+			})
 		})
 	}
 }
@@ -607,35 +617,39 @@ func TestConnectOnionServiceDoesNotLogService(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			svc, network, consensus := simulate(t)
-			if fail != nil {
-				fail(network)
-			}
-			var logs bytes.Buffer
-			logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-			conn, err := ConnectOnionService(svc.addr, 80, consensus, network, logger)
-			if err != nil {
-				logger.Error("onion connect failed", "error", err)
-			} else {
-				_ = conn.Close()
-			}
-			if (err != nil) != (fail != nil) || logs.Len() == 0 {
-				t.Fatalf("unexpected result: %v, logs %q", err, logs.String())
-			}
-			if fail == nil && strings.Contains(logs.String(), "level=INFO") {
-				t.Errorf("a normal visit is logged above debug level:\n%s", logs.String())
-			}
-			for what, secret := range map[string]string{
-				"address":            strings.TrimSuffix(svc.addr, ".onion"),
-				"blinded key":        base64.RawStdEncoding.EncodeToString(svc.blinded[:]),
-				"directories":        "10.1.0.", // all relays in the consensus
-				"introduction point": "10.2.0.1",
-				"rendezvous point":   "10.9.9.9",
-			} {
-				if strings.Contains(logs.String(), secret) {
-					t.Errorf("logs contain the service's %s:\n%s", what, logs.String())
+			synctest.Test(t, func(t *testing.T) {
+				svc, network, consensus := simulate(t)
+				if fail != nil {
+					fail(network)
 				}
-			}
+				var logs bytes.Buffer
+				logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+				conn, err := ConnectOnionService(svc.addr, 80, consensus, network, logger)
+				if err != nil {
+					logger.Error("onion connect failed", "error", err)
+				} else {
+					_ = conn.Close()
+				}
+				time.Sleep(circuitLinger) // until the circuit is closed too
+				synctest.Wait()           // for the last lines, which can come after the return
+				if (err != nil) != (fail != nil) || logs.Len() == 0 {
+					t.Fatalf("unexpected result: %v, logs %q", err, logs.String())
+				}
+				if fail == nil && strings.Contains(logs.String(), "level=INFO") {
+					t.Errorf("a normal visit is logged above debug level:\n%s", logs.String())
+				}
+				for what, secret := range map[string]string{
+					"address":            strings.TrimSuffix(svc.addr, ".onion"),
+					"blinded key":        base64.RawStdEncoding.EncodeToString(svc.blinded[:]),
+					"directories":        "10.1.0.", // all relays in the consensus
+					"introduction point": "10.2.0.1",
+					"rendezvous point":   "10.9.9.9",
+				} {
+					if strings.Contains(logs.String(), secret) {
+						t.Errorf("logs contain the service's %s:\n%s", what, logs.String())
+					}
+				}
+			})
 		})
 	}
 }

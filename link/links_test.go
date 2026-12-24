@@ -37,7 +37,9 @@ func newLinkNet(t *testing.T) *linkNet {
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		client, server := net.Pipe()
-		l := NewTestLink(cell.NewReader(bufio.NewReader(client)), cell.NewWriter(client))
+		l := NewTestLink(cell.NewReader(bufio.NewReader(client)), nil)
+		l.padder, l.Version = newPadder(client), minPaddingVersion
+		l.Writer = cell.NewWriter(l.padder)
 		l.conn = tls.Client(client, &tls.Config{MinVersion: tls.VersionTLS12})
 		t.Cleanup(func() { _ = l.Close(); _ = server.Close() })
 		n.dialed, n.relays = append(n.dialed, l), append(n.relays, server)

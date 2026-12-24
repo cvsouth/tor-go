@@ -104,7 +104,8 @@ type Link struct {
 	destroyOnce     sync.Once
 	lost            atomic.Bool // the link ended, or went silent, without the relay being told
 
-	watch *watch // nil unless Watch was called
+	watch  *watch  // nil unless Watch was called
+	padder *padder // nil for a test link
 }
 
 // ClaimCircID registers a circuit ID on this link. Returns false if already in use.
@@ -217,6 +218,7 @@ func (l *Link) runReadLoop() {
 		l.heard()
 
 		cmd := c.Command()
+		l.padder.received(cmd)
 
 		// Discard PADDING/VPADDING at the link level.
 		if cmd == cell.CmdPadding || cmd == cell.CmdVPadding {
@@ -313,7 +315,8 @@ func handshake(dial func(addr string) (net.Conn, error), addr string, expectedEd
 
 	br := bufio.NewReader(tlsConn)
 	cr := cell.NewReader(br)
-	cw := cell.NewWriter(tlsConn)
+	padding := newPadder(tlsConn)
+	cw := cell.NewWriter(padding)
 
 	// Step 2: VERSIONS exchange
 	versionsCell := cell.NewVersionsCell([]uint16{4, 5})
@@ -403,6 +406,7 @@ func handshake(dial func(addr string) (net.Conn, error), addr string, expectedEd
 		RelayAddr:            addr,
 		circuits:             make(map[uint32]*CircuitReceiver),
 		done:                 make(chan struct{}),
+		padder:               padding,
 	}
 
 	// From here on, only writes have deadlines.

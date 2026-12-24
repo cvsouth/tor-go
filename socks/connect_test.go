@@ -50,16 +50,21 @@ func (e *fakeExit) ReadCell() (cell.Cell, error) {
 }
 
 func (e *fakeExit) Write(p []byte) (int, error) {
-	c := cell.Cell(bytes.Clone(p))
+	for b := range slices.Chunk(bytes.Clone(p), cell.FixedCellLen) {
+		e.receive(b)
+	}
+	return len(p), nil
+}
+
+func (e *fakeExit) receive(c cell.Cell) {
 	if c.Command() == cell.CmdDestroy {
 		e.Close()
-		return len(p), nil
+		return
 	}
 	b := c.Payload()
 	streamID := binary.BigEndian.Uint16(b[3:])
 	data := b[11 : 11+int(binary.BigEndian.Uint16(b[9:]))]
 	e.network.receive(e, b[0], streamID, data)
-	return len(p), nil
 }
 
 func (e *fakeExit) Close() {

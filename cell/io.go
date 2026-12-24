@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"sync"
 )
 
 // Reader reads Tor cells from a buffered reader.
@@ -98,6 +99,11 @@ func ParseVersions(c Cell) []uint16 {
 // Writer writes Tor cells.
 type Writer struct {
 	w io.Writer
+
+	// Bulk is for those who write several cells at once with WriteCells. They must hold
+	// it from before they prepare the cells. So however many there are, a cell of
+	// somebody else waits for one such write at most.
+	Bulk sync.Mutex
 }
 
 func NewWriter(w io.Writer) *Writer {
@@ -106,5 +112,12 @@ func NewWriter(w io.Writer) *Writer {
 
 func (cw *Writer) WriteCell(c Cell) error {
 	_, err := cw.w.Write(c)
+	return err
+}
+
+// WriteCells writes several cells at once, one after the other in cells. On a link they
+// share a TLS record and a system call then.
+func (cw *Writer) WriteCells(cells []byte) error {
+	_, err := cw.w.Write(cells)
 	return err
 }

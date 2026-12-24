@@ -10,9 +10,10 @@ import (
 )
 
 const (
-	// maxBuilds is how many circuits a Client has built at the same time. C Tor has the
-	// same limit (MaxClientCircuitsPending), but does not count those to introduction and
-	// rendezvous points.
+	// maxBuilds is how many circuits a Client waits for at the same time. One that it has
+	// given up on no longer counts, although the CircuitBuilder can take a while longer to
+	// end it. C Tor has the same limit (MaxClientCircuitsPending), but does not count those
+	// to introduction and rendezvous points.
 	maxBuilds = 32
 	// maxTokenBuilds of them can be for one isolation token, so that others can go on
 	// when these all take long.
@@ -49,9 +50,9 @@ type buildQueue struct {
 	limited func() bool // Whether the limits of the guard apply
 
 	mu       sync.Mutex
-	waiting  [][]*timedBuilder // Those with the same token together, in the order of their turns
-	building []string          // The token of each build in progress
-	last     string            // The token that had the last turn
+	waiting  [][]*buildTurn // Those with the same token together, in the order of their turns
+	building []string       // The token of each build in progress
+	last     string         // The token that had the last turn
 	arrivals int
 	full     time.Time   // When a guard has forgotten all circuits so far
 	timer    *time.Timer // Calls next; nil until there was a wait
@@ -61,41 +62,60 @@ type buildQueue struct {
 	probeAt time.Time // When the next one may do that
 }
 
-// wait returns when b may build a circuit, or an error at the end of its context.
-// Call done after the build.
-func (q *buildQueue) wait(b *timedBuilder) error {
-	if err := b.ctx.Err(); err != nil {
-		return err
+// buildTurn is one build of a connection.
+type buildTurn struct {
+	*timedBuilder
+	begun bool          // The guard has created the circuit already
+	begin chan struct{} // Closed when the build may begin
+	probe bool          // It is for buildQueue.probing. Guarded by queue.mu.
+}
+
+// rank is lower for a turn that comes before others of its token. Connections finish
+// sooner if they do not all advance together, so among equals the first to arrive is
+// first. But one that needs more circuits than usual, as the service may be gone, comes
+// last. Caller must hold queue.mu.
+func (t *buildTurn) rank() int {
+	if t.begun {
+		return 0
 	}
+	return max(t.builds, connectBuilds)
+}
+
+// wait returns when b may build a circuit, or finish one that is begun, or an error at
+// the end of its context. Call done after the build.
+func (q *buildQueue) wait(b *timedBuilder, begun bool) (*buildTurn, error) {
+	if err := b.ctx.Err(); err != nil {
+		return nil, err
+	}
+	turn := &buildTurn{timedBuilder: b, begun: begun, begin: make(chan struct{})}
 	q.mu.Lock()
 	if b.arrival == 0 {
 		q.arrivals++
 		b.arrival = q.arrivals
 	}
-	b.turn = make(chan struct{})
-	if i := slices.IndexFunc(q.waiting, func(same []*timedBuilder) bool { return same[0].isolation == b.isolation }); i >= 0 {
-		q.waiting[i] = append(q.waiting[i], b)
+	if i := slices.IndexFunc(q.waiting, func(same []*buildTurn) bool { return same[0].isolation == b.isolation }); i >= 0 {
+		q.waiting[i] = append(q.waiting[i], turn)
 	} else {
-		q.waiting = append(q.waiting, []*timedBuilder{b})
+		q.waiting = append(q.waiting, []*buildTurn{turn})
 	}
 	q.next()
 	q.mu.Unlock()
 
 	select {
-	case <-b.turn:
-		return nil
+	case <-turn.begin:
+		return turn, nil
 	case <-b.ctx.Done():
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.remove(b) {
-		return cmp.Or(q.outage, errBuildLimit)
+	if q.remove(turn) {
+		return nil, cmp.Or(q.outage, errBuildLimit)
 	}
-	return nil // Its turn has just come
+	return turn, nil // It has just come
 }
 
 // done notes the outcome of a build that wait has allowed.
-func (q *buildQueue) done(b *timedBuilder, err error) {
+func (q *buildQueue) done(turn *buildTurn, err error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	unknown := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
@@ -103,17 +123,17 @@ func (q *buildQueue) done(b *timedBuilder, err error) {
 	case errors.Is(err, ErrNoEntry):
 		if q.outage == nil {
 			q.probeAt = time.Now() // The next guard may work
-		} else if b.probe {
+		} else if turn.probe {
 			q.probeAt = time.Now().Add(entryRetry)
 		}
 		q.outage = err
-	case err == nil, b.probe && !unknown: // It got past the guard
+	case err == nil, turn.probe && !unknown: // It got past the guard
 		q.outage = nil
 	}
-	if b.probe {
-		b.probe, q.probing = false, false
+	if turn.probe {
+		q.probing = false
 	}
-	i := slices.Index(q.building, b.isolation)
+	i := slices.Index(q.building, turn.isolation)
 	q.building = slices.Delete(q.building, i, i+1)
 	q.next()
 }
@@ -126,31 +146,30 @@ func (q *buildQueue) next() {
 			return
 		}
 		same := q.waiting[i]
-		if wait := q.untilNext(same[0].isolation); wait > 0 {
+		turn := slices.MinFunc(same, func(a, b *buildTurn) int {
+			return cmp.Or(cmp.Compare(a.rank(), b.rank()), cmp.Compare(a.arrival, b.arrival))
+		})
+		if wait := q.untilNext(turn); wait > 0 {
 			q.wake(wait)
 			return
 		}
 
-		// Connections finish sooner if they do not all advance together. But one that
-		// needs more circuits than usual, as the service may be gone, comes last.
-		b := slices.MinFunc(same, func(a, b *timedBuilder) int {
-			return cmp.Or(
-				cmp.Compare(max(a.builds, connectBuilds), max(b.builds, connectBuilds)),
-				cmp.Compare(a.arrival, b.arrival))
-		})
-		q.waiting = append(slices.Delete(q.waiting, i, i+1), same)
-		q.remove(b)
-		q.building = append(q.building, b.isolation)
-		q.last = b.isolation
-		q.count()
-		b.builds++
-		b.probe = q.outage != nil
-		q.probing = b.probe
-		close(b.turn)
+		if !turn.begun {
+			q.waiting = append(slices.Delete(q.waiting, i, i+1), same)
+			q.last = turn.isolation
+			q.count()
+			turn.builds++
+		}
+		q.remove(turn)
+		q.building = append(q.building, turn.isolation)
+		turn.probe = q.outage != nil
+		q.probing = turn.probe
+		close(turn.begin)
 	}
 }
 
-// nextToken returns which of q.waiting has the next turn, or -1 if none can. The one
+// nextToken returns which of q.waiting has the next turn, or -1 if none can. Circuits
+// that are begun come first, as they cost the guard nothing more. Otherwise the token
 // that had the last turn only gets it if no other can. Caller must hold q.mu.
 func (q *buildQueue) nextToken() int {
 	next := -1
@@ -164,20 +183,22 @@ func (q *buildQueue) nextToken() int {
 		if building >= maxTokenBuilds {
 			continue
 		}
-		if next = i; same[0].isolation != q.last {
-			break
+		if slices.ContainsFunc(same, func(turn *buildTurn) bool { return turn.begun }) {
+			return i
+		}
+		if next < 0 || q.waiting[next][0].isolation == q.last {
+			next = i
 		}
 	}
 	return next
 }
 
-// untilNext returns how long the token still has to wait for its turn. Caller must hold
-// q.mu.
-func (q *buildQueue) untilNext(token string) time.Duration {
+// untilNext returns how long turn still has to wait. Caller must hold q.mu.
+func (q *buildQueue) untilNext(turn *buildTurn) time.Duration {
 	var wait time.Duration
-	if q.limited() {
+	if q.limited() && !turn.begun {
 		burst := time.Duration(buildBurst)
-		if token == q.last { // and no other is waiting
+		if turn.isolation == q.last { // and no other is waiting
 			burst -= buildReserve
 		}
 		wait = time.Until(q.full.Add(-(burst - 1) * buildInterval))
@@ -214,11 +235,11 @@ func (q *buildQueue) wake(wait time.Duration) {
 	})
 }
 
-// remove takes b out of the queue, and reports whether it was there. Caller must hold
+// remove takes turn out of the queue, and reports whether it was there. Caller must hold
 // q.mu.
-func (q *buildQueue) remove(b *timedBuilder) bool {
+func (q *buildQueue) remove(turn *buildTurn) bool {
 	for i, same := range q.waiting {
-		if j := slices.Index(same, b); j >= 0 {
+		if j := slices.Index(same, turn); j >= 0 {
 			q.waiting[i] = slices.Delete(same, j, j+1)
 			if len(same) == 1 {
 				q.waiting = slices.Delete(q.waiting, i, i+1)

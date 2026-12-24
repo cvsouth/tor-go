@@ -442,7 +442,11 @@ func askForMicrodescriptors(
 	}
 	for server := range inTurn(servers) {
 		if err := fetch(server, consensus.Relays); err != nil {
-			logger.Warn("microdescriptor fetch failed", "directory", server.name, "error", err)
+			level := slog.LevelWarn
+			if directory.PathFraction(consensus) >= consensus.MinPathFraction() {
+				level = slog.LevelInfo // The client can do without the rest, such as relays too new for this cache
+			}
+			logger.Log(context.Background(), level, "microdescriptor fetch failed", "directory", server.name, "error", err)
 			continue
 		}
 		logger.Info("fetched microdescriptors", "directory", server.name, "still_missing", countMissingNtorKeys(consensus.Relays))
@@ -598,6 +602,7 @@ func (cb *circuitBuilder) currentConsensus() *directory.Consensus {
 }
 
 func (cb *circuitBuilder) setConsensus(consensus *directory.Consensus) {
+	cb.links.SetParams(consensus.Params)
 	cb.consensusMu.Lock()
 	defer cb.consensusMu.Unlock()
 	cb.consensus = consensus
@@ -626,6 +631,28 @@ const defaultSlowAttempt = 3 * time.Second
 // vanguards-lite has for clients: guard, second-layer relay, rendezvous point; or
 // guard, second-layer relay, middle, target.
 func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
+	return cb.buildOnionCircuit(nil, target)
+}
+
+// ExtendCircuit implements onion.Extender.
+func (cb *circuitBuilder) ExtendCircuit(built *onion.BuiltCircuit, target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
+	return cb.buildOnionCircuit(built, target)
+}
+
+// buildOnionCircuit makes the first attempt to reach target with ready, a circuit
+// without a target, if that is not nil.
+func (cb *circuitBuilder) buildOnionCircuit(ready *onion.BuiltCircuit, target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
+	begun := make(chan *onion.BuiltCircuit, 1)
+	if ready != nil {
+		begun <- ready
+	}
+	close(begun)
+	defer func() {
+		if unused, ok := <-begun; ok {
+			_ = unused.LinkCloser.Close()
+		}
+	}()
+
 	if c := cb.currentConsensus(); !c.ReasonablyLive() {
 		return nil, fmt.Errorf("%w: %w", onion.ErrNoEntry, checkClock(c))
 	}
@@ -637,11 +664,15 @@ func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.Bui
 	// The part that the target has no influence on is built first, with attempts of its
 	// own.
 	return cb.build(toTarget, func() (*unfinishedCircuit, error) {
-		built, err := cb.build(toMiddle, func() (*unfinishedCircuit, error) {
-			return cb.beginOnionCircuit(&target.NodeID)
-		})
-		if err != nil {
-			return nil, err
+		built, ok := <-begun
+		if !ok {
+			var err error
+			built, err = cb.build(toMiddle, func() (*unfinishedCircuit, error) {
+				return cb.beginOnionCircuit(&target.NodeID)
+			})
+			if err != nil {
+				return nil, err
+			}
 		}
 		return &unfinishedCircuit{built, []*descriptor.RelayInfo{target}}, nil
 	})
@@ -876,6 +907,7 @@ func (cb *circuitBuilder) extendCircuit(c *unfinishedCircuit) (*onion.BuiltCircu
 			return nil, fmt.Errorf("extend to hop %d: %w", hop, err)
 		}
 		c.LastHop = relay
+		c.Path = append(c.Path, relay.NodeID)
 	}
 
 	cb.logger.Debug("circuit built", "circID", fmt.Sprintf("0x%08x", c.Circuit.ID), "hops", len(c.Circuit.Hops))

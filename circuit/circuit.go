@@ -15,6 +15,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -279,6 +280,34 @@ func (c *Circuit) SendRelay(relayCmd uint8, streamID uint16, data []byte) error 
 	err = c.Link.Writer.WriteCell(relayCell)
 	c.wmu.Unlock()
 	return err
+}
+
+// SendData sends data on a stream, in as many DATA cells as it needs. They are written at
+// once, with no other cell of the link between them, so there should not be many. The
+// caller must have taken them all from the send windows.
+func (c *Circuit) SendData(streamID uint16, data []byte) error {
+	if len(data) <= MaxRelayDataLen {
+		return c.SendRelay(RelayData, streamID, data)
+	}
+	// This comes first, as the circuit's other streams need wmu.
+	c.Link.Writer.Bulk.Lock()
+	defer c.Link.Writer.Bulk.Unlock()
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	select {
+	case <-c.done:
+		return fmt.Errorf("circuit is destroyed")
+	default:
+	}
+	cells := make([]byte, 0, (len(data)/MaxRelayDataLen+1)*cell.FixedCellLen)
+	for chunk := range slices.Chunk(data, MaxRelayDataLen) {
+		relayCell, err := c.encryptRelayLocked(RelayData, streamID, chunk)
+		if err != nil {
+			return fmt.Errorf("encrypt relay: %w", err)
+		}
+		cells = append(cells, relayCell...)
+	}
+	return c.Link.Writer.WriteCells(cells)
 }
 
 // ReceiveRelaySetup reads and decrypts a relay cell from the circuit, bounded
