@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -33,11 +34,14 @@ type dirServer struct {
 	authority bool
 }
 
+// errNotConnected means that there was no circuit to a directory.
+var errNotConnected = errors.New("cannot connect")
+
 // request runs f with a circuit to the server.
 func (s dirServer) request(f func(*circuit.Circuit) error) error {
 	circ, l, err := s.connect()
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errNotConnected, err)
 	}
 	defer disconnect(circ, l)
 	return f(circ)
