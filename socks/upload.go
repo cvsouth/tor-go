@@ -85,7 +85,7 @@ func (u *upload) read() {
 		}
 		u.eof = err != nil
 		u.changed.Broadcast()
-		for len(u.data) >= maxReadAhead && !u.over {
+		for len(u.data) >= maxReadAhead {
 			u.changed.Wait()
 		}
 		room = min(len(buf), maxReadAhead-len(u.data))

@@ -123,16 +123,19 @@ func TestUploadAfterApplicationHasClosed(t *testing.T) {
 }
 
 // TestStalledUploadStays checks that an upload that waits is left alone as long as the
-// application is there.
+// application is there, and that the server does not read all of it meanwhile.
 func TestStalledUploadStays(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		app, done := startPipeRelay(&Server{}, newSlowStream(0), circpool.Request{}, nil)
-		_, _ = app.Write(make([]byte, 400))
-		time.Sleep(24 * time.Hour)
+		stream := newSlowStream(0)
+		app, done := startPipeRelay(&Server{}, stream, circpool.Request{}, nil)
+		_ = app.SetWriteDeadline(time.Now().Add(24 * time.Hour))
+		if n, _ := app.Write(make([]byte, 10*maxReadAhead)); n > 2*maxReadAhead {
+			t.Errorf("the server has read %d bytes", n)
+		}
 		if isDone(done) {
 			t.Error("the connection has ended")
 		}
-		_ = app.Close()
+		_, _ = stream.Close(), app.Close()
 		<-done
 	})
 }
@@ -282,26 +285,63 @@ func TestStalledUploadsMakeRoom(t *testing.T) {
 	}
 }
 
-// TestSlowUploadsAreNotEnded checks that uploads which get on keep their slots, even if a
-// new connection has to wait for that.
+// TestSlowUploadsAreNotEnded checks that uploads which get on, or have nothing to send for
+// now, keep their slots, even if a new connection has to wait for that.
 func TestSlowUploadsAreNotEnded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &slotServer{t: t, Server: Server{Logger: slog.New(slog.DiscardHandler)}, slots: make(chan struct{}, 3)}
-		var streams []*slowStream
-		for range 3 {
+		streams := []*slowStream{s.upload("", "idle.example", time.Millisecond)}
+		for range 2 {
 			streams = append(streams, s.upload("", "slow.example", stalledLimit-time.Second))
 		}
 		time.AfterFunc(time.Hour, func() { _ = streams[1].Close() })
 		start := time.Now()
 		streams = append(streams, s.upload("", "new.example", 0))
 		if d := time.Since(start); d < time.Hour {
-			t.Errorf("a slow upload was ended after %v", d)
+			t.Errorf("an upload was ended after %v", d)
 		}
 		for _, stream := range streams {
 			_ = stream.Close()
 		}
 		time.Sleep(time.Minute)
 	})
+}
+
+// TestStalledUploadIsEndedOnce checks that a stream which cannot be closed at once does not
+// keep the next stalled upload from being ended.
+func TestStalledUploadIsEndedOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &Server{Logger: slog.New(slog.DiscardHandler)}
+		closing := make(chan struct{})
+		var ended atomic.Int32
+		for range 2 {
+			app, _ := startPipeRelay(s, hangingStream{newSlowStream(0), closing}, circpool.Request{}, nil)
+			go func() {
+				_, _ = app.Write(make([]byte, 10*maxReadAhead))
+				ended.Add(1)
+			}()
+			time.Sleep(time.Second) // so that the first is the one that has waited longest
+		}
+		time.Sleep(stalledLimit)
+		s.endStalled()
+		s.endStalled()
+		close(closing)
+		synctest.Wait()
+		if n := ended.Load(); n != 2 {
+			t.Errorf("%d uploads were ended, want 2", n)
+		}
+	})
+}
+
+// hangingStream is a stream that does not close until a channel is closed.
+type hangingStream struct {
+	*slowStream
+	closing chan struct{}
+}
+
+func (s hangingStream) Close() error {
+	<-s.closing
+	return s.slowStream.Close()
 }
 
 // TestFailuresDoNotFillLog checks that requests which fail all the time are logged now and

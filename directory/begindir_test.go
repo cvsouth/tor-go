@@ -8,9 +8,13 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/cvsouth/tor-go/cell"
+	"github.com/cvsouth/tor-go/link"
 )
 
 func TestFetchViaBeginDirNilCircuit(t *testing.T) {
@@ -427,6 +431,34 @@ func TestFetchViaBeginDirTimeLimitWhileWriting(t *testing.T) {
 			t.Fatalf("got %q, error %v, want a timeout", body, err)
 		}
 	})
+}
+
+// blockedLine takes one cell for the directory, and no more until it is opened.
+type blockedLine struct {
+	*fakeDirectory
+	full atomic.Bool
+	open chan struct{}
+}
+
+func (l *blockedLine) Write(b []byte) (int, error) {
+	if l.full.Swap(true) {
+		<-l.open
+	}
+	return l.fakeDirectory.Write(b)
+}
+
+// The limits also hold if the line to the relay is blocked after RELAY_BEGIN_DIR, so that
+// the request itself cannot be sent.
+func TestFetchViaBeginDirTimeLimitOnBlockedLine(t *testing.T) {
+	circ, d := newFakeDirectory(t, func(string, io.Writer) {})
+	line := &blockedLine{fakeDirectory: d, open: make(chan struct{})}
+	circ.Link = &link.Link{Writer: cell.NewWriter(line)}
+	time.AfterFunc(3*time.Second, func() { close(line.open) })
+	start := time.Now()
+	_, err := fetchViaBeginDir(circ, "/test", heldConsensus{}, 1024, start.Add(10*time.Millisecond))
+	if took := time.Since(start); !errors.Is(err, errFetchTimeout) || took > 2*time.Second {
+		t.Errorf("error %v after %v, want a timeout at once", err, took)
+	}
 }
 
 func TestReadHTTPResponseUnboundedHeaders(t *testing.T) {

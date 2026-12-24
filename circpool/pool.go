@@ -102,25 +102,10 @@ func (e *poolEntry) isHealthy(maxAge time.Duration) bool {
 	return true
 }
 
-// destroyTimeout is how long destroy waits for the guard to take the DESTROY
-// cell before it closes the link anyway.
-const destroyTimeout = 2 * time.Second
-
-// destroy tears down the circuit and closes the link. A guard that has stopped
-// reading blocks the DESTROY cell for as long as the link is open, so the wait
-// for it is bounded; closing the link then ends the blocked write.
+// destroy tears down the circuit and closes the link. That takes up to a second if the
+// guard has stopped reading.
 func (e *poolEntry) destroy() {
-	sent := make(chan struct{})
-	go func() {
-		defer close(sent)
-		_ = e.circ.Destroy()
-	}()
-	timer := time.NewTimer(destroyTimeout)
-	defer timer.Stop()
-	select {
-	case <-sent:
-	case <-timer.C:
-	}
+	_ = e.circ.Destroy()
 	if e.closer != nil {
 		_ = e.closer.Close()
 	}
@@ -446,7 +431,7 @@ func (p *Pool) Close() {
 		p.mu.Unlock()
 
 		// Destroy them outside the lock and at the same time, because each
-		// one can take up to destroyTimeout.
+		// one can take a second.
 		var wg sync.WaitGroup
 		for _, entry := range entries {
 			wg.Go(entry.destroy)
@@ -670,7 +655,7 @@ func (p *Pool) evictExpired() {
 	p.mu.Unlock()
 
 	for _, entry := range evicted {
-		entry.destroy()
+		p.wg.Go(entry.destroy) // builds must not wait for it
 	}
 
 	if len(evicted) > 0 {

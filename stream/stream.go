@@ -238,7 +238,12 @@ func request(ctx context.Context, circ *circuit.Circuit, cmd uint8, payload []by
 		return nil, fmt.Errorf("send relay cmd %d: %w", cmd, ctx.Err())
 	}
 	if err != nil {
-		circ.UnregisterStream(s.ID)
+		select {
+		case <-circ.LinkSilent(): // The command may be sent later in this case too
+			_ = s.Close()
+		default:
+			circ.UnregisterStream(s.ID)
+		}
 		return nil, fmt.Errorf("send relay cmd %d: %w", cmd, err)
 	}
 	return s, nil
@@ -573,24 +578,9 @@ func (s *Stream) Close() error {
 		close(s.doneCh)
 	})
 
+	defer s.Circuit.UnregisterStream(s.ID)
 	if s.ended() != nil {
-		s.Circuit.UnregisterStream(s.ID)
 		return nil
 	}
-	sent := make(chan error, 1)
-	go func() {
-		err := s.Circuit.SendRelay(circuit.RelayEnd, s.ID, []byte{EndReasonMisc})
-		s.Circuit.UnregisterStream(s.ID)
-		sent <- err
-	}()
-	select {
-	case err := <-sent:
-		return err
-	case <-time.After(closeTimeout):
-		return nil
-	}
+	return s.Circuit.SendRelay(circuit.RelayEnd, s.ID, []byte{EndReasonMisc})
 }
-
-// closeTimeout is how long Close waits until END has been sent. While the line to the relay
-// is blocked, that can take minutes. It is sent later then, if the link still works.
-const closeTimeout = time.Second
