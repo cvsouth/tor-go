@@ -89,7 +89,7 @@ tor-client -onion-auth-dir ~/.daphne/onion-auth -onion-auth-key <address>.onion
 # descriptor:x25519:...
 ```
 
-This prints the public key and keeps the private key in the directory. Send the public key to the owner of the service, who has to add it to the clients that the service lets in. For C Tor, it is the content of a file such as `authorized_clients/alice.auth` in the directory of the service.
+This prints the public key and keeps the private key in the directory. While the command runs, other users of the computer can see the address in the list of processes, and your shell keeps it in its history. Send the public key to the owner of the service, who has to add it to the clients that the service lets in. For C Tor, it is the content of a file such as `authorized_clients/alice.auth` in the directory of the service.
 
 If the owner gave you a private key instead, put it into a file in the directory. Its name has to end in `.auth_private`, and its content is one line, with the address without `.onion`:
 

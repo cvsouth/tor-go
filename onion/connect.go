@@ -138,11 +138,31 @@ func resolve(pubkey, blindedKey [32]byte, consensus *directory.Consensus, minRev
 	return fetchDescriptorFromHSDirs(hsdirs, blindedKey, open, cb)
 }
 
-// fetchDescriptorFromHSDirs asks the HSDirs in turn until one returns a descriptor that
-// open accepts. HSDirs are not trusted: a bad reply is treated like no reply.
+// fetchDescriptorFromHSDirs returns the service's descriptor.
+//
+// If it does not let this client in, it can be an old one, from before the owner did so: an
+// HSDir may have missed the new one, or keep it to itself. So the client also asks the next
+// HSDir that has one, and the newer of the two counts. C Tor asks only one HSDir, but not the
+// same one again within 15 minutes, so its next attempt finds out. Whether the client has a
+// key must make no difference here, as the service may see how many HSDirs are asked.
 func fetchDescriptorFromHSDirs(hsdirs []*directory.Relay, blindedKey [32]byte, open func(text string) (*ConnectResult, error), cb CircuitBuilder) (*ConnectResult, error) {
+	result, others, err := askHSDirs(hsdirs, blindedKey, open, cb)
+	if !errors.Is(err, ErrNeedsClientKey) && !errors.Is(err, ErrWrongClientKey) {
+		return result, err
+	}
+	second, _, secondErr := askHSDirs(others, blindedKey, open, cb)
+	if secondErr != nil || second.Descriptor.RevisionCounter < result.Descriptor.RevisionCounter {
+		return nil, err
+	}
+	return second, nil
+}
+
+// askHSDirs asks the HSDirs in turn until one returns a descriptor that open accepts, or
+// that does not let this client in. It also returns the HSDirs that it did not ask. They are
+// not trusted: a bad reply is treated like no reply.
+func askHSDirs(hsdirs []*directory.Relay, blindedKey [32]byte, open func(text string) (*ConnectResult, error), cb CircuitBuilder) (*ConnectResult, []*directory.Relay, error) {
 	var lastErr error
-	for _, hsdir := range hsdirs {
+	for i, hsdir := range hsdirs {
 		text, err := fetchFromHSDir(hsdir, blindedKey, cb)
 		if err != nil {
 			lastErr = err
@@ -150,20 +170,19 @@ func fetchDescriptorFromHSDirs(hsdirs []*directory.Relay, blindedKey [32]byte, o
 		}
 		result, err := open(text)
 		if err == nil || errors.Is(err, ErrNeedsClientKey) || errors.Is(err, ErrWrongClientKey) {
-			// Such an error comes from the service, as it has signed the descriptor. So,
-			// like C Tor, do not ask the other HSDirs, which have the same one.
-			return result, err
+			return result, hsdirs[i+1:], err
 		}
 		lastErr = err
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no reachable HSDirs")
 	}
-	return nil, fmt.Errorf("failed to fetch descriptor from all HSDirs: %w", lastErr)
+	return nil, nil, fmt.Errorf("failed to fetch descriptor from all HSDirs: %w", lastErr)
 }
 
 // openDescriptor authenticates and decrypts a descriptor, which must not be older than
 // minRevision. It calls clientKey for the client's key, or nil, if the service needs one.
+// If it can authenticate the descriptor but not decrypt it, the result has only that.
 func openDescriptor(text string, blindedKey, subcred [32]byte, minRevision uint64, clientKey func() *ecdh.PrivateKey) (*ConnectResult, error) {
 	outer, err := ParseDescriptorOuter(text, blindedKey, time.Now())
 	if err != nil {
@@ -175,7 +194,7 @@ func openDescriptor(text string, blindedKey, subcred [32]byte, minRevision uint6
 
 	introPoints, err := decryptDescriptor(outer, blindedKey, subcred, clientKey)
 	if err != nil {
-		return nil, fmt.Errorf("decrypt descriptor: %w", err)
+		return &ConnectResult{Descriptor: outer}, fmt.Errorf("decrypt descriptor: %w", err)
 	}
 
 	if len(introPoints) == 0 {
