@@ -5,9 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
-	"slices"
-	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -141,29 +138,6 @@ func (w clockWatch) jump() time.Duration {
 	return timeOfDay().Sub(w.clock) - time.Since(w.start)
 }
 
-// hasNetwork reports whether there is a route to a directory authority or, in case
-// only those are blocked, to the rest of the Internet.
-func hasNetwork() bool {
-	addrs := []string{"192.0.2.1:9"} // reserved for documentation
-	for _, auth := range directory.DirAuthorities {
-		addrs = append(addrs, net.JoinHostPort(auth.Address, strconv.Itoa(int(auth.ORPort))))
-	}
-	return hasRoute(addrs)
-}
-
-// hasRoute reports whether there is a route to any of the addresses. To connect a
-// UDP socket looks that up without sending anything.
-func hasRoute(addrs []string) bool {
-	return slices.ContainsFunc(addrs, func(addr string) bool {
-		conn, err := net.Dial("udp", addr)
-		if err != nil {
-			return false
-		}
-		_ = conn.Close()
-		return true
-	})
-}
-
 // notReady tells the user why the client has not started and what it waits for. The
 // error is nil if only the network connection is missing.
 func notReady(err error, offline bool, wait time.Duration) string {
@@ -171,7 +145,7 @@ func notReady(err error, offline bool, wait time.Duration) string {
 	var clock *clockError
 	switch {
 	case offline:
-		reason, next = "there is no IPv4 network connection.", "It will start when there is one."
+		reason, next = "there is no network connection.", "It will start when there is one."
 	case errors.As(err, &clock) && clock.slow():
 		reason += "\nPlease check the date, the time and the time zone."
 	case clock != nil:

@@ -60,11 +60,28 @@ func TestConsensusServers(t *testing.T) {
 			if tc.consensus != nil {
 				tc.consensus.Relays = []directory.Relay{pathRelay(1, "10.1.0.1", directory.RelayFlags{V2Dir: true})}
 			}
-			got := kinds(consensusServers(&circuitBuilder{consensus: tc.consensus, logger: testLogger()}))
+			cb := &circuitBuilder{consensus: tc.consensus, logger: testLogger()}
+			cb.network.find = onlyIPv4.routes
+			got := kinds(consensusServers(cb))
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("asks %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestDirectoryAuthoritiesOverIPv6 checks which authorities a client without IPv4 asks.
+func TestDirectoryAuthoritiesOverIPv6(t *testing.T) {
+	var got []string
+	for _, server := range directoryAuthorities(true, testLogger()) {
+		if !server.authority || server.oneRequest || server.connect == nil {
+			t.Errorf("%s: not set up as an authority: %+v", server.name, server)
+		}
+		got = append(got, server.name)
+	}
+	slices.Sort(got)
+	if want := []string{"authority dannenberg", "authority gabelmoo", "authority maatuska", "authority tor26"}; !slices.Equal(got, want) {
+		t.Errorf("asks %q, want %q", got, want)
 	}
 }
 

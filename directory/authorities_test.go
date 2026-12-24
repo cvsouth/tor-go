@@ -14,6 +14,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -86,6 +88,23 @@ func TestDirAuthoritiesPortsNonZero(t *testing.T) {
 		if auth.DirPort == 0 {
 			t.Fatalf("%s: DirPort is 0", auth.Nickname)
 		}
+	}
+}
+
+// TestDirAuthoritiesIPv6 checks which authorities C Tor has an IPv6 address for.
+func TestDirAuthoritiesIPv6(t *testing.T) {
+	var got []string
+	for _, auth := range DirAuthorities {
+		if auth.IPv6 == (netip.AddrPort{}) {
+			continue
+		}
+		got = append(got, auth.Nickname)
+		if ip := auth.IPv6.Addr(); !ip.Is6() || ip.Is4In6() || !ip.IsGlobalUnicast() || ip.IsPrivate() || auth.IPv6.Port() == 0 {
+			t.Errorf("%s: %s is not an address on the Internet with a port", auth.Nickname, auth.IPv6)
+		}
+	}
+	if want := []string{"tor26", "gabelmoo", "dannenberg", "maatuska"}; !slices.Equal(got, want) {
+		t.Errorf("authorities with IPv6: %q, want %q", got, want)
 	}
 }
 

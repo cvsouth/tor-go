@@ -75,7 +75,8 @@ func main() {
 	cb.guards.Dir, cb.guards.Logger = cache.Dir, logger // before bootstrap, which may build circuits
 	requests := newAppRequests()
 	go func() {
-		startUp(func() error { return bootstrap(consensusFromCache(cache), cb, cache) }, hasNetwork, requests)
+		cb.network.waitAtStart()
+		startUp(func() error { return bootstrap(consensusFromCache(cache), cb, cache) }, cb.network.online, requests)
 		close(requests.started)
 		sayReady(ln.Addr())
 		refreshConsensus(context.Background(), cb, func() (*directory.Consensus, error) {
@@ -83,7 +84,7 @@ func main() {
 		}, func(consensus *directory.Consensus) {
 			askForMicrodescriptors(fetchMicrodescs, directoryCachesFor(cb, consensus, 1), consensus, nil, logger)
 			saveMicrodescriptors(consensus, cache, logger)
-		}, hasNetwork, requests)
+		}, cb.network.online, requests)
 	}()
 	pool := circpool.NewPool(&poolBuilder{cb: cb, requests: requests}, circpool.PoolConfig{Size: 3, Logger: logger})
 	assigner := circpool.NewAssigner(pool)
@@ -399,7 +400,7 @@ func populateMicrodescriptors(consensus *directory.Consensus, cb *circuitBuilder
 		setFirstConsensus(cb, consensus)
 		return directoryCachesFor(cb, consensus, maxDirCaches)
 	}
-	err := fetchMissingMicrodescriptors(fetchMicrodescs, caches, directoryAuthorities(cb.logger), consensus, cb.logger)
+	err := fetchMissingMicrodescriptors(fetchMicrodescs, caches, directoryAuthorities(cb.network.overIPv6(), cb.logger), consensus, cb.logger)
 
 	ntorCount := countNtorKeys(consensus.Relays)
 	fmt.Printf("  %d relays with ntor keys\n", ntorCount)
@@ -608,6 +609,7 @@ type circuitBuilder struct {
 	consensusMu sync.RWMutex
 	consensus   *directory.Consensus // replaced by refreshConsensus, so read it with currentConsensus
 	logger      *slog.Logger
+	network     routeWatch
 	guards      pathselect.Guards
 	vanguards   pathselect.Vanguards
 	links       link.Links // to the guards
@@ -618,6 +620,7 @@ type circuitBuilder struct {
 
 func newCircuitBuilder(logger *slog.Logger) *circuitBuilder {
 	cb := &circuitBuilder{logger: logger}
+	cb.guards.OverIPv6 = cb.network.overIPv6
 	cb.links.OnSilent = func(relay link.Relay, opened time.Time) { cb.guards.Silent(relay.Identity, relay.Addr, opened) }
 	return cb
 }

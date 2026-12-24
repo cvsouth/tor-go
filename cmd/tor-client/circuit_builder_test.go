@@ -261,6 +261,7 @@ func (r *loopbackRelay) circuitBuilder() *circuitBuilder {
 	guard := relay("127.0.0.1", uint16(r.ln.Addr().(*net.TCPAddr).Port), r.identity, directory.RelayFlags{Guard: true})
 	guard.Ed25519ID = [32]byte(r.edID)
 	cb := newCircuitBuilder(testLogger())
+	cb.network.find = onlyIPv4.routes
 	cb.consensus = &directory.Consensus{ValidUntil: time.Now().Add(time.Hour), Relays: []directory.Relay{
 		guard,
 		relay("10.1.0.1", 9001, [20]byte{1}, directory.RelayFlags{}),
