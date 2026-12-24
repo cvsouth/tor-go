@@ -137,7 +137,7 @@ func TestReadConnectIPv4(t *testing.T) {
 	defer func() { _ = client.Close() }()
 	defer func() { _ = server.Close() }()
 
-	s := &Server{}
+	s := &Server{Logger: slog.New(slog.DiscardHandler)}
 	type result struct {
 		target string
 		err    error
@@ -185,7 +185,7 @@ func TestReadConnectIPv6(t *testing.T) {
 				reply <- b
 			}()
 
-			_, target, err := (&Server{}).readRequest(server)
+			_, target, err := (&Server{Logger: slog.New(slog.DiscardHandler)}).readRequest(server)
 			_ = server.Close()
 			if target != tt.target || (err != nil) != (tt.target == "") {
 				t.Errorf("readRequest = %q, %v; want %q", target, err, tt.target)
