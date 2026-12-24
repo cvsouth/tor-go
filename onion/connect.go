@@ -237,6 +237,13 @@ func TimePeriodFromConsensus(consensus *directory.Consensus) int64 {
 	return TimePeriod(consensus.ValidAfter, defaultTimePeriodLength)
 }
 
+// PeriodOver reports whether services no longer publish descriptors for the time period
+// of the consensus. They stop half a time period after its end (rend-spec-v3, WHEN-HSDESC).
+func PeriodOver(consensus *directory.Consensus, now time.Time) bool {
+	const half = defaultTimePeriodLength / 2 * time.Minute
+	return TimePeriodFromConsensus(consensus) < TimePeriod(now.Add(-half), defaultTimePeriodLength)
+}
+
 // CurrentTimePeriod computes the time period from the current time.
 // Prefer TimePeriodFromConsensus when a consensus is available.
 func CurrentTimePeriod() int64 {
@@ -273,6 +280,15 @@ type Extender interface {
 	// ExtendCircuit is like BuildCircuit, but uses a circuit that BuildCircuit built
 	// without a target, and closes it if that fails.
 	ExtendCircuit(built *BuiltCircuit, target *descriptor.RelayInfo) (*BuiltCircuit, error)
+}
+
+// A ContextBuilder is a CircuitBuilder that can be told when a circuit is no longer needed.
+// A Client then uses this method for all circuits.
+type ContextBuilder interface {
+	// BuildCircuitContext is like BuildCircuit, or like ExtendCircuit if begun is not nil,
+	// which it only is for an Extender. When ctx is done, it should begin no more circuits
+	// and return once the one in progress has ended. The Client closes that if it was built.
+	BuildCircuitContext(ctx context.Context, begun *BuiltCircuit, target *descriptor.RelayInfo) (*BuiltCircuit, error)
 }
 
 // ErrNoEntry means that a CircuitBuilder did not get past the first relay, for example
@@ -355,7 +371,7 @@ func (b *timedBuilder) finish(begun *BuiltCircuit, target *descriptor.RelayInfo)
 		if err != nil {
 			return nil, fmt.Errorf("build circuit: %w", err)
 		}
-		built, err := b.build(begun, target)
+		built, err := b.build(turn, begun, target)
 		b.queue.done(turn, err)
 		if !errors.Is(err, ErrNoEntry) {
 			return built, err
@@ -364,7 +380,7 @@ func (b *timedBuilder) finish(begun *BuiltCircuit, target *descriptor.RelayInfo)
 	}
 }
 
-func (b *timedBuilder) build(begun *BuiltCircuit, target *descriptor.RelayInfo) (*BuiltCircuit, error) {
+func (b *timedBuilder) build(turn *buildTurn, begun *BuiltCircuit, target *descriptor.RelayInfo) (*BuiltCircuit, error) {
 	ctx := b.ctx
 	if target != nil {
 		var cancel context.CancelFunc
@@ -372,6 +388,10 @@ func (b *timedBuilder) build(begun *BuiltCircuit, target *descriptor.RelayInfo) 
 		defer cancel()
 	}
 	built, err := within(ctx, func() (*BuiltCircuit, error) {
+		defer close(turn.ended)
+		if builder, ok := b.builder.(ContextBuilder); ok {
+			return builder.BuildCircuitContext(ctx, begun, target)
+		}
 		if begun != nil {
 			return b.builder.(Extender).ExtendCircuit(begun, target)
 		}

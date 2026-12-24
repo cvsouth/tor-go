@@ -131,6 +131,9 @@ func TestClientCircuitsOfFailedVisit(t *testing.T) {
 					t.Errorf("it took %d circuits, want %d", n, tt.circuits)
 				}
 				c.checkOpen(0)
+				if n := c.known(); n != 0 {
+					t.Error("the client remembers a service that it did not reach")
+				}
 			})
 		})
 	}

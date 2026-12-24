@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -406,6 +407,48 @@ func TestExtendOnionCircuitWithoutNetwork(t *testing.T) {
 			}
 			waitFor(t, "the circuit to be closed", closer.closed)
 		})
+	}
+}
+
+// TestOnionCircuitNoLongerNeeded checks that no more attempts to build a circuit begin if
+// nobody needs it, whether the first one fails or gets no answer.
+func TestOnionCircuitNoLongerNeeded(t *testing.T) {
+	for _, answer := range []extendAnswer{extendRefused, extendIgnored} {
+		for hops, before := range map[int]string{1: "the rendezvous point", 2: "the middle relay", 3: "the target"} {
+			cb, log := onionNet(t)
+			cb.slowAttempt = 100 * time.Millisecond
+			var target *descriptor.RelayInfo
+			if hops > 1 {
+				target = serviceRelay(cb, 200)
+			}
+			begun := make(chan struct{}, 100)
+			log.answer = func(path [][20]byte) extendAnswer {
+				if len(path) == 1 {
+					begun <- struct{}{}
+				}
+				if len(path) < hops {
+					return extendWorks
+				}
+				return answer
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			ended := make(chan struct{})
+			go func() {
+				defer close(ended)
+				if _, err := cb.BuildCircuitContext(ctx, nil, target); err == nil {
+					t.Error("no error")
+				}
+			}()
+			if answer == extendRefused {
+				waitFor(t, "the build to end", ended)
+			} else { // The wait for the answer takes too long
+				time.Sleep(5 * cb.slowAttempt)
+			}
+			if n := len(begun); n != 1 {
+				t.Errorf("stopped before %s, answer %v: %d circuits were begun, want 1", before, answer, n)
+			}
+		}
 	}
 }
 
