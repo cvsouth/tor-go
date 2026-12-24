@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -82,6 +83,13 @@ func TestDirectoryAuthoritiesOverIPv6(t *testing.T) {
 	slices.Sort(got)
 	if want := []string{"authority dannenberg", "authority gabelmoo", "authority maatuska", "authority tor26"}; !slices.Equal(got, want) {
 		t.Errorf("asks %q, want %q", got, want)
+	}
+
+	defer func(real []directory.DirAuthority) { directory.DirAuthorities = real }(directory.DirAuthorities)
+	directory.DirAuthorities = []directory.DirAuthority{{Nickname: "test", Address: "127.0.0.1", ORPort: 1, DirPort: 1, IPv6: netip.MustParseAddrPort("[::1]:1")}}
+	_, _, err := directoryAuthorities(true, testLogger())[0].connect() // Nobody listens there
+	if err == nil || !strings.Contains(err.Error(), "handshake with test ([::1]:1)") {
+		t.Errorf("does not connect to the IPv6 address: %v", err)
 	}
 }
 

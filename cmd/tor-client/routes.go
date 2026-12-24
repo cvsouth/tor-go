@@ -1,7 +1,6 @@
 package main
 
 import (
-	"cmp"
 	"fmt"
 	"net"
 	"net/netip"
@@ -125,8 +124,8 @@ func routesTo(addrs []netip.AddrPort) (ipv4, ipv6 bool) {
 		if addr.Addr().Is4() {
 			from = &from4
 		}
-		if !from.IsValid() || from.IsLinkLocalUnicast() {
-			*from = cmp.Or(routeFrom(addr), *from)
+		if !from.IsValid() {
+			*from = routeFrom(addr)
 		}
 	}
 	return usable(from4, from6)
@@ -151,5 +150,5 @@ func routeFrom(addr netip.AddrPort) netip.Addr {
 // route that leads nowhere. That does not count for IPv6, nor for IPv4 if there is IPv6.
 func usable(from4, from6 netip.Addr) (ipv4, ipv6 bool) {
 	ipv6 = from6.IsValid() && !from6.IsLinkLocalUnicast()
-	return from4.IsValid() && !(ipv6 && from4.IsLinkLocalUnicast()), ipv6
+	return from4.IsValid() && (!ipv6 || !from4.IsLinkLocalUnicast()), ipv6
 }
