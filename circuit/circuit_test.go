@@ -1,11 +1,16 @@
 package circuit
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha1"
+	"strings"
 	"testing"
 
+	"github.com/cvsouth/tor-go/cell"
+	"github.com/cvsouth/tor-go/descriptor"
+	"github.com/cvsouth/tor-go/link"
 	"github.com/cvsouth/tor-go/ntor"
 )
 
@@ -131,6 +136,19 @@ func TestRelayEarlyBudget(t *testing.T) {
 	err := circ.SendRelayEarly(nil)
 	if err == nil {
 		t.Fatal("expected RELAY_EARLY budget exhausted error")
+	}
+}
+
+// TestExtendWithoutRelayEarlyBudget checks that Extend fails at once when the circuit has
+// sent as many RELAY_EARLY cells as relays accept. They refuse EXTEND2 in any other cell.
+func TestExtendWithoutRelayEarlyBudget(t *testing.T) {
+	var sent bytes.Buffer
+	circ, _, _ := testDispatchCircuit(0x80000001)
+	circ.Link = &link.Link{Writer: cell.NewWriter(&sent)}
+	circ.RelayEarlySent = MaxRelayEarly
+	err := circ.Extend(&descriptor.RelayInfo{Address: "192.0.2.1", ORPort: 9001}, nil)
+	if err == nil || !strings.Contains(err.Error(), "budget") || sent.Len() > 0 {
+		t.Fatalf("Extend = %v and sent %d bytes, want an error about the budget and nothing sent", err, sent.Len())
 	}
 }
 

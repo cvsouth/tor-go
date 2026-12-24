@@ -7,7 +7,6 @@ import (
 	"net"
 	"time"
 
-	"github.com/cvsouth/tor-go/cell"
 	"github.com/cvsouth/tor-go/descriptor"
 	"github.com/cvsouth/tor-go/ntor"
 )
@@ -99,22 +98,19 @@ func (c *Circuit) Extend(relayInfo *descriptor.RelayInfo, logger *slog.Logger) e
 	return nil
 }
 
-// sendExtend2 sends EXTEND2 as RELAY_EARLY. Encrypting and writing are atomic, to prevent
-// another goroutine from interleaving between them.
+// sendExtend2 sends EXTEND2, which relays accept only as RELAY_EARLY. Encrypting and
+// writing are atomic, to prevent another goroutine from interleaving between them.
 func (c *Circuit) sendExtend2(payload []byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	if c.RelayEarlySent >= MaxRelayEarly {
+		return fmt.Errorf("RELAY_EARLY budget exhausted (%d/%d)", c.RelayEarlySent, MaxRelayEarly)
+	}
 	relayCell, err := c.encryptRelayLocked(RelayExtend2, 0, payload)
 	if err != nil {
 		return fmt.Errorf("encrypt: %w", err)
 	}
-	if c.RelayEarlySent >= MaxRelayEarly {
-		return fmt.Errorf("RELAY_EARLY budget exhausted (%d/%d)", c.RelayEarlySent, MaxRelayEarly)
-	}
-	c.RelayEarlySent++
-	earlyCell := cell.NewFixedCell(c.ID, cell.CmdRelayEarly)
-	copy(earlyCell.Payload(), relayCell.Payload())
-	return c.Link.Writer.WriteCell(earlyCell)
+	return c.Link.Writer.WriteCell(relayCell)
 }
 
 // receiveExtended2 waits for an EXTENDED2 relay cell and returns the 64-byte
