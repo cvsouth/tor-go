@@ -86,7 +86,8 @@ type sharedCircuit struct {
 }
 
 // NewClient returns a Client that builds its circuits with builder. It calls
-// consensus for the current consensus each time it connects to a service.
+// consensus for the current consensus each time it connects to a service. That can wait
+// for a new one, which counts towards the time that the connection may take.
 func NewClient(builder CircuitBuilder, consensus func() *directory.Consensus, logger *slog.Logger) *Client {
 	if logger == nil {
 		logger = slog.Default()
@@ -398,11 +399,21 @@ func (c *Client) rendezvous(ctx context.Context, key serviceKey, circ *sharedCir
 
 func (c *Client) tryRendezvous(ctx context.Context, key serviceKey, s *service, known *ConnectResult) (*BuiltCircuit, error) {
 	builder := newTimedBuilder(ctx, c.builder, &c.builds, key.isolation)
+	latest := func() (*directory.Consensus, error) { // nil at the end of ctx
+		return within(ctx, func() (*directory.Consensus, error) { return c.consensus(), nil }, func(*directory.Consensus) {})
+	}
+	consensus, err := latest()
+	if err != nil {
+		return nil, fmt.Errorf("wait for a new consensus: %w", err)
+	}
 	for {
-		consensus := c.consensus()
 		built, err := c.tryConsensus(consensus, key.pubkey, s, known, builder)
-		if err == nil || TimePeriodFromConsensus(c.consensus()) == TimePeriodFromConsensus(consensus) {
-			return built, err
+		if err == nil {
+			return built, nil
+		}
+		previous := consensus
+		if consensus, _ = latest(); consensus == nil || TimePeriodFromConsensus(consensus) == TimePeriodFromConsensus(previous) {
+			return nil, err
 		}
 		// The computer was suspended or offline for so long that the consensus was out of
 		// date. Now there is a new one, with other HSDirs for the service.

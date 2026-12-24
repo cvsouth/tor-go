@@ -116,6 +116,29 @@ func TestClientOutdatedConsensus(t *testing.T) {
 	})
 }
 
+// TestClientWaitsForConsensus checks that a connection for which there is no new consensus
+// ends in time, and that later ones do not wait with it.
+func TestClientWaitsForConsensus(t *testing.T) {
+	testClient(t, 3, func(c *clientTest) {
+		start, consensus := time.Now(), c.consensus
+		c.Client.consensus = func() *directory.Consensus {
+			if time.Since(start) < connectTimeout {
+				time.Sleep(2 * connectTimeout)
+			}
+			return consensus
+		}
+		_, err := c.Connect(c.svc.addr, 80, "")
+		if took := time.Since(start); err == nil || took != connectTimeout {
+			t.Errorf("returned %v after %v, want an error after %v", err, took, connectTimeout)
+		}
+		time.Sleep(time.Second)
+		_ = c.connect("").Close()
+		if took := time.Since(start) - connectTimeout; took != time.Second {
+			t.Errorf("the next connection took %v", took-time.Second)
+		}
+	})
+}
+
 // TestClientLostRendezvousHoldUpNobody checks that connections which wait for their
 // services do not keep others from being made, however many they are.
 func TestClientLostRendezvousHoldUpNobody(t *testing.T) {
