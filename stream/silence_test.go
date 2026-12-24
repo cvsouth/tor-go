@@ -3,6 +3,7 @@ package stream_test
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -80,7 +81,7 @@ func TestNothingWaitsForBlockedLine(t *testing.T) {
 			c, fc := n.buildCircuit(t, 3)
 			c.StartReadLoop()
 			fc.silent.Store(true)
-			line := &n.toRelay.mu
+			line := n.toRelay.mu
 			if !tt.sent {
 				line.Lock()
 			}
@@ -105,5 +106,81 @@ func TestNothingWaitsForBlockedLine(t *testing.T) {
 				t.Errorf("the relay was told to end stream %d, want %d", end.streamID, id)
 			}
 		})
+	}
+}
+
+// TestLateRequestIsEnded checks that a request does not wait for a line that has died, and
+// that the relay is told to end the stream if the line recovers and still takes the request.
+func TestLateRequestIsEnded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newFakeNet(t)
+		n.link.Watch(quiet)
+		c, fc := n.buildCircuit(t, 3)
+		c.StartReadLoop()
+		n.toRelay.mu.Lock()
+		start := time.Now()
+		if _, err := stream.Begin(c, "example.com:80"); err == nil {
+			t.Error("Begin succeeded")
+		}
+		if took := time.Since(start); took != 10*time.Second {
+			t.Errorf("Begin gave up after %v, want 10s", took)
+		}
+		n.toRelay.mu.Unlock()
+		begin, end := fc.next(t, circuit.RelayBegin), fc.next(t, circuit.RelayEnd)
+		if end.streamID != begin.streamID {
+			t.Errorf("the relay was told to end stream %d, want %d", end.streamID, begin.streamID)
+		}
+	})
+}
+
+// TestReadDoesNotWaitForBlockedLine checks that data which has arrived is delivered although
+// the line to the relay takes no cells, so that the SENDME for it has to wait.
+func TestReadDoesNotWaitForBlockedLine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newFakeNet(t)
+		c, fc := n.buildCircuit(t, 3)
+		c.StartReadLoop()
+		s, err := stream.Begin(c, "example.com:80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.toRelay.mu.Lock()
+		const cells = 50 // which is when a SENDME is due
+		for range cells {
+			fc.send(2, circuit.RelayData, s.ID, []byte("x"))
+		}
+		start := time.Now()
+		if _, err := io.ReadFull(s, make([]byte, cells)); err != nil {
+			t.Errorf("Read: %v", err)
+		}
+		if took := time.Since(start); took > time.Second {
+			t.Errorf("Read took %v", took)
+		}
+		n.toRelay.mu.Unlock()
+		if m := fc.next(t, circuit.RelaySendMe); m.streamID != s.ID {
+			t.Errorf("SENDME for stream %d, want %d", m.streamID, s.ID)
+		}
+	})
+}
+
+// TestLateCellKeepsItsBody checks that the caller of SendRelay can use the body again
+// although the cell has not been sent yet.
+func TestLateCellKeepsItsBody(t *testing.T) {
+	t.Parallel()
+	n := newFakeNet(t)
+	c, fc := n.buildCircuit(t, 3)
+	n.toRelay.mu.Lock()
+	go func() { _ = c.SendRelay(circuit.RelayData, 1, nil) }()
+	for n.toRelay.waiting.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	body := []byte{stream.EndReasonMisc}
+	if err := c.SendRelay(circuit.RelayEnd, 1, body); err != nil {
+		t.Fatal(err)
+	}
+	body[0] = 0
+	n.toRelay.mu.Unlock()
+	if end := fc.next(t, circuit.RelayEnd); end.data[0] != stream.EndReasonMisc {
+		t.Errorf("END has reason %d, want %d", end.data[0], stream.EndReasonMisc)
 	}
 }

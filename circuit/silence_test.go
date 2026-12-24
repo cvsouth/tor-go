@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -133,8 +134,17 @@ func TestSilentLinkRefusesStreams(t *testing.T) {
 	})
 }
 
+// fullLine is a connection that takes only as many cells as the channel has room for.
+type fullLine chan cell.Cell
+
+func (l fullLine) Write(p []byte) (int, error) {
+	l <- bytes.Clone(p)
+	return len(p), nil
+}
+
 // TestSetupEndsOnSilentLink checks that a circuit that is still being set up does not
-// wait for its own, longer time limit.
+// wait for its own, longer time limit. It does not wait until DESTROY has been sent either,
+// for which the connection has no room before it recovers.
 func TestSetupEndsOnSilentLink(t *testing.T) {
 	for name, wait := range map[string]func(c *Circuit) error{
 		"extending": func(c *Circuit) error { return c.Extend(silentRelay, nil) },
@@ -146,7 +156,8 @@ func TestSetupEndsOnSilentLink(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				c := silentCircuit(t)
+				line := make(fullLine, 1)
+				c := silentCircuitTo(t, line)
 				start := time.Now()
 				if err := wait(c); err == nil {
 					t.Fatal("no error although nothing arrived")
@@ -155,6 +166,10 @@ func TestSetupEndsOnSilentLink(t *testing.T) {
 					t.Errorf("gave up after %v, want %v", took, silenceLimit)
 				}
 				waitCircuitDone(t, c)
+				request, test, last := <-line, <-line, <-line // test is whether the link works
+				if last.Command() != cell.CmdDestroy || last.CircID() != c.ID {
+					t.Errorf("sent commands %d, %d and %d, want DESTROY at the end", request.Command(), test.Command(), last.Command())
+				}
 			})
 		})
 	}
@@ -170,7 +185,7 @@ func (w stuckWriter) Write(p []byte) (int, error) {
 
 // TestRequestsEndOnStuckLink checks that a cell that has to be answered does not wait
 // for longer than the answer would, if the connection died while there was more to send
-// than the system takes.
+// than the system takes. The last cell from the relay can arrive a little later than that.
 func TestRequestsEndOnStuckLink(t *testing.T) {
 	tests := map[string]func(c *Circuit) error{
 		"CREATE2": func(c *Circuit) error { _, err := Create(c.Link, silentRelay, nil); return err },
@@ -180,20 +195,29 @@ func TestRequestsEndOnStuckLink(t *testing.T) {
 		tests[fmt.Sprintf("relay command %d", cmd)] = func(c *Circuit) error { return c.SendRelay(cmd, 1, nil) }
 	}
 	for name, send := range tests {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				w := make(stuckWriter)
-				defer close(w)
-				c := silentCircuitTo(t, w)
-				start := time.Now()
-				if err := send(c); !errors.Is(err, errSilent) {
-					t.Errorf("error %v, want %v", err, errSilent)
-				}
-				if took := time.Since(start); took != silenceLimit {
-					t.Errorf("gave up after %v, want %v", took, silenceLimit)
-				}
+		for _, last := range []time.Duration{0, time.Second / 2} {
+			t.Run(fmt.Sprintf("%s, last cell after %v", name, last), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					w := make(stuckWriter)
+					end := sync.OnceFunc(func() { close(w) })
+					defer end()
+					time.AfterFunc(5*time.Minute, end) // as for a real one
+					c, pw := circuitOnPipe(t, w)
+					want := silenceLimit
+					if last > 0 {
+						want += time.Second
+						time.AfterFunc(last, func() { _, _ = pw.Write(cell.NewFixedCell(0, cell.CmdPadding)) })
+					}
+					start := time.Now()
+					if err := send(c); !errors.Is(err, errSilent) {
+						t.Errorf("error %v, want %v", err, errSilent)
+					}
+					if took := time.Since(start); took != want {
+						t.Errorf("gave up after %v, want %v", took, want)
+					}
+				})
 			})
-		})
+		}
 	}
 }
 

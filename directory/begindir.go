@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"compress/gzip"
 	"compress/zlib"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/cvsouth/tor-go/circuit"
@@ -68,13 +68,13 @@ func fetchViaBeginDir(
 	// urlPath is used verbatim — callers are trusted to provide valid URL paths (no encoding is applied).
 	hops, addr := circ.LastRelay()
 	var body []byte
-	if _, err = s.Write(httpRequest(urlPath, addr, hops > 1, held)); err == nil || errors.Is(err, io.ErrClosedPipe) {
+	if err = r.write(httpRequest(urlPath, addr, hops > 1, held)); err == nil || errors.Is(err, io.ErrClosedPipe) {
 		// Even if the stream is already over, a response or the reason is waiting to be read.
 		body, err = readHTTPResponse(bufio.NewReader(r), urlPath, maxResponseBytes)
 	} else {
 		err = fmt.Errorf("write HTTP request: %w", err)
 	}
-	if r.expired.Load() {
+	if r.expired.Err() != nil {
 		// The timer has closed the stream, so err does not say what happened.
 		return nil, fmt.Errorf("%w: %s", errFetchTimeout, shortPath(urlPath))
 	}
@@ -126,19 +126,36 @@ func fetchDirect(addr, urlPath string, maxResponseBytes int) ([]byte, error) {
 // timedReader reads from a stream and closes it, which ends a blocked read,
 // when nothing arrives for fetchIdleTimeout or when the deadline passes.
 type timedReader struct {
-	s        io.ReadCloser
+	s        io.ReadWriteCloser
 	deadline time.Time
 	timer    *time.Timer
-	expired  atomic.Bool
+	expired  context.Context
 }
 
-func newTimedReader(s io.ReadCloser, deadline time.Time) *timedReader {
-	r := &timedReader{s: s, deadline: deadline}
+func newTimedReader(s io.ReadWriteCloser, deadline time.Time) *timedReader {
+	expired, expire := context.WithCancel(context.Background())
+	r := &timedReader{s: s, deadline: deadline, expired: expired}
 	r.timer = time.AfterFunc(r.wait(), func() {
-		r.expired.Store(true)
+		expire()
 		_ = s.Close()
 	})
 	return r
+}
+
+// write writes p to the stream within the same limits. Closing the stream does not end a
+// write that waits because the line to the relay is blocked, so that one goes on alone.
+func (r *timedReader) write(p []byte) error {
+	written := make(chan error, 1)
+	go func() {
+		_, err := r.s.Write(p)
+		written <- err
+	}()
+	select {
+	case err := <-written:
+		return err
+	case <-r.expired.Done():
+		return errFetchTimeout
+	}
 }
 
 func (r *timedReader) wait() time.Duration {
