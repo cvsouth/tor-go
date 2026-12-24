@@ -418,6 +418,18 @@ var (
 // be the relay's fault: the link to the guard may have failed.
 var ErrNoAnswer = errors.New("no cell received")
 
+// destroyedFurtherOn is the reason with which a relay passes on that the next one has ended
+// the circuit (END_CIRC_REASON_DESTROYED in C Tor).
+const destroyedFurtherOn = 11
+
+var errFurtherOn = fmt.Errorf("%w, as the next one did (reason=%d)", errDestroyedByRelay, destroyedFurtherOn)
+
+// EndedByFirstRelay reports whether err is that the first relay has ended the circuit, and
+// not because the next one did.
+func EndedByFirstRelay(err error) bool {
+	return errors.Is(err, errDestroyedByRelay) && !errors.Is(err, errFurtherOn)
+}
+
 // receiveSetupRelay reads one relay cell while the circuit is being set up. Every
 // message that setup waits for (EXTENDED2, RENDEZVOUS_ESTABLISHED, INTRODUCE_ACK,
 // RENDEZVOUS2) is sent by the hop that is the last one at that moment, so a cell
@@ -466,6 +478,9 @@ func (c *Circuit) receiveRelayBefore(deadline time.Time) (hopIdx int, relayCmd u
 			continue
 		case cell.CmdDestroy:
 			reason := incoming.Payload()[0]
+			if reason == destroyedFurtherOn {
+				return 0, 0, 0, nil, nil, errFurtherOn
+			}
 			return 0, 0, 0, nil, nil, fmt.Errorf("%w (reason=%d)", errDestroyedByRelay, reason)
 		case cell.CmdRelayEarly:
 			// Only clients send RELAY_EARLY, so an inbound one is a relay marking

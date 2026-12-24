@@ -7,10 +7,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -240,8 +242,8 @@ func TestStartPrograms(t *testing.T) {
 	if err := cb.useBridges(parseLines(t, []string{"192.0.2.71:1"}), programs, false); err != nil {
 		t.Fatal(err)
 	}
-	if files, _ := os.ReadDir(cb.guards.Dir); len(files) > 0 {
-		t.Errorf("there is %s, though no program is needed", files[0].Name())
+	if _, err := os.Stat(filepath.Join(cb.guards.Dir, "pt_state")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("there is a directory for the files of programs, though none is needed (%v)", err)
 	}
 }
 
@@ -307,7 +309,16 @@ func TestTransportFlag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const missing = "value of -transport is missing"
+	dir := t.TempDir()
+	tor, link := filepath.Join(dir, "Tor.exe"), filepath.Join(dir, "lyrebird.exe")
+	if err := os.WriteFile(tor, nil, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(tor, link); err != nil {
+		t.Logf("not trying a symbolic link: %v", err) // Windows only allows them to some
+		link = tor
+	}
+	const missing, wrong = "value of -transport is missing", "tor is not a program for pluggable transports"
 	for _, tc := range []struct {
 		args    []string
 		want    []string // the transports
@@ -320,17 +331,22 @@ func TestTransportFlag(t *testing.T) {
 		{[]string{"-transport", "=" + program}, nil, "form name=program"},
 		{[]string{"-transport", "obfs4="}, nil, "program for obfs4"},
 		{[]string{"-transport", "obfs4=" + filepath.Join(t.TempDir(), "gone")}, nil, "program for obfs4"},
+		{[]string{"-transport", "obfs4=" + tor}, nil, wrong},
+		{[]string{"-transport", "snowflake=" + program, "-transport", "obfs4=" + link}, nil, wrong},
 		{[]string{"-transport", "-bridge=192.0.2.77:443"}, nil, missing},
 		{[]string{"-transport", "-bridge=" + program}, nil, missing},
 		{[]string{"-transport", "-bridge", "192.0.2.77:443"}, nil, missing},
+		{[]string{"-debug-log", "\u2013transport=obfs4=" + program}, nil, "option for transports was not understood"},
+		{[]string{"-debug-log", "transport=obfs4=" + program, "-transport", "snowflake=" + program}, nil, "option for transports was not understood"},
 	} {
 		flag.CommandLine = flag.NewFlagSet("tor-client", flag.ContinueOnError)
 		flag.CommandLine.SetOutput(io.Discard)
+		flag.String("debug-log", "", "")
 		read := transportFlag()
 		if err := flag.CommandLine.Parse(tc.args); err != nil {
 			t.Errorf("%q: %v", tc.args, err)
 		}
-		programs, err := read()
+		programs, err := read(tc.args)
 		for name, path := range programs {
 			if path != program {
 				t.Errorf("%q: %s is at %s", tc.args, name, path)
@@ -342,6 +358,24 @@ func TestTransportFlag(t *testing.T) {
 		if text := fmt.Sprint(err); (err != nil) != (tc.wantErr != "") || !strings.Contains(text, tc.wantErr) || strings.Contains(text, "192.0.2") {
 			t.Errorf("%q: the error is %q, want %q", tc.args, text, tc.wantErr)
 		}
+	}
+}
+
+// TestClientIsNoTransport checks that a client which another one starts as a program for a
+// transport ends at once. Without this check, the one here prints its version and ends too.
+func TestClientIsNoTransport(t *testing.T) {
+	const child = "TOR_CLIENT_TEST_TRANSPORT"
+	if os.Getenv(child) != "" {
+		os.Args = []string{"tor-client", "-version"}
+		main()
+		os.Exit(0)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestClientIsNoTransport$")
+	cmd.Env = append(os.Environ(), child+"=1", "TOR_PT_MANAGED_TRANSPORT_VER=1", "HOME="+t.TempDir())
+	out, err := cmd.Output()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 2 || !strings.HasPrefix(string(out), "ENV-ERROR ") {
+		t.Errorf("ended with %v and wrote %q, want exit status 2 and ENV-ERROR", err, out)
 	}
 }
 

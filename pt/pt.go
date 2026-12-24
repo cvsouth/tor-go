@@ -4,6 +4,7 @@
 package pt
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -30,7 +32,17 @@ const (
 	maxRestartDelay = time.Minute
 )
 
-var minRestartDelay = time.Second // Changed by tests
+// Changed by tests.
+var (
+	minRestartDelay = time.Second
+	// startTimeout is how long a program may take to get ready before it is ended. It is much
+	// more than readyTimeout, for a computer that is very busy.
+	startTimeout = time.Minute
+)
+
+// errWrongProgram means that the program does not speak the protocol at all. Nobody knows what
+// it does instead, so it is not started again.
+var errWrongProgram = errors.New("it is not a program for pluggable transports")
 
 // Program is a program that offers transports. It is started again whenever it ends.
 type Program struct {
@@ -44,7 +56,10 @@ type Program struct {
 	cancel func()
 	ended  chan struct{} // Closed when it has
 
+	speaks atomic.Bool // Whether it has begun to speak the protocol, now or before
+
 	mu      sync.Mutex
+	wrong   error                     // Set if it was ended for good because of errWrongProgram
 	methods map[string]netip.AddrPort // Where it takes connections for each transport
 	ready   bool                      // Whether methods is complete
 	changed chan struct{}             // Closed when ready changes
@@ -79,6 +94,14 @@ func (p *Program) keepRunning() {
 		if p.ctx.Err() != nil {
 			return
 		}
+		if errors.Is(err, errWrongProgram) {
+			p.logger.Error("pluggable transport program was ended", "program", p.name, "err", err)
+			p.mu.Lock()
+			p.wrong = err
+			p.mu.Unlock()
+			p.cancel()
+			return
+		}
 		if time.Since(began) > maxRestartDelay {
 			delay = minRestartDelay
 		}
@@ -105,6 +128,11 @@ func (p *Program) run() error {
 		}
 	}}
 	cmd.Stderr = &lineWriter{line: p.logLine}
+	defer time.AfterFunc(startTimeout, func() {
+		if err := p.checkReady(); err != nil {
+			cancel(err)
+		}
+	}).Stop()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -113,6 +141,9 @@ func (p *Program) run() error {
 	// last one is up to cmd.Wait. Windows only has the first one and the last one.
 	cmd.WaitDelay = 2 * stopTimeout
 	cmd.Cancel = func() error {
+		if errors.Is(context.Cause(ctx), errWrongProgram) {
+			return cmd.Process.Kill() // It may be about to connect to something
+		}
 		time.AfterFunc(stopTimeout, func() { _ = cmd.Process.Signal(syscall.SIGTERM) })
 		return stdin.Close()
 	}
@@ -147,6 +178,20 @@ func (p *Program) environment(own []string) []string {
 	)
 }
 
+// checkReady returns an error if the program has not said all about its transports yet.
+func (p *Program) checkReady() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch {
+	case p.ready:
+		return nil
+	case p.speaks.Load():
+		return fmt.Errorf("it was not ready after %v", startTimeout)
+	default:
+		return fmt.Errorf("%w: it did not say so in %v", errWrongProgram, startTimeout)
+	}
+}
+
 // setReady notes whether the program has said all about its transports.
 func (p *Program) setReady(ready bool) {
 	p.mu.Lock()
@@ -179,7 +224,9 @@ func (p *Program) proxyFor(transport string) (netip.AddrPort, <-chan struct{}, e
 		case <-timeout.C:
 			return netip.AddrPort{}, nil, fmt.Errorf("%s has not started to work as a program for pluggable transports", p.name)
 		case <-p.ctx.Done():
-			return netip.AddrPort{}, nil, fmt.Errorf("%s was ended", p.name)
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			return netip.AddrPort{}, nil, fmt.Errorf("%s was ended: %w", p.name, cmp.Or(p.wrong, p.ctx.Err()))
 		}
 	}
 }

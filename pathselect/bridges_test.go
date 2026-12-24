@@ -385,3 +385,244 @@ func TestBridgesStateFile(t *testing.T) {
 		}
 	})
 }
+
+// extend builds one circuit with a new second relay, for which it asks at once. deadEnds are
+// the bridges that cannot extend it, after a second.
+func (n *bridgeNet) extend(deadEnds ...netip.AddrPort) (addr netip.AddrPort, works bool) {
+	n.t.Helper()
+	if addr, works = n.connect(); !works {
+		return addr, false
+	}
+	hop, began := &FirstHop{Relay: &directory.Relay{}, Addr: addr}, time.Now()
+	n.guards.Extending(hop)
+	if slices.Contains(deadEnds, addr) {
+		time.Sleep(time.Second)
+		n.guards.CannotExtend(hop, [20]byte{byte(len(n.tried)), byte(len(n.tried) >> 8)}, began)
+		return addr, false
+	}
+	n.guards.Extended(hop)
+	time.Sleep(time.Millisecond)
+	return addr, true
+}
+
+// TestBridgesDeadEnd checks that the client leaves a bridge alone from which it does not get
+// through to other relays.
+func TestBridgesDeadEnd(t *testing.T) {
+	inBridgeTest(t, 2, func(t *testing.T, n *bridgeNet) {
+		order := n.order()
+		n.extend()
+		for range deadEndRelays {
+			if n.guards.DeadEnds() {
+				t.Errorf("DeadEnds before %d relays have failed", deadEndRelays)
+			}
+			if got, _ := n.extend(order[0]); got != order[0] {
+				t.Errorf("the client uses %v, want %v until %d relays have failed", got, order[0], deadEndRelays)
+			}
+		}
+		if !n.guards.DeadEnds() || n.guards.BridgesFail() {
+			t.Errorf("DeadEnds: %v; BridgesFail: %v, but the second bridge was not tried", n.guards.DeadEnds(), n.guards.BridgesFail())
+		}
+		for range 5 {
+			if got, works := n.extend(order[0]); got != order[1] || !works {
+				t.Errorf("the client uses %v, want %v", got, order[1])
+			}
+		}
+	})
+}
+
+// TestBridgesDeadEndReturns checks that the client still leaves such a bridge alone after a
+// restart, and that it returns to it when that has changed.
+func TestBridgesDeadEndReturns(t *testing.T) {
+	inBridgeTest(t, 2, func(t *testing.T, n *bridgeNet) {
+		order := n.order()
+		for range deadEndRelays + 1 {
+			n.extend(order[0])
+		}
+		n.restart(testBridges(2)...)
+		if got, works := n.extend(order[0]); got != order[1] || !works {
+			t.Errorf("after a restart the client uses %v, want %v", got, order[1])
+		}
+
+		// The first one comes back. A directory request to it does not show that.
+		start := time.Now()
+		for got := order[1]; got != order[0]; got, _ = n.extend() {
+			if n.guards.Succeeded(&FirstHop{Relay: &directory.Relay{}, Addr: order[0]}); time.Since(start) > 10*time.Minute {
+				t.Fatal("the client did not return to the first bridge")
+			}
+			time.Sleep(time.Second)
+		}
+		if waited := time.Since(start); waited < 15*time.Second {
+			t.Errorf("the client returned to the first bridge after %v, want it to wait", waited)
+		}
+		hop, _ := n.guards.Select(validConsensus(), nil) // This saves it
+		n.guards.Extending(hop)
+		if got, _ := n.connect(); got != order[0] {
+			t.Errorf("while a circuit is extended the client uses %v, want %v, which works again", got, order[0])
+		}
+		n.restart(testBridges(2)...)
+		if got, _ := n.extend(); got != order[0] || n.guards.DeadEnds() {
+			t.Errorf("after a restart the client uses %v, want %v, which works again", got, order[0])
+		}
+	})
+}
+
+// TestBridgesDoNotFlap checks that the client does not go back and forth between two bridges
+// if the first one is a dead end, always or most of the time.
+func TestBridgesDoNotFlap(t *testing.T) {
+	for name, works := range map[string]func(minute int) bool{ // from the first bridge
+		"never works": func(int) bool { return false },
+		"sometimes":   func(minute int) bool { return minute%10 == 0 },
+		"mostly":      func(minute int) bool { return minute%10 < 7 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			inBridgeTest(t, 2, func(t *testing.T, n *bridgeNet) {
+				order, start, failed := n.order(), time.Now(), 0
+				for time.Since(start) < day {
+					bad := order[:1]
+					if works(int(time.Since(start).Minutes())) {
+						bad = nil
+					}
+					if _, works := n.extend(bad...); !works {
+						failed++
+					}
+					time.Sleep(9 * time.Second)
+				}
+				if failed < deadEndRelays || failed > 200 {
+					t.Errorf("%d of about 9000 circuits failed in a day, want at most 200", failed)
+				}
+			})
+		})
+	}
+}
+
+// TestBridgesOnlyDeadEnds checks that the client goes on trying if it gets through from none
+// of the bridges, with one circuit at a time, and that it does not wait long afterwards.
+func TestBridgesOnlyDeadEnds(t *testing.T) {
+	inBridgeTest(t, 2, func(t *testing.T, n *bridgeNet) {
+		order := n.order()
+		for !n.guards.BridgesFail() {
+			n.extend(order...)
+		}
+		n.tried = nil
+		for start := time.Now(); time.Since(start) < 10*time.Minute; {
+			n.extend(order...)
+			time.Sleep(time.Second)
+		}
+		if tries := len(n.tried); tries < 80 || tries > 140 {
+			t.Errorf("the client tried 2 bridges %d times in 10 minutes, want each once every 10 seconds or so", tries)
+		}
+		if !n.guards.BridgesFail() || !n.guards.DeadEnds() {
+			t.Errorf("BridgesFail: %v; DeadEnds: %v", n.guards.BridgesFail(), n.guards.DeadEnds())
+		}
+
+		for got := order[1]; got != order[0]; got, _ = n.extend() {
+			if time.Sleep(time.Second); len(n.tried) > 200 {
+				t.Fatal("the client did not return to the first bridge")
+			}
+		}
+
+		// Another thing is wrong if the client cannot even connect.
+		for !n.guards.BridgesFail() {
+			n.extend(order...)
+		}
+		n.dead[order[0]], n.dead[order[1]] = true, true
+		time.Sleep(outageRetry)
+		n.extend()
+		n.extend()
+		if n.guards.DeadEnds() {
+			t.Error("DeadEnds, but the client cannot connect to any bridge")
+		}
+	})
+}
+
+// TestBridgesDeadEndOutage checks that a bridge from which the client does not get through is
+// still not used first after an outage.
+func TestBridgesDeadEndOutage(t *testing.T) {
+	inBridgeTest(t, 2, func(t *testing.T, n *bridgeNet) {
+		n.timeout = time.Second
+		order := n.order()
+		for range deadEndRelays + 1 {
+			n.extend(order[0])
+		}
+		n.dead[order[0]], n.dead[order[1]] = true, true
+		for range 60 {
+			n.extend()
+			time.Sleep(time.Second)
+		}
+		n.dead, n.tried = nil, nil
+		time.Sleep(outageRetry)
+		for range 30 {
+			n.extend(order[0])
+		}
+		tries := 0
+		for _, addr := range n.tried {
+			if addr == order[0] {
+				tries++
+			}
+		}
+		if tries > 2 || len(n.tried) < 30 {
+			t.Errorf("%d of %d circuits go over the first bridge, want 2 at most", tries, len(n.tried))
+		}
+	})
+}
+
+// TestNoDeadEnd checks what says nothing against a bridge, and that guards are left alone.
+func TestNoDeadEnd(t *testing.T) {
+	relays := func(n int) (ids [][20]byte) {
+		for i := range byte(n) {
+			ids = append(ids, [20]byte{i + 1})
+		}
+		return ids
+	}
+	inBridgeTest(t, 2, func(t *testing.T, n *bridgeNet) {
+		addr, _ := n.connect()
+		hop := &FirstHop{Relay: &directory.Relay{}, Addr: addr}
+		check := func(what string) {
+			t.Helper()
+			if got, _ := n.connect(); got != addr || n.guards.DeadEnds() {
+				t.Errorf("%s, but the client turns to %v", what, got)
+			}
+		}
+
+		for range 100 {
+			n.guards.CannotExtend(hop, [20]byte{1}, time.Now())
+		}
+		check("only one relay fails")
+		for _, relay := range relays(100) {
+			n.guards.Extending(hop)
+			if n.guards.CannotExtend(hop, relay, time.Now()); relay[0]%(deadEndRelays-1) == 0 {
+				n.guards.Extended(hop)
+				time.Sleep(time.Second)
+			}
+		}
+		check("every third circuit works")
+
+		began := time.Now()
+		time.Sleep(10 * time.Second)
+		n.guards.Extended(hop)
+		time.Sleep(10 * time.Second)
+		for _, relay := range relays(100) {
+			n.guards.CannotExtend(hop, relay, began)
+		}
+		check("all the circuits that fail are older than one that works")
+
+		gone := &FirstHop{Relay: &directory.Relay{}, Addr: netip.MustParseAddrPort("192.0.2.99:1")}
+		n.guards.Extending(gone)
+		n.guards.Extended(gone)
+		n.guards.CannotExtend(gone, [20]byte{1}, time.Now())
+		check("another bridge fails")
+
+		guards := &Guards{Dir: t.TempDir(), Logger: n.guards.Logger}
+		guard, err := guards.Select(validConsensus(), nil)
+		if err != nil || !guards.Succeeded(guard) {
+			t.Fatal(err)
+		}
+		for _, relay := range relays(100) {
+			guards.Extending(guard)
+			guards.CannotExtend(guard, relay, time.Now())
+		}
+		if again, err := guards.Select(validConsensus(), nil); err != nil || again.Identity != guard.Identity {
+			t.Errorf("the client turns to another guard (%v)", err)
+		}
+	})
+}

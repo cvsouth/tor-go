@@ -180,6 +180,66 @@ func TestProgramsThatFail(t *testing.T) {
 	}
 }
 
+// TestWrongProgram checks that a program which is none for pluggable transports is ended at
+// once if it is Tor, or else after some time, and that it is not started again.
+func TestWrongProgram(t *testing.T) {
+	saved := startTimeout
+	t.Cleanup(func() { startTimeout = saved })
+	for mode, tt := range map[string]struct {
+		timeout time.Duration
+		why     string
+	}{
+		"is Tor":       {time.Hour, "but Tor itself"},
+		"says nothing": {500 * time.Millisecond, "it did not say so in 500ms"},
+	} {
+		t.Run(mode, func(t *testing.T) {
+			startTimeout = tt.timeout
+			p, logs := startTest(t, mode)
+			if mode == "is Tor" {
+				waitFor(t, "line of Tor", func() bool { return strings.Contains(logs.String(), "[notice] Tor ") })
+			}
+			began := time.Now()
+			_, err := p.Dial(new(net.Dialer), "fake", bridgeAddr, "")
+			if err == nil || !strings.Contains(err.Error(), "not a program for pluggable transports") {
+				t.Errorf("error is %v", err)
+			}
+			// The steps for other programs would take 2 seconds, in which Tor could connect.
+			if took := time.Since(began); took > startTimeout+3*stopTimeout/2 || mode == "is Tor" && took > 3*stopTimeout/2 {
+				t.Errorf("it took %v to end the program", took)
+			}
+			select {
+			case <-p.ended:
+			case <-time.After(10 * time.Second):
+				t.Error("the program still runs")
+			}
+			if text := logs.String(); !strings.Contains(text, tt.why) || strings.Contains(text, "starting it again") {
+				t.Errorf("the log does not say why the program was ended, or it was started again:\n%s", text)
+			}
+		})
+	}
+}
+
+// TestSlowProgram checks that a program which speaks the protocol, but does not get ready, is
+// started again, and that one which is ready is left alone.
+func TestSlowProgram(t *testing.T) {
+	saved := startTimeout
+	startTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { startTimeout = saved })
+	_, logs := startTest(t, "slow")
+	waitForRestarts(t, logs, 2)
+	if !strings.Contains(logs.String(), "it was not ready after 500ms") {
+		t.Errorf("the log does not say why the program was ended:\n%s", logs)
+	}
+
+	p, logs := startTest(t, "quotes Tor")
+	greet(t, p, bridgeAddr, "")
+	time.Sleep(2 * startTimeout)
+	greet(t, p, bridgeAddr, "")
+	if text := logs.String(); strings.Contains(text, "starting it again") || strings.Contains(text, "was ended") {
+		t.Errorf("a program that works was ended:\n%s", text)
+	}
+}
+
 func waitFor(t *testing.T, what string, done func() bool) {
 	t.Helper()
 	for deadline := time.Now().Add(30 * time.Second); !done(); time.Sleep(5 * time.Millisecond) {

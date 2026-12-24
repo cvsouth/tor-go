@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/cvsouth/tor-go/bridge"
 	"github.com/cvsouth/tor-go/circuit"
@@ -28,6 +29,10 @@ import (
 // descriptorAge is how old the descriptor of a bridge gets before the client asks for it
 // again, as it has a key that changes from time to time. It is the same in C Tor.
 const descriptorAge = 3 * time.Hour
+
+// descriptorTimeout is how long a bridge may take to send its descriptor, which has a few
+// kilobytes. The client can do nothing without it, not even turn to another bridge.
+const descriptorTimeout = 30 * time.Second
 
 // bridges has the bridges that the client uses, by address. It is nil if the user has set
 // none. If there are any, they take the place of the guards and also of the directory
@@ -83,14 +88,8 @@ func bridgeFlags() func(args []string) ([]bridge.Line, error) {
 		if err := swallowedFlag(); err != nil {
 			return nil, err
 		}
-		options := 0
-		for _, arg := range args {
-			if isBridgeOption(arg) {
-				options++
-			}
-		}
-		if options != len(sources) { // Package flag has taken one for something else
-			return nil, errors.New("an option for bridges was not understood. Is the value of the option before it missing? Does it begin with an ordinary dash?")
+		if err := misread(args, len(sources), "bridge", "bridge-file"); err != nil {
+			return nil, err
 		}
 		if len(sources) > 0 && flag.NArg() > 0 {
 			return nil, errors.New("unexpected argument. Has the bridge line quotes around it?")
@@ -118,11 +117,31 @@ func swallowedFlag() (err error) {
 	return err
 }
 
-// isBridgeOption reports whether an argument looks like a flag for bridges, also with a dash
-// that a text editor or messenger has made longer.
-func isBridgeOption(arg string) bool {
-	name := strings.TrimLeft(arg, "-\u2010\u2011\u2012\u2013\u2014\u2015\u2212")
-	return name != arg && strings.HasPrefix(strings.ToLower(name), "bridge")
+// misread returns an error unless as many of the arguments look like one of these flags as
+// package flag has found. It has taken one for something else then.
+func misread(args []string, found int, names ...string) error {
+	for _, arg := range args {
+		if slices.ContainsFunc(names, func(name string) bool { return looksLikeFlag(arg, name) }) {
+			found--
+		}
+	}
+	if found != 0 {
+		return errors.New("an option for " + names[0] + "s was not understood. Is the value of the option before it missing? Does it begin with an ordinary dash?")
+	}
+	return nil
+}
+
+// looksLikeFlag reports whether an argument looks like the flag, also without its dash or with
+// one that a text editor or messenger has replaced.
+func looksLikeFlag(arg, name string) bool {
+	arg = strings.Map(func(r rune) rune {
+		if r == '\u2212' || unicode.Is(unicode.Pd, r) { // The first is a minus sign
+			return '-'
+		}
+		return unicode.ToLower(r)
+	}, arg)
+	rest := strings.TrimLeft(arg, "-")
+	return strings.HasPrefix(rest, name+"=") || rest != arg && strings.HasPrefix(rest, name)
 }
 
 // missingValue is the error for a flag whose value begins with a dash. That can be a bridge
@@ -237,7 +256,14 @@ func (cb *circuitBuilder) useBridges(lines []bridge.Line, programs transports, n
 	cb.network.find = func() (ipv4, ipv6 bool) {
 		return cb.bridges.haveRoute(routesToInternet), false // There is nothing to gain by waiting for IPv4
 	}
-	return cb.startPrograms(programs)
+	if err := cb.startPrograms(programs); err != nil {
+		return err
+	}
+	if !cb.guards.RememberBridges() {
+		cb.logger.Warn("cannot remember that this client uses bridges. If you start it without the options for them, " +
+			"it will connect to Tor directly and not warn you. To prevent this, set HOME to a directory that this program can write to")
+	}
+	return nil
 }
 
 // dial makes all outgoing connections of the client. It is what makes sure that there are
@@ -275,6 +301,13 @@ func (bs bridges) haveRoute(toInternet func() (ipv4, ipv6 bool)) bool {
 func (cb *circuitBuilder) withAdvice(err error) error {
 	if err == nil || cb.bridges == nil || !cb.guards.BridgesFail() {
 		return err
+	}
+	if cb.guards.DeadEnds() {
+		problem := "the bridge can be reached, but does"
+		if len(cb.bridges) > 1 {
+			problem = "none of the bridges works. At least one can be reached, but does"
+		}
+		return fmt.Errorf("%s not get through to the Tor network: get others from https://bridges.torproject.org (%w)", problem, err)
 	}
 	provided := "this computer is online"
 	for _, b := range cb.bridges {
@@ -350,7 +383,11 @@ func (cb *circuitBuilder) fetchDescriptor(addr netip.AddrPort, known *directory.
 	defer func() { _ = c.Close() }()
 	c.StartReadLoop()
 	l := c.share.Link
-	return directory.FetchBridgeDescriptor(c.Circuit, addr, l.RelayIdentityRSA, [32]byte(l.RelayIdentityEd25519))
+	timeout := descriptorTimeout
+	if cb.bridges[addr].program != nil {
+		timeout *= 2 // snowflake can stand still for a while
+	}
+	return directory.FetchBridgeDescriptor(c.Circuit, addr, l.RelayIdentityRSA, [32]byte(l.RelayIdentityEd25519), timeout)
 }
 
 // linkTo returns what the link to the bridge is to lead to. This is always the same, also when
@@ -424,7 +461,7 @@ func (cb *circuitBuilder) directServers() []dirServer {
 	}
 	var servers []dirServer
 	for _, hop := range cb.guards.DueBridges() {
-		servers = append(servers, dirServer{name: cb.bridges[hop.Addr].name, connect: func() (*circuit.Circuit, io.Closer, error) {
+		servers = append(servers, dirServer{name: cb.bridges[hop.Addr].name, bridge: true, connect: func() (*circuit.Circuit, io.Closer, error) {
 			hop, err := cb.describe(hop)
 			if err != nil {
 				return nil, nil, err

@@ -93,9 +93,11 @@ type guard struct {
 	UnlistedSince time.Time `json:"unlisted_since,omitzero"` // Zero if listed
 	// For bridges only: its retryDelay if it is failing while another one works, or else 0
 	LeaveAlone time.Duration `json:"leave_alone,omitzero"`
+	DeadEnd    bool          `json:"dead_end,omitzero"` // For bridges only: CannotExtend has found this
 
 	relay *directory.Relay // In the current consensus; nil if not listed as a guard
 	contact
+	deadEnd deadEnd // For bridges only
 }
 
 // contact is what happened when the client connected to a guard.
@@ -275,6 +277,9 @@ func (s *Guards) Succeeded(hop *FirstHop) bool {
 	g := s.findAt(hop.Identity, hop.Addr)
 	if g == nil {
 		return true
+	}
+	if g.DeadEnd {
+		return true // This says nothing new. Extended tells when it is of use again
 	}
 	now := time.Now()
 	g.workedAt = now

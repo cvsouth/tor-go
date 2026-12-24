@@ -41,6 +41,19 @@ func transportProgram(mode string) {
 	switch mode {
 	case "ends at once":
 		os.Exit(3)
+	case "is Tor":
+		fmt.Println("Dec 24 04:26:54.700 [notice] Tor 0.4.9.18 running on Linux with Libevent 2.1.12-stable.")
+		signal.Ignore(syscall.SIGTERM) // It does not look at its input either
+		time.Sleep(time.Minute)
+	case "says nothing":
+		time.Sleep(time.Minute)
+	case "slow":
+		fmt.Println("VERSION 1")
+		_, _ = io.Copy(io.Discard, os.Stdin)
+	case "quotes Tor":
+		fmt.Println("VERSION 1")
+		fmt.Println("[notice] Tor 0.4.9.18 is what this program works with")
+		describeTransports(mode)
 	case "another version":
 		fmt.Println("VERSION 2")
 	case "no version":

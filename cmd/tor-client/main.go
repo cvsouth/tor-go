@@ -31,6 +31,11 @@ import (
 )
 
 func main() {
+	if os.Getenv("TOR_PT_MANAGED_TRANSPORT_VER") != "" {
+		// Another client was given this one with -transport. Do not start as an ordinary client.
+		fmt.Println("ENV-ERROR this is a Tor client and not a program for pluggable transports")
+		os.Exit(2)
+	}
 	socksAddr := flag.String("socks-addr", "127.0.0.1:9050", "accept connections from applications that use SOCKS or an HTTP proxy at this loopback `address`")
 	dnsAddr := flag.String("dns-addr", "", "also answer DNS questions, by looking names up through Tor, at this loopback `address`, for example 127.0.0.1:9053")
 	debugLog := flag.String("debug-log", "", "write a debug log to `file`. It names your guard and the other relays used, which can show which onion services you visited")
@@ -42,7 +47,7 @@ func main() {
 	bridgeLines, transportPrograms := bridgeFlags(), transportFlag()
 	flag.Parse()
 	bridges, err := bridgeLines(os.Args[1:])
-	programs, transportErr := transportPrograms()
+	programs, transportErr := transportPrograms(os.Args[1:])
 	if err := errors.Join(err, transportErr); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
@@ -259,7 +264,8 @@ func loadFromCache(cache *directory.Cache) *bootstrapData {
 // A consensus that has expired is only used if two servers sent one, or if nobody
 // has a better one. Then either this computer's clock is fast, or the authorities
 // have not made a new one, and asking the others would only repeat the download. If
-// that consensus is no newer than the current one, the result is the current one.
+// that consensus is no newer than the current one, the result is the current one. With
+// bridges, all servers are asked before that; see maxExpired.
 //
 // Each server is told which consensus the client has, so that it only sends what is new.
 // If it says that nothing is, that counts as sending the consensus again: it is a claim
@@ -296,7 +302,7 @@ func fetchNewerConsensus(
 		if problem != nil {
 			expired++
 		}
-		if expired == maxExpiredAnswers {
+		if expired == maxExpired(servers) {
 			break
 		}
 	}
@@ -719,7 +725,7 @@ func (cb *circuitBuilder) BuildCircuitContext(ctx context.Context, ready *onion.
 				return nil, err
 			}
 		}
-		return &unfinishedCircuit{built, []*descriptor.RelayInfo{target}}, nil
+		return &unfinishedCircuit{BuiltCircuit: built, rest: []*descriptor.RelayInfo{target}}, nil
 	})
 }
 
@@ -767,7 +773,8 @@ func (cb *circuitBuilder) buildOrdinaryCircuit(circuits int, chooseLastHop lastH
 // unfinishedCircuit is a circuit that is still to be extended to the given relays.
 type unfinishedCircuit struct {
 	*onion.BuiltCircuit
-	rest []*descriptor.RelayInfo
+	guard *pathselect.FirstHop // nil if the circuit goes on after that
+	rest  []*descriptor.RelayInfo
 }
 
 // build returns the first circuit that an attempt completes. An attempt begins a
@@ -937,7 +944,7 @@ func (cb *circuitBuilder) beginCircuit(guard *pathselect.FirstHop, rest []*direc
 		return nil, errors.New("a guard that was used before may work again")
 	}
 	c.ExtendByEd25519ID = cb.currentConsensus().ExtendByEd25519ID()
-	begun := &unfinishedCircuit{BuiltCircuit: &onion.BuiltCircuit{Circuit: c.Circuit, LinkCloser: c}}
+	begun := &unfinishedCircuit{BuiltCircuit: &onion.BuiltCircuit{Circuit: c.Circuit, LinkCloser: c}, guard: guard}
 	for _, relay := range rest {
 		begun.rest = append(begun.rest, relayInfoFromConsensus(relay))
 	}
@@ -948,7 +955,7 @@ func (cb *circuitBuilder) beginCircuit(guard *pathselect.FirstHop, rest []*direc
 func (cb *circuitBuilder) extendCircuit(c *unfinishedCircuit) (*onion.BuiltCircuit, error) {
 	for _, relay := range c.rest {
 		hop := len(c.Circuit.Hops) + 1
-		if err := cb.extend(c.Circuit, relay); err != nil {
+		if err := cb.extend(c, relay); err != nil {
 			_ = c.LinkCloser.Close()
 			return nil, fmt.Errorf("extend to hop %d: %w", hop, err)
 		}
@@ -967,10 +974,14 @@ func (cb *circuitBuilder) extendCircuit(c *unfinishedCircuit) (*onion.BuiltCircu
 // Somebody on the way to the guard can stop all circuits that do not go over a relay of
 // theirs. If the others counted as failed then, the client would soon use only that one. So
 // a relay that does not answer has only failed if it certainly had time to.
-func (cb *circuitBuilder) extend(c *circuit.Circuit, relay *descriptor.RelayInfo) error {
+//
+// Either relay can be the reason, so a bridge that does this with many others has failed too.
+func (cb *circuitBuilder) extend(unfinished *unfinishedCircuit, relay *descriptor.RelayInfo) error {
+	c, began := unfinished.Circuit, time.Now()
 	if len(c.Hops) > 1 {
 		return c.Extend(relay, cb.logger)
 	}
+	cb.guards.Extending(unfinished.guard)
 	done := make(chan struct{})
 	defer close(done)
 	var hadTime atomic.Bool
@@ -981,6 +992,12 @@ func (cb *circuitBuilder) extend(c *circuit.Circuit, relay *descriptor.RelayInfo
 	err := c.Extend(relay, cb.logger)
 	if err != nil && (!errors.Is(err, circuit.ErrNoAnswer) || hadTime.Load()) {
 		cb.vanguards.Failed(relay.NodeID)
+	}
+	switch {
+	case err == nil:
+		cb.guards.Extended(unfinished.guard)
+	case circuit.EndedByFirstRelay(err), errors.Is(err, circuit.ErrNoAnswer) && hadTime.Load():
+		cb.guards.CannotExtend(unfinished.guard, relay.NodeID, began)
 	}
 	if !slow.Stop() {
 		cb.vanguards.Slow(relay.NodeID, -1)

@@ -33,6 +33,18 @@ type dirServer struct {
 	oneRequest bool
 	// authority is set if it is a directory authority.
 	authority bool
+	// bridge is set if it is a bridge of the user.
+	bridge bool
+}
+
+// maxExpired returns how many of the servers have to send an expired consensus before the client
+// stops asking others. Bridges can all be out of date but one, if they are cut off from the
+// network, and the client may only reach directory caches through one of those.
+func maxExpired(servers []dirServer) int {
+	if slices.ContainsFunc(servers, func(s dirServer) bool { return s.bridge }) {
+		return len(servers)
+	}
+	return maxExpiredAnswers
 }
 
 // errNotConnected means that there was no circuit to a directory.
