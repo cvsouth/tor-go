@@ -10,6 +10,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/cvsouth/tor-go/circpool"
 	"github.com/cvsouth/tor-go/circuit"
 	"github.com/cvsouth/tor-go/stream"
 )
@@ -100,7 +101,7 @@ func TestAttemptsEndWhenApplicationIsGone(t *testing.T) {
 
 // An application may send data before it knows that it is connected.
 func TestEarlyDataIsPassedOn(t *testing.T) {
-	early := strings.Repeat("0123456789", maxEarlyData/4) // more than the server reads ahead
+	early := strings.Repeat("0123456789", maxReadAhead/4) // more than the server reads ahead
 	synctest.Test(t, func(t *testing.T) {
 		n := newFakeNetwork(func(int, string) int {
 			synctest.Wait() // until the server has read ahead
@@ -127,9 +128,9 @@ func TestEarlyDataIsPassedOn(t *testing.T) {
 func TestStopDoesNotMeanGone(t *testing.T) {
 	conn, app := net.Pipe()
 	defer func() { _, _ = conn.Close(), app.Close() }()
-	gone, stop := watch(conn)
-	stop()
-	if gone.Err() != nil {
+	up := new(Server).startReading(conn, circpool.Request{})
+	up.stop()
+	if up.gone.Err() != nil {
 		t.Error("an application that is still there counts as gone")
 	}
 }

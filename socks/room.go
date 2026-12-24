@@ -1,0 +1,201 @@
+package socks
+
+import (
+	"cmp"
+	"net"
+	"time"
+)
+
+// When all places are taken and another connection needs one, the server looks for those
+// that nobody uses any more. A web page can leave behind as many as it likes, by starting
+// uploads and ending them again.
+const (
+	// requestPatience is how long a connection can go without a complete request then.
+	// Applications send it at once, but browsers also open connections that they may need.
+	requestPatience = 3 * time.Second
+	// closedPatience is how long data can wait after an application has closed its connection.
+	// As long as it gets on, it has time, but only the last maxReadAhead can rely on that.
+	closedPatience = time.Second
+
+	// lookSize is how much further than usual the server reads to find out whether an
+	// application is still there. If that has closed the connection, the system still keeps
+	// what it had sent: on Linux 1.6 to 1.9 MB from a browser, and up to 2.6 MB if a program
+	// writes it all at once.
+	lookSize = 3 << 20
+	// maxLook is the limit for one connection, if it is looked at several times.
+	maxLook = 3 * lookSize
+	// maxFurther is the limit for all connections together.
+	maxFurther = 64 << 20
+	// lookTime is when the server looks at another connection as well. A look takes a
+	// millisecond, but it has no result if the application is there and sends nothing.
+	lookTime = 5 * time.Millisecond
+	// lookAgain is when a connection can be looked at again. The application may have closed
+	// it just after the last look.
+	lookAgain = time.Second
+)
+
+// waitForSlot takes one of the slots, which limit the number of connections. While there is
+// none, new connections wait, and makeRoom looks for one. It returns false if the server is
+// closed.
+func (s *Server) waitForSlot(slots chan<- struct{}) bool {
+	select {
+	case slots <- struct{}{}:
+		return true
+	default:
+	}
+	const reason = "too many connections: new ones wait until another ends"
+	if s.refusals.Allow(reason) {
+		s.Logger.Warn(reason, "limit", cap(slots))
+	}
+	for {
+		select {
+		case slots <- struct{}{}:
+			return true
+		case <-time.After(s.makeRoom()):
+		case <-s.done:
+			return false
+		}
+	}
+}
+
+// makeRoom ends a connection that nobody uses any more. If it knows of none, it tries to find
+// one. A connection whose application is there is left alone, except for an upload that has
+// stalled. It returns when to call it again if there is no slot by then.
+func (s *Server) makeRoom() (wait time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var known [appStates]waits
+	for i := range known {
+		known[i] = make(waits)
+	}
+	waiting := make(waits)
+	for u := range s.uploads {
+		state, since := u.appState()
+		known[state][u] = since
+		waiting[u] = u.waited()
+	}
+	if len(known[appGone]) > 0 {
+		s.endUpload(known[appGone].worst(stalledLimit))
+		return lookTime
+	}
+	if conn := s.withoutRequest(); conn != nil {
+		_ = conn.Close()
+		return lookTime
+	}
+	if len(known[appUnknown]) > 0 {
+		untold, found := checkSockets(known[appUnknown])
+		switch {
+		case found:
+			return 0
+		case len(untold) > 0 && s.further.Load() <= maxFurther-lookSize:
+			untold.worst(1).look()
+			return lookTime
+		}
+	}
+	if len(known[appLeftMuch]) > 0 {
+		s.endUpload(known[appLeftMuch].worst(1))
+		return lookTime
+	}
+	soon := len(known[appLeaving])+len(known[appLookedAt]) > 0 // there may be a place without this
+	if u := waiting.worst(stalledLimit); waiting[u] >= stalledLimit && !soon {
+		s.endUpload(u)
+		s.Logger.Debug("ended a connection whose upload had stalled, to make room for another")
+	}
+	return time.Second
+}
+
+// endUpload ends a connection. The caller holds s.mu.
+func (s *Server) endUpload(u *upload) {
+	delete(s.uploads, u) // so that it is not chosen again
+	u.end()
+}
+
+// withoutRequest returns the oldest connection without a complete request, if it has had
+// enough time for that. The caller holds s.mu.
+func (s *Server) withoutRequest() (oldest net.Conn) {
+	since := time.Now().Add(-requestPatience)
+	for conn, accepted := range s.asking {
+		if !accepted.After(since) {
+			oldest, since = conn, accepted
+		}
+	}
+	return oldest
+}
+
+// appState is what is known about an application.
+type appState int
+
+const (
+	appThere    appState = iota
+	appUnknown           // more is waiting from it than the server reads, so nobody knows
+	appLookedAt          // the server has just begun to find out
+	appLeaving           // it has closed the connection, but the last data may only need a moment
+	appLeftMuch          // it has closed the connection, and much is left, which gets on
+	appGone              // it has closed the connection, and what is left does not get on
+	appStates   = iota
+)
+
+// appState returns what is known about the application. If it has gone, it also returns for how
+// long nothing has got on, and if that is unknown, when the last look was. It counts as there
+// if it has been looked at not long ago.
+func (u *upload) appState() (appState, time.Duration) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if !u.closed.IsZero() {
+		stuck := time.Since(u.gotOn)
+		if !u.leftover {
+			stuck = min(stuck, time.Since(u.closed))
+		}
+		switch {
+		case stuck >= closedPatience:
+			return appGone, stuck
+		case u.leftover:
+			return appLeftMuch, stuck
+		}
+		return appLeaving, stuck
+	}
+	looked := time.Since(u.looked)
+	switch {
+	case u.full && u.held <= maxLook-lookSize && looked >= lookAgain:
+		return appUnknown, looked
+	case u.limit > maxReadAhead && looked < closedPatience:
+		return appLookedAt, looked
+	}
+	return appThere, 0
+}
+
+// look has read go on further than usual. If the application has closed the connection,
+// that shows then.
+func (u *upload) look() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.looked = time.Now()
+	u.limit = u.held + lookSize
+	u.changed.Broadcast()
+}
+
+// waits is for how long some uploads have been in a state.
+type waits map[*upload]time.Duration
+
+// worst returns the upload that has waited longest: of those of the user, and then of the
+// host, whose uploads have waited longest in all. So uploads of others are left out of it,
+// even if that means that a new connection has to wait. How long one has waited beyond the
+// limit makes no difference to the sum, as that can be hours.
+func (w waits) worst(limit time.Duration) *upload {
+	users, hosts := make(map[string]time.Duration), make(map[owner]time.Duration)
+	for u, waited := range w {
+		users[u.owner.user] += min(waited, limit)
+		hosts[u.owner] += min(waited, limit)
+	}
+	var worst *upload
+	for u := range w {
+		if worst == nil || cmp.Or(
+			cmp.Compare(users[u.owner.user], users[worst.owner.user]),
+			cmp.Compare(hosts[u.owner], hosts[worst.owner]),
+			cmp.Compare(w[u], w[worst])) > 0 {
+			worst = u
+		}
+	}
+	return worst
+}

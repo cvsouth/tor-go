@@ -544,7 +544,8 @@ func startRelay(t *testing.T, remote io.ReadWriteCloser) (app *net.TCPConn, done
 	done = make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = new(Server).relay(conn, remote, circpool.Request{}, nil)
+		s := new(Server)
+		_ = s.relay(remote, s.startReading(conn, circpool.Request{}))
 		_ = conn.Close()
 	}()
 	return c.(*net.TCPConn), done

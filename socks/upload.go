@@ -1,12 +1,14 @@
 package socks
 
 import (
-	"cmp"
+	"context"
 	"errors"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cvsouth/tor-go/circpool"
@@ -32,22 +34,34 @@ const maxReadAhead = 32 << 10
 // takes that shows whether an upload is only slow.
 const uploadPiece = 8 * circuit.MaxRelayDataLen
 
-// upload passes on what an application sends to a Tor stream. It reads ahead, because only
-// that shows that the application has closed its connection while the stream takes
-// nothing. If the application had sent more than maxReadAhead, that does not show.
+// upload reads what an application sends, and passes it on once there is a Tor stream. It
+// reads ahead, because only that shows that the application has closed its connection while
+// nothing can be passed on. If the application had sent more than maxReadAhead, that only
+// shows when the server reads further, see look.
 type upload struct {
 	conn    net.Conn
-	stream  io.WriteCloser
-	closing sync.Once // of stream
 	owner   owner
+	gone    context.Context // done when the application has closed the connection
+	setGone context.CancelFunc
+	further *atomic.Int64 // how much is in the more of all uploads
+	closing sync.Once     // of stream
+	ended   atomic.Bool   // to make room for another connection
 
-	mu      sync.Mutex
-	changed sync.Cond // for data, eof and over
-	data    []byte    // read, but not yet given to the stream
-	eof     bool      // nothing follows data
-	closed  bool      // the application has closed the connection, which can show before eof
-	over    bool      // the stream takes nothing any more
-	since   time.Time // when the stream was given the piece it has not taken, zero if it has
+	mu       sync.Mutex
+	changed  sync.Cond      // for data, eof, over and limit
+	stream   io.WriteCloser // nil until it is open
+	data     []byte         // read, but not yet given to the stream
+	more     [][]byte       // what follows data, if the server has read further than usual
+	held     int            // how much is in data and more
+	limit    int            // of held. It is only above maxReadAhead during a look
+	full     bool           // read waits because of the limit
+	looked   time.Time      // when the last look began
+	eof      bool           // nothing follows
+	over     bool           // the stream takes nothing any more
+	closed   time.Time      // when the application closed the connection, which can show before eof
+	leftover bool           // there was more than usual left to send then
+	since    time.Time      // when the stream was given the piece it has not taken, zero if it has
+	gotOn    time.Time      // when it was given a piece or took one
 
 	allRead, allSent chan struct{} // closed when read and send are done
 }
@@ -55,56 +69,115 @@ type upload struct {
 // owner is who an upload is for: a user, as told apart by credentials, and a host.
 type owner struct{ user, host string }
 
-// startUpload begins to pass on early, and then what arrives on conn. When the application
-// has closed its connection and the stream has taken everything, it closes the stream.
-func startUpload(conn net.Conn, stream io.ReadWriteCloser, req circpool.Request, early []byte) *upload {
+// startReading begins to read what the application sends after its request. The caller has
+// to call untrackUpload when the connection has ended.
+func (s *Server) startReading(conn net.Conn, req circpool.Request) *upload {
 	u := &upload{
 		conn:    conn,
-		stream:  stream,
 		owner:   owner{req.Isolation, req.Host},
-		data:    early,
+		further: &s.further,
+		limit:   maxReadAhead,
 		allRead: make(chan struct{}),
 		allSent: make(chan struct{}),
 	}
+	u.gone, u.setGone = context.WithCancel(context.Background())
 	u.changed.L = &u.mu
+	s.trackUpload(u)
+	_ = conn.SetReadDeadline(time.Time{}) // how long the request can take is limited elsewhere
 	go u.read()
-	go u.send()
 	return u
+}
+
+// stop ends the reading, so that the caller can read from the connection.
+func (u *upload) stop() {
+	u.takeNoMore()
+	_ = u.conn.SetReadDeadline(time.Unix(1, 0)) // makes the read return
+	<-u.allRead
+}
+
+// start begins to pass on what is read. When the application has closed its connection and
+// the stream has taken everything, that closes the stream.
+func (u *upload) start(stream io.WriteCloser) {
+	u.mu.Lock()
+	u.stream = stream
+	u.mu.Unlock()
+	go u.send()
+	context.AfterFunc(u.gone, u.limitRest)
 }
 
 // read reads from the connection until it is closed.
 func (u *upload) read() {
 	buf := make([]byte, maxReadAhead/2)
-	room := len(buf)
-	for err := error(nil); err == nil; {
-		var n int
-		n, err = u.conn.Read(buf[:room])
-		u.mu.Lock()
-		if !u.over { // otherwise take it anyway: the application may not read before it has sent everything
-			u.data = append(u.data, buf[:n]...)
-		}
-		u.eof = err != nil
-		u.changed.Broadcast()
-		for len(u.data) >= maxReadAhead {
-			u.changed.Wait()
-		}
-		room = min(len(buf), maxReadAhead-len(u.data))
-		u.mu.Unlock()
+	for room := len(buf); room > 0; {
+		n, err := u.conn.Read(buf[:room])
+		room = min(u.add(buf[:n], err), len(buf))
 	}
 	close(u.allRead)
-	u.appClosed()
 }
 
-// appClosed notes that the application has closed the connection. The rest of the upload
-// has only so much time from then on.
+// add adds what was read, and waits until there is room for more. It returns how much, or
+// 0 if nothing more can be read.
+func (u *upload) add(data []byte, err error) (room int) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	defer u.changed.Broadcast()
+	switch {
+	case u.over: // take it anyway: the application may not read before it has sent everything
+	case u.held < maxReadAhead && len(u.more) == 0:
+		u.data = append(u.data, data...)
+		u.held += len(data)
+	default:
+		last := len(u.more) - 1
+		if last < 0 || cap(u.more[last])-len(u.more[last]) < len(data) {
+			u.more = append(u.more, make([]byte, 0, maxReadAhead/2))
+			last++
+		}
+		u.more[last] = append(u.more[last], data...)
+		u.held += len(data)
+		u.further.Add(int64(len(data)))
+	}
+	if err != nil {
+		u.eof = true
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			u.noteClosed()
+		}
+		return 0
+	}
+	u.changed.Broadcast()
+	for u.held >= u.limit || u.held >= maxReadAhead && u.further.Load() >= maxFurther {
+		if u.limit > maxReadAhead { // The application goes on sending, so it is there
+			u.limit = maxReadAhead
+		}
+		u.full = true
+		u.changed.Wait()
+		u.full = false
+	}
+	return u.limit - u.held
+}
+
+// noteClosed notes that the application has closed the connection. The caller holds mu.
+func (u *upload) noteClosed() {
+	if !u.closed.IsZero() {
+		return
+	}
+	u.closed, u.leftover = time.Now(), u.leftover || u.held > maxReadAhead
+	u.setGone()
+}
+
+// leftBehind notes that the application has closed the connection and that there is more to
+// read from it than usual.
+func (u *upload) leftBehind() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.leftover = true
+	u.noteClosed()
+}
+
+// appClosed is noteClosed for a caller that does not hold mu.
 func (u *upload) appClosed() {
 	u.mu.Lock()
-	known := u.closed
-	u.closed = true
-	u.mu.Unlock()
-	if !known {
-		go u.limitRest()
-	}
+	defer u.mu.Unlock()
+	u.noteClosed()
 }
 
 // limitRest closes the stream if it does not take the rest of the upload.
@@ -157,7 +230,15 @@ func (u *upload) next(sent []byte) []byte {
 		u.changed.Wait()
 	}
 	data := u.data
-	u.data = sent[:0]
+	u.held -= len(data)
+	if u.data = sent[:0]; len(u.more) > 0 {
+		u.data, u.more[0] = u.more[0], nil
+		u.more = u.more[1:]
+		u.further.Add(-int64(len(u.data)))
+	}
+	if u.held < maxReadAhead {
+		u.limit = maxReadAhead
+	}
 	u.changed.Broadcast()
 	return data
 }
@@ -177,7 +258,7 @@ func (u *upload) write(data []byte) error {
 func (u *upload) setSince(t time.Time) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.since = t
+	u.since, u.gotOn = t, time.Now()
 }
 
 // waited returns for how long the stream has taken nothing.
@@ -194,51 +275,29 @@ func (u *upload) waited() time.Duration {
 func (u *upload) takeNoMore() {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.over, u.data = true, nil
+	for _, data := range u.more {
+		u.further.Add(-int64(len(data)))
+	}
+	u.over, u.data, u.more, u.held = true, nil, nil, 0
 	u.changed.Broadcast()
 }
 
-// closeStream closes the stream. A Write that waits for the line to the relay can go on
-// for minutes after that, so nothing else may wait for it.
+// closeStream closes the stream, if there is one. A Write that waits for the line to the
+// relay can go on for minutes after that, so nothing else may wait for it.
 func (u *upload) closeStream() {
 	u.takeNoMore()
-	u.closing.Do(func() { _ = u.stream.Close() })
+	u.mu.Lock()
+	stream := u.stream
+	u.mu.Unlock()
+	if stream != nil {
+		u.closing.Do(func() { _ = stream.Close() })
+	}
 }
 
-// end closes the connection and the stream.
+// end closes the connection and the stream, for which it does not wait: if the line to the
+// relay is blocked, that takes up to a second.
 func (u *upload) end() {
+	u.ended.Store(true)
 	_ = u.conn.Close()
-	u.closeStream()
-}
-
-// endStalled ends an upload that has stalled, if there is one. It is one of the user, and
-// then of the host, whose uploads have waited longest in all. So those of others stay, even
-// if that means that a new connection has to wait.
-func (s *Server) endStalled() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	waited := make(map[*upload]time.Duration)
-	users, hosts := make(map[string]time.Duration), make(map[owner]time.Duration)
-	for u := range s.uploads {
-		waited[u] = u.waited()
-		// Beyond the limit it makes no difference: a single upload can wait for hours.
-		counts := min(waited[u], stalledLimit)
-		users[u.owner.user] += counts
-		hosts[u.owner] += counts
-	}
-	var worst *upload
-	for u := range waited {
-		if worst == nil || cmp.Or(
-			cmp.Compare(users[u.owner.user], users[worst.owner.user]),
-			cmp.Compare(hosts[u.owner], hosts[worst.owner]),
-			cmp.Compare(waited[u], waited[worst])) > 0 {
-			worst = u
-		}
-	}
-	if worst == nil || waited[worst] < stalledLimit {
-		return
-	}
-	delete(s.uploads, worst) // so that it is not chosen again
-	go worst.end()           // takes up to a second if the line to the relay is blocked
-	s.Logger.Debug("ended a connection whose upload had stalled, to make room for another")
+	go u.closeStream()
 }
