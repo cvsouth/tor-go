@@ -947,6 +947,9 @@ func (cb *circuitBuilder) beginCircuit(guard *pathselect.FirstHop, rest []*direc
 		return nil, errors.New("a guard that was used before may work again")
 	}
 	c.ExtendByEd25519ID = cb.currentConsensus().ExtendByEd25519ID()
+	if cb.bridges != nil {
+		c.Superseded = func() bool { return cb.guards.Superseded(guard) }
+	}
 	begun := &unfinishedCircuit{BuiltCircuit: &onion.BuiltCircuit{Circuit: c.Circuit, LinkCloser: c}, guard: guard}
 	for _, relay := range rest {
 		begun.rest = append(begun.rest, relayInfoFromConsensus(relay))

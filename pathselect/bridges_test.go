@@ -469,6 +469,44 @@ func TestBridgesDeadEndReturns(t *testing.T) {
 	})
 }
 
+// TestBridgeIsSuperseded checks when circuits over a bridge are no longer to be used: only
+// while it is a dead end and another bridge has turned out to be better.
+func TestBridgeIsSuperseded(t *testing.T) {
+	inBridgeTest(t, 3, func(t *testing.T, n *bridgeNet) {
+		order := n.order()
+		check := func(when string, want ...bool) {
+			t.Helper()
+			for i, addr := range order[:len(want)] {
+				if got := n.guards.Superseded(&FirstHop{Relay: &directory.Relay{}, Addr: addr}); got != want[i] {
+					t.Errorf("%s: bridge %d is superseded: %v, want %v", when, i+1, got, want[i])
+				}
+			}
+		}
+		n.extend()
+		check("the first one works", false, false)
+		for range deadEndRelays {
+			n.extend(order[0])
+		}
+		check("the first one is a dead end", false, false)
+		if got, works := n.extend(order[0]); got != order[1] || !works {
+			t.Fatalf("the client uses %v, want %v", got, order[1])
+		}
+		check("the second one works", true, false)
+		for range deadEndRelays {
+			n.extend(order[:2]...)
+		}
+		check("the second one is a dead end too", false, false)
+		if got, works := n.extend(order[:2]...); got != order[2] || !works {
+			t.Fatalf("the client uses %v, want %v", got, order[2])
+		}
+		check("the third one works", true, true, false)
+		for got := order[2]; got != order[0]; got, _ = n.extend(order[1]) {
+			time.Sleep(time.Second)
+		}
+		check("the first one works again", false, true, false)
+	})
+}
+
 // TestBridgesDoNotFlap checks that the client does not go back and forth between two bridges
 // if the first one is a dead end, always or most of the time.
 func TestBridgesDoNotFlap(t *testing.T) {

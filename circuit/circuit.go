@@ -115,6 +115,10 @@ type Circuit struct {
 	// it is nil the answer is taken to be yes, which is right for most exits.
 	ExitAllowsIPv6 func(port uint16) bool
 
+	// Superseded, if it is not nil, reports whether other circuits are to be used for new
+	// streams. Set it before use.
+	Superseded func() bool
+
 	// Stream dispatch table
 	streams         map[uint16]*StreamReceiver
 	nextStreamID    uint16 // where OpenStream starts looking for a free ID; guarded by streamsMu
@@ -961,8 +965,11 @@ const windowStall = 2 * time.Minute
 
 // AcceptsStreams reports whether new streams can be opened on the circuit. When it
 // is not done yet but its link has gone silent, or the last relay has stopped
-// acknowledging DATA, only the streams it has go on.
+// acknowledging DATA, only the streams it has go on. So it is if it is superseded.
 func (c *Circuit) AcceptsStreams() bool {
+	if c.Superseded != nil && c.Superseded() {
+		return false
+	}
 	var linkDone <-chan struct{}
 	if c.Link != nil { // It is nil in tests
 		linkDone = c.Link.LinkDone()

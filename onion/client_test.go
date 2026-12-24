@@ -355,6 +355,34 @@ func TestClientSilentLink(t *testing.T) {
 	})
 }
 
+// TestClientSupersededCircuit checks that a circuit which is not to get new streams gets none,
+// that those it has go on, and that it is closed after them.
+func TestClientSupersededCircuit(t *testing.T) {
+	testClient(t, 3, func(c *clientTest) {
+		first := c.connect("")
+		first.(*onionStream).Circuit.Superseded = func() bool { return true }
+		second := c.connect("")
+		if n := len(c.network.begins); n != 2 {
+			t.Errorf("%d BEGIN messages, want 2", n)
+		}
+		c.checkWorks(first, "a stream on the old circuit")
+		c.checkWorks(second, "a stream on the new one")
+		c.checkNetwork(2, 1)
+		c.checkOpen(2)
+		_ = first.Close()
+		time.Sleep(circuitLinger + time.Second)
+		c.checkOpen(1)
+
+		// It is closed at once if it has no streams, and has had none for some time.
+		_ = second.Close()
+		time.Sleep(circuitLinger + time.Second)
+		second.(*onionStream).Circuit.Superseded = func() bool { return true }
+		third := c.connect("")
+		c.checkOpen(1)
+		_ = third.Close()
+	})
+}
+
 // TestClientSilentCircuit checks that a circuit on which the service does not
 // answer is given no more streams.
 func TestClientSilentCircuit(t *testing.T) {
