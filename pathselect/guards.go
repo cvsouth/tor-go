@@ -598,7 +598,7 @@ const guardStateVersion = 1
 
 func (s *Guards) path() string {
 	if len(s.Bridges) > 0 {
-		return filepath.Join(s.Dir, "bridges.json")
+		return s.bridgesPath()
 	}
 	return filepath.Join(s.Dir, "guards.json")
 }
