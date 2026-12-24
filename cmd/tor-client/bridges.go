@@ -201,6 +201,9 @@ func argSecrets(line bridge.Line) (secrets []string) {
 		if host, _, err := net.SplitHostPort(value); err == nil {
 			found = append(found, host)
 		}
+		if list := strings.Split(value, ","); len(list) > 1 { // The program uses one at a time
+			found = append(found, list...)
+		}
 		for _, secret := range found {
 			if len(secret) >= 7 { // such as 1.2.3.4
 				secrets = append(secrets, secret)
