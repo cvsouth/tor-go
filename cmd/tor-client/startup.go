@@ -37,14 +37,21 @@ const (
 type appRequests struct {
 	started chan struct{} // closed when the client has started
 	asked   atomic.Bool   // whether there was a request since the last attempt began
+
+	refresh refreshPlan // for the time after that
 }
 
-func newAppRequests() *appRequests { return &appRequests{started: make(chan struct{})} }
+func newAppRequests() *appRequests {
+	return &appRequests{started: make(chan struct{}), refresh: refreshPlan{
+		look: make(chan struct{}, 1), ended: make(chan struct{}),
+	}}
+}
 
 // wait is called for each request. It returns when the client has started, or an error
 // if that takes too long.
 func (r *appRequests) wait() error {
 	r.asked.Store(true)
+	r.refresh.lookNow()
 	select {
 	case <-r.started:
 		return nil
@@ -58,16 +65,20 @@ func (r *appRequests) wait() error {
 // moment when the user has logged in to a network, which the client does not notice.
 //
 // C Tor also tries again when a request comes in, at once if it is not already trying.
-// Here each attempt can ask every authority, so they stay minRefreshRetry apart. If
-// directories did answer, and only the clock does not fit, asking again would just
-// repeat the download.
+// Here each attempt can ask every authority, so they stay minRefreshRetry apart.
 func (r *appRequests) callForRetry(err error) func() bool {
 	failed := time.Now()
-	var clock *clockError
-	if errors.As(err, &clock) {
-		return func() bool { return false }
+	return func() bool {
+		return worthRepeating(err) && r.asked.Load() && time.Since(failed) >= minRefreshRetry
 	}
-	return func() bool { return r.asked.Load() && time.Since(failed) >= minRefreshRetry }
+}
+
+// worthRepeating reports whether an attempt that failed with err could succeed soon. If
+// directories did answer, but have no newer consensus or only the clock does not fit,
+// asking again would just repeat the download.
+func worthRepeating(err error) bool {
+	var clock *clockError
+	return !errors.As(err, &clock) && !errors.Is(err, errNothingNewer)
 }
 
 // startUp calls try until it succeeds and there is a network connection, as reported

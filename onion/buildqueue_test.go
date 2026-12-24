@@ -116,6 +116,29 @@ func TestClientOutdatedConsensus(t *testing.T) {
 	})
 }
 
+// TestClientWaitsForConsensus checks that a connection for which there is no new consensus
+// ends in time, and that later ones do not wait with it.
+func TestClientWaitsForConsensus(t *testing.T) {
+	testClient(t, 3, func(c *clientTest) {
+		start, consensus := time.Now(), c.consensus
+		c.Client.consensus = func() *directory.Consensus {
+			if time.Since(start) < connectTimeout {
+				time.Sleep(2 * connectTimeout)
+			}
+			return consensus
+		}
+		_, err := c.Connect(c.svc.addr, 80, "")
+		if took := time.Since(start); err == nil || took != connectTimeout {
+			t.Errorf("returned %v after %v, want an error after %v", err, took, connectTimeout)
+		}
+		time.Sleep(time.Second)
+		_ = c.connect("").Close()
+		if took := time.Since(start) - connectTimeout; took != time.Second {
+			t.Errorf("the next connection took %v", took-time.Second)
+		}
+	})
+}
+
 // TestClientLostRendezvousHoldUpNobody checks that connections which wait for their
 // services do not keep others from being made, however many they are.
 func TestClientLostRendezvousHoldUpNobody(t *testing.T) {
@@ -434,11 +457,64 @@ func TestBuildQueueForgets(t *testing.T) {
 		if waited.Load() == 0 {
 			t.Error("no connection gave up while it waited for its turn")
 		}
+		time.Sleep(time.Second) // until the builds that were abandoned end
 		q.queue.mu.Lock()
 		defer q.queue.mu.Unlock()
 		if len(q.queue.waiting) != 0 || len(q.queue.building) != 0 || q.queue.probing {
 			t.Errorf("%d tokens are still waiting, and %d builds are not over", len(q.queue.waiting), len(q.queue.building))
 		}
+	})
+}
+
+// TestBuildQueueAbandoned checks that connections which are given up at once do not have
+// circuits built faster than others.
+func TestBuildQueueAbandoned(t *testing.T) {
+	testQueue(t, func(q *queueTest) {
+		for range 500 {
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			b := &timedBuilder{ctx: ctx, builder: q, queue: &q.queue, isolation: "page"}
+			q.wg.Go(func() {
+				defer cancel()
+				_, _ = b.BuildCircuit(&descriptor.RelayInfo{})
+			})
+			time.Sleep(10 * time.Millisecond)
+		}
+		builds := q.builds()
+		for i := maxTokenBuilds; i < len(builds); i++ {
+			if builds[i]-builds[i-maxTokenBuilds] < time.Second { // which each takes
+				t.Fatalf("more than %d circuits are built at the same time", maxTokenBuilds)
+			}
+		}
+		if n := len(builds); n < 4*maxTokenBuilds {
+			t.Errorf("built %d circuits in 5 seconds, want %d per second", n, maxTokenBuilds)
+		}
+	})
+}
+
+// TestBuildQueueProbeAbandoned checks that another connection finds out whether an outage
+// is over if the one that was doing so is given up, even if its build goes on.
+func TestBuildQueueProbeAbandoned(t *testing.T) {
+	testQueue(t, func(q *queueTest) {
+		q.build = func(n int) error {
+			if n == 2 {
+				time.Sleep(time.Minute)
+			}
+			return fmt.Errorf("%w: no network", ErrNoEntry)
+		}
+		for _, patience := range []time.Duration{10 * time.Second, 20 * time.Second} {
+			ctx, cancel := context.WithTimeout(context.Background(), patience)
+			b := &timedBuilder{ctx: ctx, builder: q, queue: &q.queue}
+			q.wg.Go(func() {
+				defer cancel()
+				_, _ = b.BuildCircuit(nil)
+			})
+			synctest.Wait()
+		}
+		q.wg.Wait()
+		if builds := q.builds(); len(builds) < 3 || builds[1] > entryRetry || builds[2] != 10*time.Second {
+			t.Errorf("tried to reach the guard after %v, want the third time after 10s", builds)
+		}
+		time.Sleep(time.Minute)
 	})
 }
 

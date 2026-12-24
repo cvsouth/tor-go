@@ -10,10 +10,11 @@ import (
 )
 
 const (
-	// maxBuilds is how many circuits a Client waits for at the same time. One that it has
-	// given up on no longer counts, although the CircuitBuilder can take a while longer to
-	// end it. C Tor has the same limit (MaxClientCircuitsPending), but does not count those
-	// to introduction and rendezvous points.
+	// maxBuilds is how many circuits a Client has built at the same time. One to a target
+	// that does not answer within targetTimeout no longer counts, although the
+	// CircuitBuilder can take a while longer to end it. C Tor has the same limit
+	// (MaxClientCircuitsPending), but does not count those to introduction and rendezvous
+	// points.
 	maxBuilds = 32
 	// maxTokenBuilds of them can be for one isolation token, so that others can go on
 	// when these all take long.
@@ -67,6 +68,7 @@ type buildTurn struct {
 	*timedBuilder
 	begun bool          // The guard has created the circuit already
 	begin chan struct{} // Closed when the build may begin
+	ended chan struct{} // Closed when the CircuitBuilder has ended it
 	probe bool          // It is for buildQueue.probing. Guarded by queue.mu.
 }
 
@@ -87,7 +89,7 @@ func (q *buildQueue) wait(b *timedBuilder, begun bool) (*buildTurn, error) {
 	if err := b.ctx.Err(); err != nil {
 		return nil, err
 	}
-	turn := &buildTurn{timedBuilder: b, begun: begun, begin: make(chan struct{})}
+	turn := &buildTurn{timedBuilder: b, begun: begun, begin: make(chan struct{}), ended: make(chan struct{})}
 	q.mu.Lock()
 	if b.arrival == 0 {
 		q.arrivals++
@@ -114,7 +116,10 @@ func (q *buildQueue) wait(b *timedBuilder, begun bool) (*buildTurn, error) {
 	return turn, nil // It has just come
 }
 
-// done notes the outcome of a build that wait has allowed.
+// done notes the outcome of a build that wait has allowed. If the connection has been
+// given up, the build can still go on, and counts until it has ended. Otherwise an
+// application that keeps asking for services and giving up at once could have circuits
+// built at any rate.
 func (q *buildQueue) done(turn *buildTurn, err error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -133,6 +138,21 @@ func (q *buildQueue) done(turn *buildTurn, err error) {
 	if turn.probe {
 		q.probing = false
 	}
+	if turn.ctx.Err() == nil {
+		q.free(turn)
+		return
+	}
+	go func() {
+		<-turn.ended
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		q.free(turn)
+	}()
+	q.next()
+}
+
+// free gives the place of a build to the next one. Caller must hold q.mu.
+func (q *buildQueue) free(turn *buildTurn) {
 	i := slices.Index(q.building, turn.isolation)
 	q.building = slices.Delete(q.building, i, i+1)
 	q.next()
