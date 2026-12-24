@@ -907,7 +907,12 @@ func TestBridgeFlags(t *testing.T) {
 		{[]string{"-debug-log", "\u2013bridge=192.0.2.77:443"}, []string{"option for bridges was not understood"}, false},
 		{[]string{"-debug-log", "\u2014Bridge-file=77", "-bridge", "192.0.2.77:443"}, []string{"option for bridges was not understood"}, false},
 		{[]string{"\u2212bridge=192.0.2.77:443"}, []string{"option for bridges was not understood"}, false},
+		{[]string{"-debug-log", "\uff0dbridge-file=77"}, []string{"option for bridges was not understood"}, false},
+		{[]string{"-debug-log", "\u2e3a\u2212bridge\u2010file=77"}, []string{"option for bridges was not understood"}, false},
+		{[]string{"-debug-log", "bridge-file=77"}, []string{"option for bridges was not understood"}, false},
+		{[]string{"-debug-log", "Bridge=192.0.2.77:443", "-bridge", "192.0.2.77:443"}, []string{"option for bridges was not understood"}, false},
 		{[]string{"-debug-log", "bridge.log"}, nil, true},
+		{[]string{"-debug-log", "bridge", "-bridge", "192.0.2.77:443"}, []string{"192.0.2.77:443"}, true},
 	} {
 		var usage bytes.Buffer
 		flag.CommandLine = flag.NewFlagSet("tor-client", flag.ContinueOnError)
@@ -1034,6 +1039,35 @@ func TestForgottenBridges(t *testing.T) {
 	}
 	if text, err := os.ReadFile(guards); string(text) != "guards" {
 		t.Errorf("the file with the guards has changed: %q (%v)", text, err)
+	}
+}
+
+// TestBridgesCannotBeRemembered checks that the user is told if the client will not notice at
+// the next start that the bridges have been forgotten.
+func TestBridgesCannotBeRemembered(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, dir string
+		lines     []bridge.Line
+		warns     bool
+	}{
+		{"there is no home directory", "", parseLines(t, []string{"192.0.2.77:443"}), true},
+		{"the directory cannot be made", filepath.Join(file, "dir"), parseLines(t, []string{"192.0.2.77:443"}), true},
+		{"all is well", t.TempDir(), parseLines(t, []string{"192.0.2.77:443"}), false},
+		{"there are no bridges", "", nil, false},
+	} {
+		var log logBuffer
+		cb := newCircuitBuilder(slog.New(slog.NewTextHandler(&log, nil)))
+		cb.guards.Dir, cb.guards.Logger = tc.dir, testLogger()
+		restore := outgoing.Replace(nil)
+		err := cb.useBridges(tc.lines, nil, false)
+		restore()
+		if said := log.String(); err != nil || strings.Contains(said, "cannot remember that this client uses bridges") != tc.warns {
+			t.Errorf("%s: %v, and the client says %q", tc.name, err, said)
+		}
 	}
 }
 

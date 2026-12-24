@@ -32,7 +32,11 @@ type dirServer struct {
 	oneRequest bool
 	// authority is set if it is a directory authority.
 	authority bool
+	// bridge is set if it is a bridge of the user.
+	bridge bool
 }
+
+func (s dirServer) isBridge() bool { return s.bridge }
 
 // errNotConnected means that there was no circuit to a directory.
 var errNotConnected = errors.New("cannot connect")

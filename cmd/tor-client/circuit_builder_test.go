@@ -171,15 +171,21 @@ type loopbackRelay struct {
 	onExtend2 func(msg []byte)
 	// padding, if set, is how often it sends PADDING, also when it ignores all cells.
 	padding time.Duration
+	// pause, if set, is how much later than the last one it sends each cell of an answer.
+	// There can only be one connection then. replied is when it sends the last one so far.
+	pause   time.Duration
+	replied time.Time
 }
 
 // extendAnswer is what comes of extending a circuit to a relay.
 type extendAnswer int
 
 const (
-	extendWorks extendAnswer = iota
-	extendRefused
+	extendWorks   extendAnswer = iota
+	extendRefused              // by the relay that was asked to
 	extendIgnored
+	extendRefusedByNext   // and the relay that was asked closes the circuit
+	extendTruncatedByNext // as above, but the circuit stays
 )
 
 func newLoopbackRelay(t *testing.T) *loopbackRelay {
@@ -347,7 +353,7 @@ func (r *loopbackRelay) serve(tcp net.Conn) error {
 			if err != nil {
 				return err
 			}
-			sendReply(out, reply)
+			r.sendReply(out, reply)
 			if hop != nil {
 				circuits[id] = append(circuits[id], *hop)
 			}
@@ -389,15 +395,23 @@ func (r *loopbackRelay) nextCell(connNum int32, in *cell.Reader, held *[]cell.Ce
 }
 
 // sendReply sends what answer returned.
-func sendReply(out *cell.Writer, reply []cell.Cell) {
+func (r *loopbackRelay) sendReply(out *cell.Writer, reply []cell.Cell) {
 	for _, c := range reply {
+		if r.pause > 0 {
+			if now := time.Now(); r.replied.Before(now) {
+				r.replied = now
+			}
+			r.replied = r.replied.Add(r.pause)
+			time.AfterFunc(time.Until(r.replied), func() { _ = out.WriteCell(c) })
+			continue
+		}
 		_ = out.WriteCell(c)
 	}
 }
 
 // extend reports whether a circuit can be extended as an EXTEND2 message asks for. If
 // not, it returns the answer, or nil if there is none.
-func (r *loopbackRelay) extend(circID uint32, msg []byte) (reply []cell.Cell, works bool) {
+func (r *loopbackRelay) extend(hops []relayHop, circID uint32, msg []byte) (reply []cell.Cell, works bool) {
 	if r.onExtend2 != nil {
 		r.onExtend2(msg)
 	}
@@ -410,6 +424,12 @@ func (r *loopbackRelay) extend(circID uint32, msg []byte) (reply []cell.Cell, wo
 		return []cell.Cell{cell.NewFixedCell(circID, cell.CmdDestroy)}, false
 	case extendIgnored:
 		return nil, false
+	case extendRefusedByNext:
+		destroy := cell.NewFixedCell(circID, cell.CmdDestroy)
+		destroy.Payload()[0] = 11 // END_CIRC_REASON_DESTROYED
+		return []cell.Cell{destroy}, false
+	case extendTruncatedByNext:
+		return seal(hops, circID, circuit.RelayTruncated, []byte{0, 0}, []byte{11}), false
 	}
 	return nil, true
 }
@@ -454,7 +474,7 @@ func (r *loopbackRelay) answer(hops []relayHop, c cell.Cell) ([]cell.Cell, *rela
 	var replyData []byte
 	switch msg[0] {
 	case circuit.RelayExtend2:
-		if reply, works := r.extend(c.CircID(), data); !works {
+		if reply, works := r.extend(hops, c.CircID(), data); !works {
 			return reply, nil, nil
 		}
 		key := r.networkKey

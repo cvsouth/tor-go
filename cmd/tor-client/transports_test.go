@@ -323,14 +323,17 @@ func TestTransportFlag(t *testing.T) {
 		{[]string{"-transport", "-bridge=192.0.2.77:443"}, nil, missing},
 		{[]string{"-transport", "-bridge=" + program}, nil, missing},
 		{[]string{"-transport", "-bridge", "192.0.2.77:443"}, nil, missing},
+		{[]string{"-debug-log", "\u2013transport=obfs4=" + program}, nil, "option for transports was not understood"},
+		{[]string{"-debug-log", "transport=obfs4=" + program, "-transport", "snowflake=" + program}, nil, "option for transports was not understood"},
 	} {
 		flag.CommandLine = flag.NewFlagSet("tor-client", flag.ContinueOnError)
 		flag.CommandLine.SetOutput(io.Discard)
+		flag.String("debug-log", "", "")
 		read := transportFlag()
 		if err := flag.CommandLine.Parse(tc.args); err != nil {
 			t.Errorf("%q: %v", tc.args, err)
 		}
-		programs, err := read()
+		programs, err := read(tc.args)
 		for name, path := range programs {
 			if path != program {
 				t.Errorf("%q: %s is at %s", tc.args, name, path)

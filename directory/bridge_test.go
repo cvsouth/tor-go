@@ -3,6 +3,7 @@ package directory
 import (
 	"compress/zlib"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
@@ -30,7 +31,7 @@ func fetchTestBridge(t *testing.T, addr string, identity [20]byte, ed25519ID [32
 			_, _ = z.Write(text)
 			_ = z.Close()
 		})
-		relay, err = FetchBridgeDescriptor(circ, netip.MustParseAddrPort(addr), identity, ed25519ID)
+		relay, err = FetchBridgeDescriptor(circ, netip.MustParseAddrPort(addr), identity, ed25519ID, time.Minute)
 		if got := bridge.requested(); !slices.Equal(got, []string{"/tor/server/authority.z"}) {
 			t.Errorf("requests %q differ from C Tor's", got)
 		}
@@ -81,4 +82,23 @@ func TestFetchBridgeDescriptor(t *testing.T) {
 			t.Errorf("%s: the error says which bridge it is: %v", name, err)
 		}
 	}
+}
+
+// TestSlowBridgeDescriptor checks that a bridge that sends its descriptor very slowly cannot make
+// the client wait for longer than it says.
+func TestSlowBridgeDescriptor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		circ, _ := newFakeDirectory(t, func(_ string, w io.Writer) {
+			_, _ = io.WriteString(w, "HTTP/1.0 200 OK\r\n\r\n")
+			for range 1000 {
+				time.Sleep(time.Second)
+				_, _ = io.WriteString(w, "x")
+			}
+		})
+		start := time.Now()
+		_, err := FetchBridgeDescriptor(circ, netip.MustParseAddrPort("192.0.2.1:443"), [20]byte{}, [32]byte{}, 45*time.Second)
+		if took := time.Since(start); !errors.Is(err, errFetchTimeout) || took != 45*time.Second {
+			t.Errorf("the client gave up after %v with %v, want 45 s", took, err)
+		}
+	})
 }

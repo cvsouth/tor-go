@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"time"
 
 	"github.com/cvsouth/tor-go/circuit"
 	"github.com/cvsouth/tor-go/descriptor"
@@ -11,9 +12,12 @@ import (
 
 // FetchBridgeDescriptor gets the keys and the family of a bridge, which is in no consensus,
 // from the bridge itself. It is the only hop of circ. The identities are those that it has
-// proved on the link, and addr is where the client reaches it.
-func FetchBridgeDescriptor(circ *circuit.Circuit, addr netip.AddrPort, identity [20]byte, ed25519ID [32]byte) (*Relay, error) {
-	body, err := FetchViaBeginDir(circ, "/tor/server/authority.z", maxDescriptorBytes)
+// proved on the link, and addr is where the client reaches it. The document is small, so
+// unlike other requests this one has a timeout of its own.
+func FetchBridgeDescriptor(
+	circ *circuit.Circuit, addr netip.AddrPort, identity [20]byte, ed25519ID [32]byte, timeout time.Duration,
+) (*Relay, error) {
+	body, err := fetchViaBeginDir(circ, "/tor/server/authority.z", heldConsensus{}, maxDescriptorBytes, time.Now().Add(timeout))
 	if err != nil {
 		return nil, fmt.Errorf("fetch descriptor of bridge: %w", err)
 	}

@@ -36,6 +36,13 @@ func (s *Guards) UsedBridges() bool {
 	return !errors.Is(err, fs.ErrNotExist)
 }
 
+// RememberBridges notes that the client uses bridges, and reports whether UsedBridges will
+// know that at the next start.
+func (s *Guards) RememberBridges() bool {
+	s.DueBridges() // This saves them
+	return s.UsedBridges()
+}
+
 // ForgetBridges removes what is known of the bridges that were used before.
 func (s *Guards) ForgetBridges() error {
 	if !s.UsedBridges() {
@@ -95,6 +102,98 @@ func (s *Guards) DueBridges() (hops []*FirstHop) {
 		hops = append(hops, b.firstHop())
 	}
 	return hops
+}
+
+// A bridge can create circuits and still be of no use, if it does not get through to other
+// relays. C Tor keeps such a bridge for ever. This client treats it as one that fails.
+
+// deadEndRelays is how many relays a bridge must have failed to extend circuits to, without
+// a success in between, to count as a dead end. If they are fewer, it can be their fault. It
+// is not more because a client that only visits onion services has just as many second relays.
+const deadEndRelays = 4
+
+// deadEnd is what is known of a bridge that may be a dead end.
+type deadEnd struct {
+	extendedAt time.Time     // when it last extended a circuit
+	missed     []relayID     // the relays that it has failed to extend circuits to since then
+	foundAt    time.Time     // when it last turned out to be a dead end
+	retryDelay time.Duration // the one from then, which a success does not reset
+}
+
+// Extended reports that the bridge has extended a circuit to a second relay. It does nothing
+// for guards, like CannotExtend and Extending.
+func (s *Guards) Extended(hop *FirstHop) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, ok := s.findBridge(hop)
+	if !ok {
+		return
+	}
+	g.deadEnd.extendedAt, g.deadEnd.missed = time.Now(), nil
+	if g.DeadEnd {
+		g.workedAt = g.deadEnd.extendedAt
+		g.forgetFailures()
+		g.DeadEnd, g.LeaveAlone, s.unsaved = false, 0, true
+	}
+}
+
+// CannotExtend reports that the bridge has not extended a circuit to a second relay, which
+// was asked for at the given time. Only report what can be the bridge's fault: not that the
+// second relay has refused, or that the link to the bridge has failed.
+func (s *Guards) CannotExtend(hop *FirstHop, second [20]byte, began time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, ok := s.findBridge(hop)
+	if !ok || g.DeadEnd || !began.After(g.deadEnd.extendedAt) || slices.Contains(g.deadEnd.missed, second) {
+		return
+	}
+	if g.deadEnd.missed = append(g.deadEnd.missed, second); len(g.deadEnd.missed) < deadEndRelays {
+		return
+	}
+	var waited time.Duration
+	if time.Since(g.deadEnd.foundAt) < day {
+		waited = g.deadEnd.retryDelay // The client must not go back and forth all the time
+	}
+	s.avoidDeadEnd(g, waited)
+	s.logger().Warn("a bridge does not get through to other relays")
+}
+
+// Extending reports that the client is about to extend a circuit from the bridge. If that is
+// a dead end, this one circuit shows whether it still is. The others go over other bridges.
+func (s *Guards) Extending(hop *FirstHop) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if g, ok := s.findBridge(hop); ok && g.DeadEnd {
+		s.avoidDeadEnd(g, max(g.retryDelay, time.Since(g.failedAt)))
+	}
+}
+
+// avoidDeadEnd has the client prefer other bridges, for longer than the given time, for which
+// it has done so before. Caller must hold s.mu.
+func (s *Guards) avoidDeadEnd(g way, waited time.Duration) {
+	now := time.Now()
+	s.fail(g, now, waited)
+	g.networkWasUp = [2]bool{true, true} // or Succeeded for another one would end the wait
+	g.DeadEnd, g.LeaveAlone, s.unsaved = true, g.retryDelay, true
+	g.deadEnd.missed, g.deadEnd.foundAt, g.deadEnd.retryDelay = nil, now, g.retryDelay
+}
+
+// findBridge is find, but finds no guards.
+func (s *Guards) findBridge(hop *FirstHop) (w way, ok bool) {
+	if len(s.Bridges) == 0 {
+		return way{}, false
+	}
+	return s.find(hop.Identity, hop.Addr)
+}
+
+// DeadEnds reports whether the client can connect to one of the bridges, or could when it
+// last tried, but does not get through to other relays from there.
+func (s *Guards) DeadEnds() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.ContainsFunc(s.candidates(nil, time.Now()), func(b way) bool {
+		return b.DeadEnd && b.failedAt.Equal(b.deadEnd.foundAt)
+	})
 }
 
 // BridgesFail reports whether all bridges have failed and none has worked since.

@@ -24,15 +24,18 @@ type transports map[string]string
 
 // transportFlag defines the flag that sets them, for example obfs4=/usr/bin/lyrebird. As in a
 // torrc, there can be more than one name: obfs4,snowflake=/usr/bin/lyrebird. The function that
-// it returns has to be called after flag.Parse, for the reason that bridgeFlags has.
-func transportFlag() func() (transports, error) {
+// it returns has to be called after flag.Parse, for the reasons that bridgeFlags has.
+func transportFlag() func(args []string) (transports, error) {
 	var texts []string
 	flag.Func("transport", "connect to bridges that need a pluggable transport by means of the program for it, given as `name=program`, for example obfs4=/usr/bin/lyrebird. Can be given several times",
 		func(text string) error {
 			texts = append(texts, text)
 			return nil
 		})
-	return func() (transports, error) {
+	return func(args []string) (transports, error) {
+		if err := misread(args, len(texts), "transport"); err != nil {
+			return nil, err
+		}
 		programs := make(transports)
 		for _, text := range texts {
 			names, name, found := strings.Cut(text, "=")
