@@ -69,6 +69,9 @@ func ParseDescriptorOuter(text string, blindedKey [32]byte, now time.Time) (*Des
 	if !strings.HasPrefix(signed, "hs-descriptor 3\n") {
 		return nil, fmt.Errorf("not a version 3 descriptor")
 	}
+	if err := checkDescriptorFields(signed); err != nil {
+		return nil, err
+	}
 	d, err := parseSignedDescriptor(signed)
 	if err != nil {
 		return nil, err
@@ -97,6 +100,23 @@ func splitDescriptorSignature(text string) (string, []byte, error) {
 		return "", nil, fmt.Errorf("descriptor signature has invalid length: %d", len(sig))
 	}
 	return signed, sig, nil
+}
+
+// checkDescriptorFields checks that the outer layer has each of its fields exactly once,
+// as C Tor does.
+func checkDescriptorFields(text string) error {
+	for _, field := range []string{"descriptor-lifetime", "descriptor-signing-key-cert", "revision-counter", "superencrypted"} {
+		n := 0
+		for line := range strings.Lines(text) {
+			if keyword, _, _ := strings.Cut(strings.TrimSuffix(line, "\n"), " "); keyword == field {
+				n++
+			}
+		}
+		if n != 1 {
+			return fmt.Errorf("%s appears %d times, not once", field, n)
+		}
+	}
+	return nil
 }
 
 // parseSignedDescriptor parses the fields of an HS descriptor whose signature

@@ -516,14 +516,14 @@ func TestClientRefetchesDescriptor(t *testing.T) {
 
 		gone := 0
 		c.network.build = func(addr string) error {
-			if strings.HasPrefix(addr, "10.2.") {
+			if strings.HasPrefix(addr, "192.0.2.") {
 				gone++
 				return errors.New("no answer")
 			}
 			return nil
 		}
 		c.svc.revision += 2
-		c.svc.intros = []simIntro{newSimIntro(t, "10.3.0.1")}
+		c.svc.intros = []simIntro{newSimIntro(t, "203.0.113.1")}
 		c.network.hsdir = func(n int) string {
 			if n == 2 {
 				return older // This HSDir missed the last two
@@ -698,7 +698,7 @@ func TestClientLogsNoSecrets(t *testing.T) {
 				}
 			}
 		}
-		relays := []string{"10.1.0.", "10.2.0.", "10.9.9.9"} // HSDirs, introduction and rendezvous points
+		relays := []string{"10.1.0.", "192.0.2.", "10.9.9.9"} // HSDirs, introduction and rendezvous points
 		for _, s := range append(relays, strings.TrimSuffix(c.svc.addr, ".onion"), isolation) {
 			if strings.Contains(text, s) {
 				t.Errorf("the log contains %s", s)

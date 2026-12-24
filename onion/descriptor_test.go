@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -73,9 +74,13 @@ func TestParseDescriptorOuterGenuine(t *testing.T) {
 	if len(d.SigningKeyCert) != 140 || len(d.Signature) != ed25519.SignatureSize {
 		t.Errorf("certificate of %d bytes and signature of %d bytes; want 140 and 64", len(d.SigningKeyCert), len(d.Signature))
 	}
-	points, err := DecryptAndParseDescriptor(d, blinded, subcred)
-	if err != nil || len(points) != 3 {
-		t.Errorf("got %d introduction points, %v; want 3", len(points), err)
+	for days, want := range map[int]int{0: 3, 7: 0} { // The certificates of the points expire too
+		synctest.Test(t, func(t *testing.T) {
+			time.Sleep(time.Until(validAt.AddDate(0, 0, days)))
+			if points, err := DecryptAndParseDescriptor(d, blinded, subcred); len(points) != want || (err == nil) != (want > 0) {
+				t.Errorf("got %d introduction points after %d days, %v; want %d", len(points), days, err, want)
+			}
+		})
 	}
 
 	if _, err := ParseDescriptorOuter(string(raw), blinded, validAt.AddDate(0, 0, 7)); err == nil {
@@ -89,8 +94,8 @@ func TestParseDescriptorOuterGenuine(t *testing.T) {
 
 func TestParseDescriptorOuterRejectsForgeries(t *testing.T) {
 	const period = 1
-	svc := newSimService(t, period, "10.2.0.1")
-	other := newSimService(t, period, "10.2.0.2")
+	svc := newSimService(t, period, "192.0.2.1")
+	other := newSimService(t, period, "192.0.2.2")
 	genuine := svc.descriptor(t)
 	signed, signature, _ := strings.Cut(genuine, "\nsignature ")
 	signed += "\n"
@@ -117,7 +122,11 @@ func TestParseDescriptorOuterRejectsForgeries(t *testing.T) {
 		{"line added after the signature", genuine + "revision-counter 43\n", "data after descriptor signature"},
 		{"descriptor of a different service", other.descriptor(t), "signing key is not the blinded key"},
 		{"wrong descriptor version", svc.signDescriptor(strings.Replace(signed, "hs-descriptor 3", "hs-descriptor 4", 1)), "not a version 3"},
-		{"second superencrypted layer", svc.signDescriptor(signed + "superencrypted\n-----BEGIN MESSAGE-----\nAAAA\n-----END MESSAGE-----\n"), "more than one superencrypted layer"},
+		{"second superencrypted layer", svc.signDescriptor(signed + "superencrypted\n-----BEGIN MESSAGE-----\nAAAA\n-----END MESSAGE-----\n"), "superencrypted appears 2 times"},
+		{"second message", svc.signDescriptor(signed + "-----BEGIN MESSAGE-----\nAAAA\n-----END MESSAGE-----\n"), "more than one superencrypted layer"},
+		{"second revision", svc.signDescriptor(signed + "revision-counter 43\n"), "revision-counter appears 2 times"},
+		{"no revision", svc.signDescriptor(strings.Replace(signed, "revision-counter 42\n", "", 1)), "revision-counter appears 0 times"},
+		{"no lifetime", svc.signDescriptor(strings.Replace(signed, "descriptor-lifetime 180\n", "", 1)), "descriptor-lifetime appears 0 times"},
 		{"no certificate", svc.signDescriptor(strings.Replace(signed, "descriptor-signing-key-cert\n", "other-cert\n", 1)), "no descriptor-signing-key-cert"},
 		{"certificate signed by another key", withCert(func(c *simCert) { c.sign = attackerSign }), "not signed by the blinded key"},
 		{"certificate naming and signed by another key", withCert(func(c *simCert) {

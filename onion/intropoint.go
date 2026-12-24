@@ -4,9 +4,12 @@ import (
 	"crypto/ecdh"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
+
+	"github.com/cvsouth/tor-go/internal/torcert"
 )
 
 // maxIntroPoints is the most introduction points a descriptor may have
@@ -15,6 +18,12 @@ const maxIntroPoints = 20
 
 // introPointPrefix starts the first line of each introduction point.
 const introPointPrefix = "introduction-point "
+
+// The cert-spec types of the certificates of an introduction point.
+const (
+	certTypeAuthKey = 0x09
+	certTypeEncKey  = 0x0B
+)
 
 // IntroPoint represents a parsed introduction point from a v3 HS descriptor.
 type IntroPoint struct {
@@ -32,6 +41,10 @@ type IntroPoint struct {
 	EncKeyCert []byte
 }
 
+// linkSpecSizes are the sizes of the link specifiers of known types: an IPv4 and an IPv6
+// address, each with a port, and an RSA and an Ed25519 identity.
+var linkSpecSizes = map[byte]int{0x00: 6, 0x01: 18, 0x02: 20, 0x03: 32}
+
 // ParsedLinkSpecs holds the extracted fields from link specifiers.
 type ParsedLinkSpecs struct {
 	Address    string // IPv4 address, or IPv6 if there is no IPv4
@@ -46,7 +59,8 @@ type ParsedLinkSpecs struct {
 //
 // EXTEND2 is built from these fields, as in C Tor. rend-spec would have clients copy
 // the block, but then a service could make its visitors send what no other client does.
-// As in C Tor too, the first IPv4 address counts, but the last of each identity.
+// As in C Tor too, the first IPv4 address counts, but the last of each identity, and a
+// malformed block is not used at all.
 func ParseLinkSpecifiers(data []byte) (*ParsedLinkSpecs, error) {
 	if len(data) < 1 {
 		return nil, fmt.Errorf("link specifiers too short")
@@ -65,29 +79,35 @@ func ParseLinkSpecifiers(data []byte) (*ParsedLinkSpecs, error) {
 		if off+lslen > len(data) {
 			return nil, fmt.Errorf("link specifier %d data truncated", i)
 		}
+		if size, known := linkSpecSizes[lstype]; known && lslen != size {
+			return nil, fmt.Errorf("link specifier of type %d has %d bytes, not %d", lstype, lslen, size)
+		}
 		lsdata := data[off : off+lslen]
 		off += lslen
 
-		switch [2]int{int(lstype), lslen} { // Those with a wrong length are ignored
-		case [2]int{0x00, 6}: // IPv4: 4 bytes IP + 2 bytes port
+		switch lstype {
+		case 0x00: // IPv4: 4 bytes IP + 2 bytes port
 			if hasIPv4 {
 				continue
 			}
 			result.Address = net.IP(lsdata[:4]).String()
 			result.ORPort = binary.BigEndian.Uint16(lsdata[4:6])
 			hasIPv4 = true
-		case [2]int{0x01, 18}: // IPv6: 16 bytes IP + 2 bytes port
+		case 0x01: // IPv6: 16 bytes IP + 2 bytes port
 			if hasIPv4 {
 				continue
 			}
 			result.Address = net.IP(lsdata[:16]).String()
 			result.ORPort = binary.BigEndian.Uint16(lsdata[16:18])
-		case [2]int{0x02, 20}: // RSA identity
+		case 0x02: // RSA identity
 			copy(result.Identity[:], lsdata)
-		case [2]int{0x03, 32}: // Ed25519 identity
+		case 0x03: // Ed25519 identity
 			copy(result.Ed25519ID[:], lsdata)
 			result.HasEd25519 = true
 		}
+	}
+	if off != len(data) {
+		return nil, fmt.Errorf("%d bytes after the link specifiers", len(data)-off)
 	}
 	if result.Address == "" {
 		return nil, fmt.Errorf("no IPv4 or IPv6 link specifier found")
@@ -121,7 +141,11 @@ func decryptDescriptor(outer *DescriptorOuter, blindedKey, subcredential [32]byt
 	}
 
 	// Parse introduction points from the second layer plaintext.
-	return parseIntroPoints(string(secondPlaintext))
+	signingCert, err := torcert.Parse(outer.SigningKeyCert)
+	if err != nil {
+		return nil, fmt.Errorf("descriptor-signing-key-cert: %w", err)
+	}
+	return parseIntroPoints(string(secondPlaintext), signingCert.CertifiedKey)
 }
 
 // parseFirstLayerPlaintext extracts the encrypted blob from the first layer.
@@ -162,9 +186,10 @@ func parseFirstLayerPlaintext(text string) ([]byte, error) {
 }
 
 // parseIntroPoints parses the second layer plaintext into introduction points.
-// Like C Tor, it skips malformed ones and rejects a descriptor that has more
-// than maxIntroPoints well-formed ones.
-func parseIntroPoints(text string) ([]IntroPoint, error) {
+// signingKey is the key that signs the descriptor and their certificates. Like C Tor,
+// it skips malformed ones and rejects a descriptor that has more than maxIntroPoints
+// well-formed ones.
+func parseIntroPoints(text string, signingKey [32]byte) ([]IntroPoint, error) {
 	var points []IntroPoint
 	var lastErr error
 
@@ -181,7 +206,7 @@ func parseIntroPoints(text string) ([]IntroPoint, error) {
 		if !strings.HasPrefix(section[0], introPointPrefix) {
 			continue // descriptor fields before the first introduction point
 		}
-		ip, err := parseIntroPoint(section)
+		ip, err := parseIntroPoint(section, signingKey)
 		if err != nil {
 			lastErr = err
 			continue
@@ -200,7 +225,7 @@ func parseIntroPoints(text string) ([]IntroPoint, error) {
 
 // parseIntroPoint parses the lines of one introduction point and checks that it
 // has everything needed to use it.
-func parseIntroPoint(lines []string) (*IntroPoint, error) {
+func parseIntroPoint(lines []string, signingKey [32]byte) (*IntroPoint, error) {
 	ip, err := parseIntroPointHeader(lines[0])
 	if err != nil {
 		return nil, err
@@ -216,10 +241,31 @@ func parseIntroPoint(lines []string) (*IntroPoint, error) {
 		return nil, err
 	}
 	var unset [32]byte
-	if ip.OnionKey == unset || ip.AuthKey == unset || ip.EncKey == unset {
-		return nil, fmt.Errorf("introduction point is missing a valid onion-key, auth-key or enc-key")
+	if ip.OnionKey == unset || ip.EncKey == unset {
+		return nil, fmt.Errorf("introduction point is missing a valid onion-key or enc-key")
+	}
+	if ip.AuthKey, err = certifiedKey(ip.AuthKeyCert, certTypeAuthKey, signingKey); err != nil {
+		return nil, fmt.Errorf("auth-key: %w", err)
+	}
+	if _, err := certifiedKey(ip.EncKeyCert, certTypeEncKey, signingKey); err != nil {
+		return nil, fmt.Errorf("enc-key-cert: %w", err)
 	}
 	return ip, nil
+}
+
+// certifiedKey returns the key in a certificate that the descriptor's signing key must
+// have signed.
+func certifiedKey(cert []byte, certType byte, signingKey [32]byte) ([32]byte, error) {
+	parsed, err := torcert.Parse(cert)
+	switch {
+	case err != nil:
+		return [32]byte{}, err
+	case parsed.CertType != certType:
+		return [32]byte{}, fmt.Errorf("certificate of type %d, want %d", parsed.CertType, certType)
+	case parsed.SigningKey != signingKey:
+		return [32]byte{}, errors.New("not signed with the key of the descriptor")
+	}
+	return parsed.CertifiedKey, parsed.Verify(nil)
 }
 
 func parseIntroPointLine(ip *IntroPoint, lines []string, i int, line string) (int, error) {
@@ -236,22 +282,19 @@ func parseIntroPointLine(ip *IntroPoint, lines []string, i int, line string) (in
 			return i, err
 		}
 		ip.EncKey = key
-	case line == "auth-key":
+	case line == "auth-key", line == "enc-key-cert":
 		cert, end, err := extractCert(lines, i+1)
 		if err != nil {
-			return i, fmt.Errorf("auth-key: %w", err)
+			return i, fmt.Errorf("%s: %w", line, err)
 		}
-		ip.AuthKeyCert = cert
-		if len(cert) >= 39 {
-			copy(ip.AuthKey[:], cert[7:39])
+		place := &ip.AuthKeyCert
+		if line == "enc-key-cert" {
+			place = &ip.EncKeyCert
 		}
-		i = end
-	case line == "enc-key-cert":
-		cert, end, err := extractCert(lines, i+1)
-		if err != nil {
-			return i, fmt.Errorf("enc-key-cert: %w", err)
+		if *place != nil {
+			return i, fmt.Errorf("more than one %s", line)
 		}
-		ip.EncKeyCert = cert
+		*place = cert
 		i = end
 	}
 	return i, nil

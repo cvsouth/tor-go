@@ -107,7 +107,7 @@ func TestClientBuildsCircuitsTogether(t *testing.T) {
 // a service cannot be reached, and that none is left.
 func TestClientCircuitsOfFailedVisit(t *testing.T) {
 	down := func(addr string) error {
-		if strings.HasPrefix(addr, "10.2.") {
+		if strings.HasPrefix(addr, "192.0.2.") {
 			return errors.New("the introduction point is down")
 		}
 		return nil
