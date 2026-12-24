@@ -91,6 +91,11 @@ type Server struct {
 	// apart by the request's Isolation, which stays empty without an Assigner.
 	OnionDialer func(req circpool.Request) (io.ReadWriteCloser, error)
 
+	// ExtendedErrors makes the server reply with 0xF4 if an onion service needs a client
+	// key and there is none (onion.ErrNeedsClientKey), and with 0xF5 if the service does
+	// not accept it (onion.ErrWrongClientKey). Otherwise both are general failures.
+	ExtendedErrors bool
+
 	// WaitReady, if set, is called for each request before the server acts on it. It can
 	// hold the request while Tor cannot be used yet. If it returns an error, the
 	// application is told that the request has timed out.
@@ -511,7 +516,7 @@ func (s *Server) handleOnion(conn net.Conn, req circpool.Request) {
 	rwc, err := dial(req)
 	if err != nil {
 		s.Logger.Error("onion connect failed", "error", err)
-		sendReply(conn, failureReply(err))
+		sendReply(conn, s.onionReply(err))
 		return
 	}
 

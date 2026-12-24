@@ -174,6 +174,7 @@ func TestDescriptorHostileSize(t *testing.T) {
 
 	outer := func(text string) { _, _ = parseSignedDescriptor(text) }
 	middle := func(text string) { _, _ = parseFirstLayerPlaintext(text) }
+	authorized := func(text string) { _, _, _ = parseAuthClients(text) }
 	inner := func(text string) { _, _ = parseIntroPoints(text) }
 	tests := []struct {
 		name  string
@@ -182,6 +183,8 @@ func TestDescriptorHostileSize(t *testing.T) {
 	}{
 		{"outer layer ended repeatedly", outer, "-----BEGIN MESSAGE-----\n" + fill("AAAA\n") + fill("-----END MESSAGE-----\n")},
 		{"middle layer ended repeatedly", middle, "-----BEGIN MESSAGE-----\n" + fill("AAAA\n") + fill("-----END MESSAGE-----\n")},
+		{"clients that are let in", authorized, fill("auth-client " + strings.Repeat("A", 11) + " " + strings.Repeat("A", 22) + " " + strings.Repeat("A", 22) + "\n")},
+		{"words", authorized, fill("a ")},
 		{"auth-key with no end", inner, first + fill("auth-key\n"+begin)},
 		{"auth-key with an end after all of them", inner, first + fill("auth-key\n"+begin) + end},
 		{"enc-key-cert with no end", inner, first + fill("enc-key-cert\n"+begin)},

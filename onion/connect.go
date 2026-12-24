@@ -1,11 +1,12 @@
-// Package onion connects to v3 onion services. It does not support services that ask
-// for client authorization, and it does not host services.
+// Package onion connects to v3 onion services, also to those with client authorization if
+// Client.ClientKey has a key for them. It does not host services.
 package onion
 
 import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ecdh"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -96,7 +97,7 @@ func ResolveOnionService(address string, consensus *directory.Consensus, builder
 	if len(builder) > 0 {
 		cb = builder[0]
 	}
-	return resolve(pubkey, blindedKey, consensus, 0, cb)
+	return resolve(pubkey, blindedKey, consensus, 0, cb, nil)
 }
 
 // blindForPeriod returns the service's blinded key for the time period that the
@@ -110,8 +111,9 @@ func blindForPeriod(pubkey [32]byte, consensus *directory.Consensus) ([32]byte, 
 }
 
 // resolve fetches the descriptor for a blinded key from blindForPeriod. The client
-// has seen the one with minRevision, so an older one is out of date.
-func resolve(pubkey, blindedKey [32]byte, consensus *directory.Consensus, minRevision uint64, cb CircuitBuilder) (*ConnectResult, error) {
+// has seen the one with minRevision, so an older one is out of date. clientKey is
+// Client.ClientKey and can be nil.
+func resolve(pubkey, blindedKey [32]byte, consensus *directory.Consensus, minRevision uint64, cb CircuitBuilder, clientKey func([32]byte) *ecdh.PrivateKey) (*ConnectResult, error) {
 	srv, err := GetSRVForClient(consensus)
 	if err != nil {
 		return nil, fmt.Errorf("get SRV: %w", err)
@@ -125,12 +127,20 @@ func resolve(pubkey, blindedKey [32]byte, consensus *directory.Consensus, minRev
 	// Ask in random order, so that no one HSDir is always the first to answer.
 	rand.Shuffle(len(hsdirs), func(i, j int) { hsdirs[i], hsdirs[j] = hsdirs[j], hsdirs[i] })
 
-	return fetchDescriptorFromHSDirs(hsdirs, blindedKey, Subcredential(pubkey, blindedKey), minRevision, cb)
+	open := func(text string) (*ConnectResult, error) {
+		return openDescriptor(text, blindedKey, Subcredential(pubkey, blindedKey), minRevision, func() *ecdh.PrivateKey {
+			if clientKey == nil {
+				return nil
+			}
+			return clientKey(pubkey)
+		})
+	}
+	return fetchDescriptorFromHSDirs(hsdirs, blindedKey, open, cb)
 }
 
-// fetchDescriptorFromHSDirs asks the HSDirs in turn until one returns a usable
-// descriptor. HSDirs are not trusted: a bad reply is treated like no reply.
-func fetchDescriptorFromHSDirs(hsdirs []*directory.Relay, blindedKey, subcred [32]byte, minRevision uint64, cb CircuitBuilder) (*ConnectResult, error) {
+// fetchDescriptorFromHSDirs asks the HSDirs in turn until one returns a descriptor that
+// open accepts. HSDirs are not trusted: a bad reply is treated like no reply.
+func fetchDescriptorFromHSDirs(hsdirs []*directory.Relay, blindedKey [32]byte, open func(text string) (*ConnectResult, error), cb CircuitBuilder) (*ConnectResult, error) {
 	var lastErr error
 	for _, hsdir := range hsdirs {
 		text, err := fetchFromHSDir(hsdir, blindedKey, cb)
@@ -138,15 +148,13 @@ func fetchDescriptorFromHSDirs(hsdirs []*directory.Relay, blindedKey, subcred [3
 			lastErr = err
 			continue
 		}
-		result, err := openDescriptor(text, blindedKey, subcred)
-		if err == nil && result.Descriptor.RevisionCounter < minRevision {
-			err = errors.New("HSDir returned an outdated descriptor")
+		result, err := open(text)
+		if err == nil || errors.Is(err, ErrNeedsClientKey) || errors.Is(err, ErrWrongClientKey) {
+			// Such an error comes from the service, as it has signed the descriptor. So,
+			// like C Tor, do not ask the other HSDirs, which have the same one.
+			return result, err
 		}
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		return result, nil
+		lastErr = err
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no reachable HSDirs")
@@ -154,14 +162,18 @@ func fetchDescriptorFromHSDirs(hsdirs []*directory.Relay, blindedKey, subcred [3
 	return nil, fmt.Errorf("failed to fetch descriptor from all HSDirs: %w", lastErr)
 }
 
-// openDescriptor authenticates and decrypts a descriptor.
-func openDescriptor(text string, blindedKey, subcred [32]byte) (*ConnectResult, error) {
+// openDescriptor authenticates and decrypts a descriptor, which must not be older than
+// minRevision. It calls clientKey for the client's key, or nil, if the service needs one.
+func openDescriptor(text string, blindedKey, subcred [32]byte, minRevision uint64, clientKey func() *ecdh.PrivateKey) (*ConnectResult, error) {
 	outer, err := ParseDescriptorOuter(text, blindedKey, time.Now())
 	if err != nil {
 		return nil, fmt.Errorf("parse descriptor: %w", err)
 	}
+	if outer.RevisionCounter < minRevision {
+		return nil, errors.New("HSDir returned an outdated descriptor")
+	}
 
-	introPoints, err := DecryptAndParseDescriptor(outer, blindedKey, subcred)
+	introPoints, err := decryptDescriptor(outer, blindedKey, subcred, clientKey)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt descriptor: %w", err)
 	}

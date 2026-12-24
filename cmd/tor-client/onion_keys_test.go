@@ -1,0 +1,309 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cvsouth/tor-go/onion"
+)
+
+// Addresses and keys from C Tor's src/test/test_hs_client.c.
+const (
+	service1  = "4acth47i6kxnvkewtm6q7ib2s3ufpo5sqbsnzjpbi7utijcltosqemad"
+	service2  = "25njqamcweflpvkl73j4szahhihoc4xt3ktcgjnpaingr5yhkenl5sid"
+	key1      = "zdsyvn2jq534ugyiuzgjy4267jbtzcjbsgedhshzx5mforyxtryq"
+	key2      = "fdreqzjqso7d2ac7qscrxfl5qfpamdvgy5d6cxejcgzc3hvhurmq"
+	keyLine1  = service1 + ":descriptor:x25519:" + key1
+	keyLine2  = service2 + ":descriptor:x25519:" + key2
+	keyLine1b = service1 + ":descriptor:x25519:" + key2
+)
+
+func TestParseOnionKey(t *testing.T) {
+	want, _ := onion.DecodeOnion(service1)
+	for _, text := range []string{
+		keyLine1, keyLine1 + "\n", " " + keyLine1 + " \r\n", strings.ReplaceAll(keyLine1, ":", " : "),
+		service1 + ":descriptor:x25519:" + strings.ToUpper(key1),
+		service1 + ".onion:descriptor:x25519:" + key1, // C Tor also accepts it, although its manual does not
+	} {
+		service, key, err := parseOnionKey(text)
+		if err != nil || service != want {
+			t.Errorf("%q: %v", text, err)
+			continue
+		}
+		if got := onionKeyEncoding.EncodeToString(key.Bytes()); !strings.EqualFold(got, key1) {
+			t.Errorf("%q: got key %s", text, got)
+		}
+	}
+
+	for name, text := range map[string]string{
+		"empty":                "",
+		"no fields":            "secret",
+		"public key":           "descriptor:x25519:" + key1,
+		"field too many":       keyLine1 + ":secret",
+		"other type":           service1 + ":dscriptor:x25519:" + key1,
+		"other key type":       service1 + ":descriptor:x448:" + key1,
+		"short key":            keyLine1[:len(keyLine1)-1],
+		"long key":             keyLine1 + "a",
+		"key not in base32":    keyLine1[:len(keyLine1)-1] + "1",
+		"key with a line feed": keyLine1[:80] + "\n" + keyLine1[80:len(keyLine1)-1],
+		"zero key":             service1 + ":descriptor:x25519:" + strings.Repeat("a", 52),
+		"bad address":          strings.Replace(keyLine1, "4acth", "4actg", 1),
+		"no address":           ":descriptor:x25519:" + key1,
+		"two lines":            keyLine1 + "\n" + keyLine2,
+	} {
+		_, _, err := parseOnionKey(text)
+		if err == nil {
+			t.Errorf("%s: no error", name)
+			continue
+		}
+		for _, secret := range []string{"4act", key1[:8], "secret"} {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("%s: the error has what is in the file: %v", name, err)
+			}
+		}
+	}
+}
+
+// keyDir returns a private directory with the given files.
+func keyDir(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range files {
+		writeKeyFile(t, dir, name, text)
+	}
+	return dir
+}
+
+func writeKeyFile(t *testing.T, dir, name, text string) {
+	t.Helper()
+	// Only the permissions of the directory matter.
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func findKey(k *onionKeys, address string) string {
+	service, _ := onion.DecodeOnion(address)
+	key := k.find(service)
+	if key == nil {
+		return ""
+	}
+	return strings.ToLower(onionKeyEncoding.EncodeToString(key.Bytes()))
+}
+
+// TestOnionKeys also checks that nothing that is logged names a file, a service or a key.
+func TestOnionKeys(t *testing.T) {
+	dir := keyDir(t, map[string]string{
+		"1-bad.auth_private":         "secret",
+		service1 + ".auth_private":   keyLine1,
+		"again.auth_private":         keyLine1b,
+		"bob.auth":                   keyLine2,
+		".auth_private":              keyLine2,
+		"too-long.auth_private":      strings.Repeat("secret", 1000),
+		"unreadable-x.auth_private2": "",
+	})
+	if err := os.Mkdir(filepath.Join(dir, "folder.auth_private"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	normal, debug := captureLogs(t, func(logger *slog.Logger) {
+		keys, err := openOnionKeys(dir, logger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := findKey(keys, service1); got != key1 {
+			t.Errorf("the first service has key %q", got)
+		}
+		if got := findKey(keys, service2); got != "" {
+			t.Errorf("a file with another name was used: %q", got)
+		}
+
+		writeKeyFile(t, dir, "bob.auth_private", keyLine2)
+		if got := findKey(keys, service2); got != key2 {
+			t.Errorf("the second service has key %q after its file was added", got)
+		}
+		if err := os.Remove(filepath.Join(dir, "bob.auth_private")); err != nil {
+			t.Fatal(err)
+		}
+		if got := findKey(keys, service2); got != "" {
+			t.Errorf("the second service has key %q after its file was removed", got)
+		}
+		if runtime.GOOS == "windows" {
+			return
+		}
+		if err := os.Chmod(dir, 0750); err != nil {
+			t.Fatal(err)
+		}
+		if got := findKey(keys, service1); got != "" {
+			t.Error("a key was used although others can open the directory")
+		}
+	})
+
+	for _, want := range []string{
+		"keys=1",
+		"3 of 8 files ignored",
+		"file 1 of the 5 .auth_private files in alphabetical order: it does not have the form",
+		"file 3 of the 5 .auth_private files in alphabetical order: a file before it is for the same onion service",
+		"file 4 of the 5 .auth_private files in alphabetical order: it is not a file with a key",
+		"file 5 of the 5 .auth_private files in alphabetical order: it is not a file with a key",
+	} {
+		if !strings.Contains(normal, want) {
+			t.Errorf("%q is not in the output:\n%s", want, normal)
+		}
+	}
+	if runtime.GOOS != "windows" && !strings.Contains(normal, "chmod 700") {
+		t.Errorf("no word about the permissions:\n%s", normal)
+	}
+	for _, name := range []string{service1, service2, key1, key2, "secret", dir, "again", "bob", "folder", "too-long", "1-bad"} {
+		if strings.Contains(strings.ToLower(normal+debug), strings.ToLower(name)) {
+			t.Errorf("the log has %q:\n%s%s", name, normal, debug)
+		}
+	}
+	if n := strings.Count(normal, "file 1 of the 5"); n != 1 {
+		t.Errorf("the same warning was logged %d times", n)
+	}
+}
+
+func TestOnionKeysNeedPrivateDirectory(t *testing.T) {
+	file := filepath.Join(keyDir(t, map[string]string{"f": keyLine1}), "f")
+	missing := filepath.Join(t.TempDir(), "missing")
+	for _, dir := range []string{file, missing} {
+		if _, err := openOnionKeys(dir, testLogger()); err == nil || strings.Contains(err.Error(), dir) {
+			t.Errorf("%s: %v", dir, err)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	for _, mode := range []os.FileMode{0701, 0710, 0720, 0755, 0777} {
+		dir := keyDir(t, map[string]string{"a.auth_private": keyLine1})
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := openOnionKeys(dir, testLogger()); err == nil {
+			t.Errorf("a directory with mode %o was accepted", mode)
+		}
+		if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != mode {
+			t.Errorf("the mode %o was changed", mode)
+		}
+	}
+}
+
+func TestExplainKeyError(t *testing.T) {
+	without, with := &onionKeys{}, &onionKeys{dir: "keys"}
+	other := errors.New("other")
+	for _, tc := range []struct {
+		keys *onionKeys
+		err  error
+		want string
+	}{
+		{without, nil, "<nil>"},
+		{without, other, "other"},
+		{without, onion.ErrNeedsClientKey, "see -onion-auth-dir"},
+		{with, onion.ErrNeedsClientKey, "put a key for it into the directory given with -onion-auth-dir"},
+		{with, onion.ErrWrongClientKey, "which -onion-auth-key prints"},
+	} {
+		err := tc.err
+		if err != nil {
+			err = fmt.Errorf("resolve onion service: %w", err)
+		}
+		if got := tc.keys.explain(err); !errors.Is(got, tc.err) || !strings.Contains(fmt.Sprint(got), tc.want) {
+			t.Errorf("%v became %v", tc.err, got)
+		}
+	}
+}
+
+func TestOnionAuthKey(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "new", "keys")
+	run := func(dir, address string) (string, int) {
+		var stdout, stderr bytes.Buffer
+		status := runOnionAuthKey(dir, address, &stdout, &stderr)
+		return stdout.String(), status
+	}
+	first, status := run(dir, service1+".onion")
+	if status != 0 {
+		t.Fatalf("exit status %d", status)
+	}
+	for _, address := range []string{service1, "www." + strings.ToUpper(service1) + ".onion."} {
+		if again, _ := run(dir, address); again != first {
+			t.Errorf("printed %q for %s, and before that %q", again, address, first)
+		}
+	}
+	if other, _ := run(dir, "WWW."+strings.ToUpper(service2)+".Onion."); other == "" || other == first {
+		t.Errorf("printed %q for another service, and %q for the first", other, first)
+	}
+
+	// The line is the public half of the key in the file, which has C Tor's name for it.
+	for _, service := range []string{service1, service2} {
+		text, err := os.ReadFile(filepath.Join(dir, service+".auth_private"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(string(text), service+":descriptor:x25519:") {
+			t.Errorf("the file has %q", text)
+		}
+		_, key, err := parseOnionKey(string(text))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "descriptor:x25519:" + onionKeyEncoding.EncodeToString(key.PublicKey().Bytes()) + "\n"; service == service1 && first != want {
+			t.Errorf("printed %q, want %q", first, want)
+		}
+	}
+	if keys, problems, err := readOnionKeys(dir); len(keys) != 2 || len(problems) != 0 || err != nil {
+		t.Errorf("the client reads %d keys, %q, %v", len(keys), problems, err)
+	}
+	if runtime.GOOS != "windows" {
+		for path, want := range map[string]os.FileMode{dir: 0700, filepath.Join(dir, service1+".auth_private"): 0600} {
+			if info, err := os.Stat(path); err != nil || info.Mode().Perm() != want {
+				t.Errorf("%s: %v, %v; want mode %o", path, info.Mode(), err, want)
+			}
+		}
+	}
+
+	// It never replaces a file.
+	broken := keyDir(t, map[string]string{service1 + ".auth_private": keyLine1 + "x"})
+	if out, status := run(broken, service1); out != "" || status != 1 {
+		t.Errorf("printed %q with status %d although there is a file already", out, status)
+	}
+	if text, _ := os.ReadFile(filepath.Join(broken, service1+".auth_private")); string(text) != keyLine1+"x" {
+		t.Errorf("the file was changed to %q", text)
+	}
+	for _, args := range [][2]string{{"", service1}, {dir, "example.com"}, {dir, "../" + service1[3:]}} {
+		if out, status := run(args[0], args[1]); out != "" || status != 1 {
+			t.Errorf("%q: printed %q with status %d", args, out, status)
+		}
+	}
+}
+
+// TestClientFailsWithoutItsKeys verifies that a client that cannot protect or read the
+// user's keys does not start.
+func TestClientFailsWithoutItsKeys(t *testing.T) {
+	const env = "TOR_CLIENT_ONION_AUTH_DIR"
+	if dir := os.Getenv(env); dir != "" {
+		os.Args = []string{"tor-client", "-socks-addr", "127.0.0.1:0", "-onion-auth-dir", dir}
+		main()
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestClientFailsWithoutItsKeys$")
+	cmd.Env = append(os.Environ(), env+"="+filepath.Join(t.TempDir(), "missing"), "HOME="+t.TempDir())
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(string(out), "-onion-auth-dir") {
+		t.Errorf("client ended with %v, want exit status 1; it printed %q", err, out)
+	}
+}

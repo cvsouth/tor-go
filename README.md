@@ -9,7 +9,7 @@ A complete Tor client implementation written in pure Go.
 
 - Tor v3 client protocol (link handshake, circuit building, stream multiplexing)
 - 3-hop onion-routed circuits with ntor key exchange
-- v3 onion service client (.onion address resolution and connection)
+- v3 onion service client (.onion address resolution and connection), with client authorization
 - SOCKS5 proxy server for applications, which can keep their connections apart from each other
 - Directory authority consensus fetching with cryptographic signature validation
 - Bandwidth-weighted relay selection (guard, middle, exit)
@@ -80,12 +80,34 @@ Where memory is limited, as in a container, allow at least 96 MB. With 64 MB, se
 
 Tor hides where a connection comes from, not what an application says about you. The relays you use can also tell this client from Tor's own, because it does not speak the newest parts of the protocol. As few people use it, that makes you stand out more. For browsing the web, use [Tor Browser](https://www.torproject.org/download/).
 
+### Onion services with client authorization
+
+Some onion services only let in visitors whose public key they have. To visit one, make a key pair for its address, if its owner does not give you a private key:
+
+```sh
+tor-client -onion-auth-dir ~/.daphne/onion-auth -onion-auth-key <address>.onion
+# descriptor:x25519:...
+```
+
+This prints the public key and keeps the private key in the directory. Send the public key to the owner of the service, who has to add it to the clients that the service lets in. For C Tor, it is the content of a file such as `authorized_clients/alice.auth` in the directory of the service.
+
+If the owner gave you a private key instead, put it into a file in the directory. Its name has to end in `.auth_private`, and its content is one line, with the address without `.onion`:
+
+```
+<56 characters of the address>:descriptor:x25519:<52 characters of the key>
+```
+
+That is the format of C Tor, so a `ClientOnionAuthDir` can be used as it is. Nobody else may have access to the directory (`chmod 700`).
+
+Then start the client with `-onion-auth-dir ~/.daphne/onion-auth`. It finds new files without a restart. If a key is missing or wrong, the log says so, but not for which service. With `-socks-extended-errors`, applications are told too, with the replies 0xF4 (missing) and 0xF5 (wrong) of C Tor's option `ExtendedErrors`.
+
+The keys work for everyone who can connect to the proxy, whatever their SOCKS username. As with C Tor, a website that knows the address of a service can find out whether you are let in, by having your browser load something from there.
+
 ### Not supported
 
 - SOCKS4, HTTP proxy requests and UDP
 - Bridges and pluggable transports, so the client does not work where access to Tor is blocked
 - Networks without IPv4 (destinations with IPv6 addresses do work)
-- Onion services that ask for client authorization
 - Hosting onion services, and running a relay
 
 ## Using the packages
