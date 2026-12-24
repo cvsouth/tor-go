@@ -120,7 +120,7 @@ func parseCert(text, label string, certType uint8) (*torcert.Cert, error) {
 		return nil, errors.New("no certificate")
 	}
 	block, _ := pem.Decode([]byte(text))
-	if block == nil || block.Type != label {
+	if block == nil {
 		return nil, errors.New("malformed certificate")
 	}
 	cert, err := torcert.Parse(block.Bytes)
