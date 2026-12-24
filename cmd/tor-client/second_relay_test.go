@@ -62,12 +62,12 @@ func TestBrokenLinksDoNotChooseSecondRelay(t *testing.T) {
 					}
 					var broken atomic.Int32 // This connection and those before it
 					log.guard.onCell = func(conn int32, _ cell.Cell) bool { return conn <= broken.Load() }
-					breaks := 0
+					var breaks atomic.Int32
 					log.answer = func(path [][20]byte) extendAnswer {
 						if len(path) != hop-1 || path[0] == theirs {
 							return extendWorks
 						}
-						breaks++
+						breaks.Add(1)
 						if how == "connection closed" {
 							runtime.Goexit() // Ends serve
 						}
@@ -83,7 +83,7 @@ func TestBrokenLinksDoNotChooseSecondRelay(t *testing.T) {
 					}
 
 					after := secondRelays(t, cb)
-					t.Logf("after %d breaks, %d of 1000 circuits go over their relay", breaks, after[theirs])
+					t.Logf("after %d breaks, %d of 1000 circuits go over their relay", breaks.Load(), after[theirs])
 					for id := range before {
 						if n := after[id]; n < 150 || len(after) != len(before) {
 							t.Errorf("%d of 1000 circuits go over relay %x, and %d relays are used; want about 250 and 4", n, id[:1], len(after))
@@ -163,10 +163,12 @@ func TestTroublesomeSecondRelayIsAvoided(t *testing.T) {
 func TestThirdRelayRefuses(t *testing.T) {
 	virtualOnionNet(t, func(t *testing.T, cb *circuitBuilder, log *pathLog) {
 		before := secondRelays(t, cb)
-		refusals := make(map[[20]byte]bool)
+		refusing := make(map[[20]byte]bool)
+		var refused atomic.Int32
 		log.answer = func(path [][20]byte) extendAnswer {
 			if len(path) == 2 && before[path[1]] > 0 {
-				refusals[path[1]] = true
+				refusing[path[1]] = true
+				refused.Store(int32(len(refusing)))
 				return extendRefused
 			}
 			return extendWorks
@@ -175,12 +177,12 @@ func TestThirdRelayRefuses(t *testing.T) {
 			if built, err := cb.BuildCircuit(nil); err == nil { // It fails if three in a row refuse
 				_ = built.LinkCloser.Close()
 			}
-			if len(refusals) == len(before) {
+			if refused.Load() == 4 {
 				break
 			}
 		}
-		if after := secondRelays(t, cb); len(refusals) != 4 || len(after) != 4 {
-			t.Errorf("%d relays refused to be the third, and %d are used as the second; want 4 and 4", len(refusals), len(after))
+		if after := secondRelays(t, cb); refused.Load() != 4 || len(after) != 4 {
+			t.Errorf("%d relays refused to be the third, and %d are used as the second; want 4 and 4", refused.Load(), len(after))
 		}
 	})
 }

@@ -292,13 +292,7 @@ func (r *loopbackRelay) serve(tcp net.Conn) error {
 		}
 	}
 
-	if r.padding > 0 {
-		go func() {
-			for out.WriteCell(cell.NewFixedCell(0, cell.CmdPadding)) == nil {
-				time.Sleep(r.padding)
-			}
-		}()
-	}
+	go r.sendPadding(out)
 
 	var held []cell.Cell
 	circuits := make(map[uint32][]relayHop)
@@ -335,6 +329,13 @@ func (r *loopbackRelay) serve(tcp net.Conn) error {
 		default:
 			return fmt.Errorf("unexpected cell command %d", c.Command())
 		}
+	}
+}
+
+// sendPadding sends PADDING until the connection ends, if r.padding is set.
+func (r *loopbackRelay) sendPadding(out *cell.Writer) {
+	for r.padding > 0 && out.WriteCell(cell.NewFixedCell(0, cell.CmdPadding)) == nil {
+		time.Sleep(r.padding)
 	}
 }
 
