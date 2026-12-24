@@ -27,6 +27,10 @@ const (
 	// maxHold is how long a request from an application waits for the client to start.
 	// C Tor gives up after as long (SocksTimeout).
 	maxHold = 2 * time.Minute
+
+	// bridgeRetry is the least time between two attempts to start with bridges. A failed
+	// bridge may be tried again after as long if no other one works.
+	bridgeRetry = 10 * time.Second
 )
 
 // appRequests connects the requests from applications with the attempts to get what the
@@ -62,11 +66,11 @@ func (r *appRequests) wait() error {
 // moment when the user has logged in to a network, which the client does not notice.
 //
 // C Tor also tries again when a request comes in, at once if it is not already trying.
-// Here each attempt can ask every authority, so they stay minRefreshRetry apart.
-func (r *appRequests) callForRetry(err error) func() bool {
+// Here attempts stay at least the given time apart; see startRetry.
+func (r *appRequests) callForRetry(err error, least time.Duration) func() bool {
 	failed := time.Now()
 	return func() bool {
-		return worthRepeating(err) && r.asked.Load() && time.Since(failed) >= minRefreshRetry
+		return worthRepeating(err) && r.asked.Load() && time.Since(failed) >= least
 	}
 }
 
@@ -80,10 +84,10 @@ func worthRepeating(err error) bool {
 
 // startUp calls try until it succeeds and there is a network connection, as reported
 // by online. With a good cache, try can succeed without one. The wait between
-// attempts is random and grows, because an attempt can ask every directory
-// authority. It ends early if the clock is set, the computer wakes up, a missing
-// network connection comes up, or an application has a request.
-func startUp(try func() error, online func() bool, requests *appRequests) {
+// attempts is random and grows, from the least time that is given. It ends early if
+// the clock is set, the computer wakes up, a missing network connection comes up, or
+// an application has a request.
+func startUp(try func() error, online func() bool, requests *appRequests, least time.Duration) {
 	var retry time.Duration
 	for {
 		requests.asked.Store(false)
@@ -96,12 +100,21 @@ func startUp(try func() error, online func() bool, requests *appRequests) {
 		if offline {
 			retry = 0 // the attempt reached nobody, so it does not count
 		} else {
-			retry = refreshRetry(retry)
-			wait, change = retry, requests.callForRetry(err)
+			retry = randomRetry(retry, least)
+			wait, change = retry, requests.callForRetry(err, least)
 		}
-		fmt.Print(hideRelays(notReady(err, offline, wait)))
+		fmt.Print(hideRelays(notReady(err, offline, wait, least)))
 		waitForChange(context.Background(), wait, change)
 	}
+}
+
+// startRetry returns the least time between two attempts to start. Without bridges, each
+// attempt can ask every directory authority.
+func (cb *circuitBuilder) startRetry() time.Duration {
+	if cb.bridges != nil {
+		return bridgeRetry
+	}
+	return minRefreshRetry
 }
 
 // waitForChange waits until changed returns true, and reports whether it did. It gives
@@ -139,8 +152,9 @@ func (w clockWatch) jump() time.Duration {
 }
 
 // notReady tells the user why the client has not started and what it waits for. The
-// error is nil if only the network connection is missing.
-func notReady(err error, offline bool, wait time.Duration) string {
+// error is nil if only the network connection is missing. A request of an application
+// can shorten the wait, but not to less than the given time.
+func notReady(err error, offline bool, wait, least time.Duration) string {
 	reason, next := fmt.Sprintf("%v.", err), fmt.Sprintf("Trying again in %s.", wait.Round(time.Second))
 	var clock *clockError
 	switch {
@@ -152,7 +166,9 @@ func notReady(err error, offline bool, wait time.Duration) string {
 		reason += "\nPlease check the date, the time and the time zone. If they are right, the Tor network has no newer consensus."
 	default:
 		reason += fmt.Sprintf("\nA firewall can cause this, or a wrong clock: this computer's clock says %s.", clockTime(time.Now()))
-		next = fmt.Sprintf("Trying again in %s, or sooner if an application connects.", wait.Round(time.Second))
+		if wait >= least+changeCheckInterval {
+			next = fmt.Sprintf("Trying again in %s, or sooner if an application connects.", wait.Round(time.Second))
+		}
 	}
 	return fmt.Sprintf("\nNot ready: %s\nApplications have to wait. %s Press Ctrl-C to quit.\n\n", reason, next)
 }

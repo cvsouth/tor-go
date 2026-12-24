@@ -101,7 +101,7 @@ func main() {
 	requests := newAppRequests()
 	go func() {
 		cb.network.waitAtStart()
-		startUp(func() error { return cb.withAdvice(bootstrap(consensusFromCache(cache), cb, cache)) }, cb.network.online, requests)
+		startUp(func() error { return cb.withAdvice(bootstrap(consensusFromCache(cache), cb, cache)) }, cb.network.online, requests, cb.startRetry())
 		close(requests.started)
 		sayReady(ln.Addr())
 		refreshConsensus(context.Background(), cb, func() (*directory.Consensus, error) {
@@ -115,7 +115,9 @@ func main() {
 	assigner := circpool.NewAssigner(pool)
 
 	// It runs from the beginning, as startUp has to know of requests. They wait.
-	if err := runSOCKSProxy(ln, dns, pool, assigner, cb, requests, keys, *extendedErrors, logger); err != nil {
+	err = runSOCKSProxy(ln, dns, pool, assigner, cb, requests, keys, *extendedErrors, logger)
+	_ = os.RemoveAll(cb.tempState)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "SOCKS5 server error: %v\n", err)
 		_ = logFile.Close()
 		os.Exit(1)
@@ -635,6 +637,7 @@ type circuitBuilder struct {
 	vanguards   pathselect.Vanguards
 	links       link.Links // to the guards
 	warnings    warnlimit.Limit
+	tempState   string // Directory for the files of transports, to be removed at the end; may be empty
 
 	slowAttempt time.Duration // defaultSlowAttempt if 0
 }

@@ -21,11 +21,11 @@ func (p *Program) handleLine(line string) error {
 		}
 		p.speaks.Store(true)
 	case "VERSION-ERROR", "ENV-ERROR", "PROXY-ERROR":
-		return fmt.Errorf("it reports %s", line)
+		return fmt.Errorf("it reports %s", p.hide(line))
 	case "CMETHOD":
 		return p.addMethod(strings.Fields(args))
 	case "CMETHOD-ERROR":
-		p.logger.Warn("pluggable transport program cannot offer a transport", "program", p.name, "err", args)
+		p.logger.Warn("pluggable transport program cannot offer a transport", "program", p.name, "err", p.hide(args))
 	case "CMETHODS":
 		p.setReady(true)
 	case "LOG":
@@ -40,7 +40,7 @@ func (p *Program) handleLine(line string) error {
 }
 
 func (p *Program) logLine(line string) {
-	p.logger.Debug("pluggable transport program wrote a line", "program", p.name, "text", line)
+	p.logger.Debug("pluggable transport program wrote a line", "program", p.name, "text", p.hide(line))
 }
 
 // addMethod notes where the program takes connections for a transport.
@@ -76,7 +76,7 @@ func (p *Program) log(args string) {
 	if !ok {
 		text = args
 	}
-	p.logger.Log(p.ctx, level, "pluggable transport program: "+text, "program", p.name)
+	p.logger.Log(p.ctx, level, "pluggable transport program: "+p.hide(text), "program", p.name)
 }
 
 // keyValues reads items of the form key=value or key="quoted value", with spaces between

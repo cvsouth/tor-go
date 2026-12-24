@@ -47,13 +47,13 @@ func TestReplace(t *testing.T) {
 	}
 }
 
-// waysOut matches what can send something to another computer: imports, and names of a
-// package or a value. net.Listen is among them because it looks up host names. noWayOut
-// matches the exceptions.
+// waysOut matches what can send something to another computer, also by starting a program:
+// imports, and names of a package or a value. net.Listen is among them because it looks up
+// host names. noWayOut matches the exceptions.
 var (
-	waysOut = regexp.MustCompile(`^(net/(rpc|smtp|textproto)|log/syslog|golang\.org/x/(net|sys)/.*|http\..*|` +
+	waysOut = regexp.MustCompile(`^(net/(rpc|smtp|textproto)|log/syslog|os/exec|golang\.org/x/(net|sys)/.*|http\..*|` +
 		`.*\.(Dial.*|Lookup.*|Resolve.*|DefaultResolver|ListenPacket|ListenUDP|ListenIP|ListenMulticastUDP|ListenUnixgram|File(Packet)?Conn|WriteTo(UDP|IP|Unix).*|WriteMsg.*)|` +
-		`net\.Listen|syscall\.(Connect|Socket|Send.*))$`)
+		`net\.Listen|os\.StartProcess|syscall\.(Connect|Socket|Send.*|.*Exec|StartProcess))$`)
 	noWayOut = regexp.MustCompile(`^(http\.(ReadResponse|Response|Status.*|TimeFormat)|` +
 		`stream\..*)$`) // through a circuit
 )
@@ -70,6 +70,9 @@ var harmless = map[string][]string{
 	"cmd/tor-client/listen.go": {"net.ListenUDP"},           // for DNS questions from this computer
 	"socks/dns.go":             {"conn.WriteToUDPAddrPort"}, // the answers, only to this computer
 	"socks/socks.go":           {"net.Listen"},              // at an IP address
+
+	"cmd/tor-client/transports.go": {"os/exec"}, // to look for the programs that the user has set
+	"pt/pt.go":                     {"os/exec"}, // starts them
 }
 
 // TestNobodyElseConnects looks through the source code for other ways to connect.

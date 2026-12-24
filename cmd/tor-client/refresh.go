@@ -241,8 +241,13 @@ func refreshTime(c *directory.Consensus) time.Time {
 // before it, or 0 for the first failure. It is the randomized exponential
 // back-off from dir-spec, "Retrying failed downloads".
 func refreshRetry(previous time.Duration) time.Duration {
-	upper := max(minRefreshRetry+time.Second, previous*3)
-	return min(maxRefreshRetry, minRefreshRetry+rand.N(upper-minRefreshRetry))
+	return randomRetry(previous, minRefreshRetry)
+}
+
+// randomRetry is refreshRetry with another least time to wait.
+func randomRetry(previous, least time.Duration) time.Duration {
+	upper := max(least+time.Second, previous*3)
+	return min(maxRefreshRetry, least+rand.N(upper-least))
 }
 
 // retryAfter returns how long to wait after an attempt failed with err, given the wait

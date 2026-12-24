@@ -11,13 +11,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cvsouth/tor-go/bridge"
 	"github.com/cvsouth/tor-go/pt"
 )
 
 // transportPatience is how long a relay behind a pluggable transport may take for the link
 // handshake. Some say that they have connected before they begin to look for a way to the
-// bridge, which can take snowflake more than a minute.
+// bridge, which can take snowflake more than a minute. Those in promptTransports do not, so
+// they get no more time than a relay without a transport.
 const transportPatience = 2 * time.Minute
+
+var promptTransports = []string{"obfs4", "webtunnel"}
 
 // transports has the path of the program for each pluggable transport that the user has set.
 type transports map[string]string
@@ -54,7 +58,7 @@ func transportFlag() func(args []string) (transports, error) {
 					"The one in the Tor Expert Bundle is lyrebird, in the folder pluggable_transports next to tor")
 			}
 			for _, transport := range strings.Split(names, ",") {
-				programs[transport] = path
+				programs[strings.ToLower(strings.TrimSpace(transport))] = path
 			}
 		}
 		return programs, nil
@@ -85,8 +89,11 @@ func (cb *circuitBuilder) startPrograms(programs transports) error {
 	if err != nil {
 		return fmt.Errorf("the programs for pluggable transports need a directory: %w", err)
 	}
+	if cb.guards.Dir == "" {
+		cb.tempState = state
+	}
 	for path, names := range needed {
-		program := pt.Start(path, names, state, cb.logger)
+		program := pt.Start(path, names, state, hideRelays, cb.logger)
 		for _, b := range cb.bridges {
 			if b.line.Transport != "" && programs[b.line.Transport] == path {
 				b.program = program
@@ -94,6 +101,20 @@ func (cb *circuitBuilder) startPrograms(programs transports) error {
 		}
 	}
 	return nil
+}
+
+// whyUnused returns why the client does not use one of the lines, or "" if it does.
+func whyUnused(line bridge.Line, lines []bridge.Line, programs transports) string {
+	switch {
+	case line.Transport != "" && programs[line.Transport] == "":
+		return "it needs the pluggable transport " + line.Transport +
+			". Set the program for that, for example with -transport " + line.Transport + "=/usr/bin/lyrebird"
+	case line.Transport == "" && slices.ContainsFunc(lines, func(other bridge.Line) bool {
+		return other.Addr == line.Addr && other.Transport != ""
+	}): // A connection without it would show others what is at that address
+		return "another line has the same address with a pluggable transport"
+	}
+	return ""
 }
 
 // transportState returns the directory that the programs can keep files in. dir is the one

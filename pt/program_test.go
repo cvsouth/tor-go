@@ -37,7 +37,7 @@ func TestMain(m *testing.M) {
 // first one sends everything back that the client says to the bridge, after the address and
 // the arguments that it got.
 func transportProgram(mode string) {
-	fmt.Fprintln(os.Stderr, "text on standard error")
+	fmt.Fprintln(os.Stderr, "text on standard error, secret")
 	switch mode {
 	case "ends at once":
 		os.Exit(3)
@@ -59,7 +59,7 @@ func transportProgram(mode string) {
 	case "no version":
 		fmt.Println("VERSION-ERROR no-version")
 	case "error in environment":
-		fmt.Println("ENV-ERROR no state directory")
+		fmt.Println("ENV-ERROR no state directory, secret")
 	default:
 		fmt.Println("VERSION 1")
 		describeTransports(mode)
@@ -102,8 +102,9 @@ func describeTransports(mode string) {
 		fmt.Println("SOMETHING-NEW x")
 		fmt.Println(`LOG SEVERITY=notice MESSAGE="wants \"` + os.Getenv("TOR_PT_CLIENT_TRANSPORTS") + `\" in\n` + os.Getenv("TOR_PT_STATE_LOCATION") + `"`)
 		fmt.Println("LOG SEVERITY=warning MESSAGE=unquoted")
+		fmt.Println(`LOG SEVERITY=warning MESSAGE="refused by secret"`)
 		fmt.Println("CMETHOD fake socks5 " + addr)
-		fmt.Println("CMETHOD-ERROR other it is broken")
+		fmt.Println("CMETHOD-ERROR other it is broken, secret")
 	}
 	fmt.Println("CMETHODS DONE")
 }

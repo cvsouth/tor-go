@@ -38,6 +38,9 @@ func (l *logBuffer) String() string {
 	return l.b.String()
 }
 
+// hideTest takes the place of the function that hides addresses.
+func hideTest(text string) string { return strings.ReplaceAll(text, "secret", "[hidden]") }
+
 // startTest starts the test binary as a transport program that behaves as mode says.
 func startTest(t *testing.T, mode string) (*Program, *logBuffer) {
 	t.Helper()
@@ -48,7 +51,7 @@ func startTest(t *testing.T, mode string) (*Program, *logBuffer) {
 		t.Fatal(err)
 	}
 	logs := &logBuffer{}
-	p := Start(path, []string{"fake", "other"}, "/state dir", slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	p := Start(path, []string{"fake", "other"}, "/state dir", hideTest, slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(p.Close)
 	return p, logs
 }
@@ -113,7 +116,7 @@ func TestDial(t *testing.T) {
 		`level=INFO msg="pluggable transport program: wants \"fake,other\" in\n/state dir"`,
 		`level=WARN msg="pluggable transport program: unquoted"`,
 		`level=WARN msg="pluggable transport program cannot offer a transport"`,
-		`"SOMETHING-NEW x"`, "TYPE=version", "text on standard error",
+		`"SOMETHING-NEW x"`, "TYPE=version", "text on standard error, [hidden]", "it is broken, [hidden]", "refused by [hidden]",
 	} {
 		if !strings.Contains(logs.String(), want) {
 			t.Errorf("the log does not have %s:\n%s", want, logs)
@@ -156,7 +159,7 @@ func TestProgramsThatFail(t *testing.T) {
 		"ends at once":                "exit status 3",
 		"another version":             "does not speak version 1",
 		"no version":                  "VERSION-ERROR no-version",
-		"error in environment":        "ENV-ERROR no state directory",
+		"error in environment":        "ENV-ERROR no state directory, [hidden]",
 		"SOCKS4":                      "socks4",
 		"address of another computer": "not on this computer",
 		"incomplete line":             "incomplete CMETHOD",
@@ -172,7 +175,7 @@ func TestProgramsThatFail(t *testing.T) {
 		})
 	}
 
-	p := Start("/no such program", []string{"fake"}, "", slog.New(slog.DiscardHandler))
+	p := Start("/no such program", []string{"fake"}, "", hideTest, slog.New(slog.DiscardHandler))
 	began := time.Now()
 	p.Close()
 	if took := time.Since(began); took > 10*time.Second {
@@ -389,7 +392,7 @@ func TestClose(t *testing.T) {
 func dyingClient(program string) {
 	_ = os.Setenv(modeVariable, program)
 	path, _ := os.Executable()
-	p := Start(path, []string{"fake"}, "", slog.New(slog.DiscardHandler))
+	p := Start(path, []string{"fake"}, "", hideTest, slog.New(slog.DiscardHandler))
 	addr, _, err := p.proxyFor("fake")
 	if err != nil {
 		panic(err)
@@ -474,7 +477,7 @@ func FuzzHandleLine(f *testing.F) {
 	f.Add(`LOG SEVERITY=error MESSAGE="a \"b\" \303\244\n"`)
 	f.Add(`STATUS TYPE=version VERSION="1" x=y =`)
 	f.Fuzz(func(t *testing.T, line string) {
-		p := &Program{logger: slog.New(slog.DiscardHandler), methods: make(map[string]netip.AddrPort), changed: make(chan struct{})}
+		p := &Program{hide: hideTest, logger: slog.New(slog.DiscardHandler), methods: make(map[string]netip.AddrPort), changed: make(chan struct{})}
 		p.ctx = t.Context()
 		_ = p.handleLine(line)
 		for name, addr := range p.methods {
