@@ -891,12 +891,15 @@ func (c *Circuit) RestoreCircuitWindow() {
 // AcceptsStreams reports whether new streams can be opened on the circuit. When it
 // is not done yet but its link has gone silent, only the streams it has go on.
 func (c *Circuit) AcceptsStreams() bool {
+	var linkDone <-chan struct{}
+	if c.Link != nil { // It is nil in tests
+		linkDone = c.Link.LinkDone()
+	}
 	select {
 	case <-c.done:
 		return false
-	default:
-	}
-	select {
+	case <-linkDone: // The circuits hear of it one after the other
+		return false
 	case <-c.LinkSilent():
 		return false
 	default:

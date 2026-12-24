@@ -39,8 +39,8 @@ const (
 // time, so senders waiting their turn do not extend the deadline of a stuck one.
 type deadlineConn struct {
 	net.Conn
-	timeout   time.Duration
-	onTimeout func() // called when a write times out; set before the link is shared
+	timeout time.Duration
+	onError func(error) // called when a write fails; set before the link is shared
 
 	mu       sync.Mutex // orders changes of explicit with the deadline on Conn
 	explicit bool       // a caller's own write deadline is in force
@@ -87,8 +87,8 @@ func (c *deadlineConn) readWithin(d time.Duration, p []byte) (int, error) {
 	return c.Conn.Read(p)
 }
 
-// Write writes p. A TLS connection is unusable after a write has timed out, so
-// a timeout closes the connection, which also ends the link's read loop.
+// Write writes p. A TLS connection is unusable after a write has failed, so that
+// closes the connection, which also ends the link's read loop.
 func (c *deadlineConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	if !c.explicit {
@@ -97,10 +97,10 @@ func (c *deadlineConn) Write(p []byte) (int, error) {
 	c.mu.Unlock()
 
 	n, err := writeWithin(c.Conn, p)
-	if errors.Is(err, os.ErrDeadlineExceeded) {
+	if err != nil {
 		_ = c.Close()
-		if c.onTimeout != nil {
-			c.onTimeout()
+		if c.onError != nil {
+			c.onError(err)
 		}
 	}
 	return n, err
