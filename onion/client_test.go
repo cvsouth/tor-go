@@ -552,7 +552,7 @@ func TestClientFailure(t *testing.T) {
 			})
 		}
 		wg.Wait()
-		if n, most := len(c.network.built), len(c.consensus.Relays); n > most {
+		if n, most := c.circuits(), len(c.consensus.Relays); n > most {
 			t.Errorf("tried to build %d circuits, want at most one for each of %d HSDirs", n, most)
 		}
 		if len(c.services) != 0 {

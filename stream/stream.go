@@ -94,7 +94,8 @@ type Stream struct {
 	streamWindow       int           // Stream-level send package window (init 500)
 	streamWindowSignal chan struct{} // buffered(1), signaled when stream SENDME received
 
-	streamDataReceived int // only accessed from Read goroutine, no mutex needed
+	streamDataReceived int  // only accessed from Read goroutine, no mutex needed
+	early              bool // Read has yet to wait for RELAY_CONNECTED; likewise
 }
 
 // Begin opens a new stream to the given target (host:port) through the circuit.
@@ -178,6 +179,17 @@ func BeginDir(circ *circuit.Circuit) (*Stream, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), beginTimeout)
 	defer cancel()
 	return beginCommon(ctx, circ, circuit.RelayBeginDir, nil)
+}
+
+// BeginDirEarly is like BeginDir, but does not wait for RELAY_CONNECTED: the first Read
+// does. So the request can go out right behind RELAY_BEGIN_DIR, which saves a round trip.
+// C Tor does the same for its directory requests.
+func BeginDirEarly(circ *circuit.Circuit) (*Stream, error) {
+	s, err := request(circ, circuit.RelayBeginDir, nil)
+	if err == nil {
+		s.early = true
+	}
+	return s, err
 }
 
 // beginCommon contains the shared logic for BeginContext and BeginDir.
@@ -464,6 +476,14 @@ func (s *Stream) Read(p []byte) (int, error) {
 	}
 	if s.closed.Load() {
 		return 0, errStreamClosed
+	}
+	if s.early {
+		s.early = false
+		ctx, cancel := context.WithTimeout(context.Background(), beginTimeout)
+		defer cancel()
+		if s.endErr = s.waitConnected(ctx); s.endErr != nil {
+			return 0, s.endErr
+		}
 	}
 
 	// Return buffered data first

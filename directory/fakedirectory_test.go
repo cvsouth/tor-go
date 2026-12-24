@@ -29,6 +29,8 @@ type fakeDirectory struct {
 	kf      cipher.Stream     // only used by Write, which the circuit calls one at a time
 	partial map[uint16]string // incomplete requests by stream ID, likewise
 
+	connected map[uint16]chan struct{} // closed when the stream's RELAY_CONNECTED is sent, likewise
+
 	sendMu sync.Mutex // guards kb and db, and keeps cells in order
 	kb     cipher.Stream
 	db     hash.Hash
@@ -58,6 +60,8 @@ func newFakeDirectory(t *testing.T, serve func(path string, w io.Writer)) (*circ
 		kf:       ctr(),
 		kb:       ctr(),
 		db:       sha1.New(),
+
+		connected: make(map[uint16]chan struct{}),
 	}
 	circ := circuit.NewTestCircuit(0x80000001, d)
 	circ.Link = &link.Link{Writer: cell.NewWriter(d)}
@@ -98,7 +102,12 @@ func (d *fakeDirectory) receive(c cell.Cell) {
 	data := string(p[11 : 11+binary.BigEndian.Uint16(p[9:])])
 	switch p[0] {
 	case circuit.RelayBeginDir:
-		go d.send(circuit.RelayConnected, streamID, nil)
+		connected := make(chan struct{})
+		d.connected[streamID] = connected
+		go func() {
+			defer close(connected)
+			d.send(circuit.RelayConnected, streamID, nil)
+		}()
 	case circuit.RelayData:
 		d.partial[streamID] += data
 		request, complete := strings.CutSuffix(d.partial[streamID], "\r\n\r\n")
@@ -111,7 +120,9 @@ func (d *fakeDirectory) receive(c cell.Cell) {
 		d.requests = append(d.requests, path)
 		d.headers = append(d.headers, headers)
 		d.requestsMu.Unlock()
+		connected := d.connected[streamID]
 		d.serving.Go(func() {
+			<-connected // The request may have come before that
 			d.serve(path, &fakeDirectoryStream{d, streamID})
 			d.send(circuit.RelayEnd, streamID, []byte{6}) // REASON_DONE
 		})
