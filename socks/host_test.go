@@ -93,8 +93,7 @@ func TestCheckHost(t *testing.T) {
 		{"fd00::1", "", errInternalHost},
 		{"fe80::1", "", errInternalHost},
 		{"fec0::1", "", errInternalHost},
-		{onionAddr + ".onion.fritz.box", "", errOnionInside},
-		{"www." + strings.ToUpper(onionAddr) + ".Onion.example.", "", errOnionInside},
+		{onionAddr + ".onion.gateway.example", onionAddr + ".onion.gateway.example", nil},
 		{"LocalHost", "", errInternalHost},
 		{"a.localhost.", "", errInternalHost},
 		{"printer.local", "", errInternalHost},
@@ -116,7 +115,6 @@ func TestBadHostsAreRefused(t *testing.T) {
 		"onion name and a space":  domain("secret.onion "),
 		"port in the name":        domain("secret.example:22"),
 		"internal name":           domain("secret.local"),
-		"onion name and a suffix": domain("secret" + strings.Repeat("a", 50) + ".onion.example"),
 		"internal address":        {0x01, 192, 168, 0, 1},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -82,7 +83,16 @@ var (
 	// Browsers ask for the HTTPS record of each site next to its address. They do well
 	// without one. But if they hear that this is not supported, they ask the next DNS server.
 	errNoRecord = errors.New("exits cannot look up HTTPS records")
+
+	errOnionInside = errors.New("something follows the name of an onion service, such as a search domain")
 )
+
+// onionInside matches the names that have the address of an onion service in them, but not at
+// the end. The system makes such names when it adds a search domain, like "fritz.box", to a
+// .onion name that it could not look up. The exit relay would learn the address. It does not
+// do that with the names that applications send to the proxy, so there they are allowed:
+// some gateways have such names.
+var onionInside = regexp.MustCompile(`(^|\.)[a-z2-7]{56}\.onion\.+[^.]`)
 
 // checkEnding returns an error if a name only has a meaning in Tor or in the user's own
 // network. That does not depend on what is asked about it, nor on what is in front of the

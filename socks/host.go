@@ -11,11 +11,6 @@ import (
 // can be an unusual form of an IPv4 address, such as 0x7f.1.
 var hostName = regexp.MustCompile(`^([0-9A-Za-z][0-9A-Za-z_-]*\.)*[A-Za-z][0-9A-Za-z_-]*\.*$`)
 
-// onionInside matches the names that have the address of an onion service in them, but not at
-// the end. Programs make such names when they add a search domain, like "fritz.box", to a
-// .onion name that they could not look up. The exit relay would learn the address.
-var onionInside = regexp.MustCompile(`(^|\.)[a-z2-7]{56}\.onion\.+[^.]`)
-
 // maxHostLen is how long a name can be in DNS, in SOCKS5 and in C Tor.
 const maxHostLen = 255
 
@@ -61,9 +56,6 @@ func checkHost(host string) (string, error) {
 	name := "." + strings.TrimRight(host, ".")
 	if strings.HasSuffix(name, ".localhost") || strings.HasSuffix(name, ".local") {
 		return "", errInternalHost
-	}
-	if onionInside.MatchString(host) {
-		return "", errOnionInside
 	}
 	return host, nil
 }
