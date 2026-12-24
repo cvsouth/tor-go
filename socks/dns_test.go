@@ -257,7 +257,7 @@ func TestDNSAnswersOnlyQuestions(t *testing.T) {
 		"DTLS":              "\x16\xfe\xfd\x00\x00\x00\x00\x00\x00\x00\x00\x00\x30\x01",
 		"empty":             "",
 		"zeros":             strings.Repeat("\x00", 12),
-		"long":              strings.Repeat("a", 60000),
+		"long":              strings.Repeat("a", 9000), // macOS does not send much more
 		"answer":            other[:2] + "\x81\x80" + other[4:],
 		"no question":       other[:4] + "\x00\x00" + other[6:],
 		"two questions":     other[:4] + "\x00\x02" + other[6:] + question,
