@@ -113,13 +113,14 @@ type Server struct {
 	refusals warnlimit.Limit
 	lookedUp lookedUp
 
-	mu      sync.Mutex             // guards what follows, except further
-	open    map[io.Closer]struct{} // the listeners and connections, which Close closes
-	closed  bool
-	done    chan struct{}          // closed by Close; made for the first listener
-	asking  map[net.Conn]time.Time // when the connections without a complete request began
-	uploads map[*upload]struct{}   // what is read from those with one
-	further atomic.Int64           // see upload
+	mu        sync.Mutex             // guards what follows, except further
+	open      map[io.Closer]struct{} // the listeners and connections, which Close closes
+	closed    bool
+	done      chan struct{}          // closed by Close; made for the first listener
+	asking    map[net.Conn]time.Time // when the connections without a complete request began
+	uploads   map[*upload]struct{}   // what is read from those with one
+	further   atomic.Int64           // see upload
+	nextCheck time.Time              // when findClosed can ask the system again
 }
 
 // ListenAndServe starts the SOCKS5 server.
@@ -318,7 +319,7 @@ func (s *Server) relay(remote io.ReadWriteCloser, up *upload) error {
 	if fromRemote.err == nil {
 		// The application is gone, but an upload may still be on its way. Keep reading,
 		// and so keep the stream open, until it has been sent.
-		up.appClosed()
+		up.setGone()
 		_, _ = io.Copy(io.Discard, fromRemote)
 	}
 	if !up.ended.Load() {

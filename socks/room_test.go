@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -25,7 +26,7 @@ func startSmallServer(t *testing.T, places int, file []byte) (proxy string) {
 	old := maxConns
 	t.Cleanup(func() { maxConns = old })
 	maxConns = places
-	return startServer(t, newFakeNetwork(func(int, string) int { return 0 }), circpool.PoolConfig{Size: 1}, &Server{
+	s := &Server{
 		OnionDialContext: func(ctx context.Context, req circpool.Request) (io.ReadWriteCloser, error) {
 			stream := newSlowStream(100 * time.Millisecond)
 			switch req.Host {
@@ -37,7 +38,9 @@ func startSmallServer(t *testing.T, places int, file []byte) (proxy string) {
 			}
 			return stream, nil
 		},
-	})
+	}
+	t.Cleanup(func() { _ = s.Close() }) // or what is left of uploads takes much memory
+	return startServer(t, newFakeNetwork(acceptAll), circpool.PoolConfig{Size: 1}, s)
 }
 
 // withoutSocketTable has the server do without the table for the rest of the test, as on
@@ -89,7 +92,8 @@ func dialSite(proxy, site string) (net.Conn, error) {
 // TestGoneApplicationsMakeRoom checks that a new connection does not have to wait for those
 // that nobody uses any more, in the states in which this is hard to tell.
 func TestGoneApplicationsMakeRoom(t *testing.T) {
-	const places = 20
+	const places = manyClosed + 10
+	hosts := 0
 	for name, leave := range map[string]func(t *testing.T, proxy string){
 		"a long request without an answer": func(t *testing.T, proxy string) {
 			c, err := net.Dial("tcp", proxy)
@@ -101,7 +105,8 @@ func TestGoneApplicationsMakeRoom(t *testing.T) {
 			_ = c.Close()
 		},
 		"an upload that gets on": func(t *testing.T, proxy string) {
-			c, err := dialSite(proxy, "slow.onion")
+			hosts++
+			c, err := dialSite(proxy, fmt.Sprintf("slow%d.onion", hosts))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -281,129 +286,246 @@ func TestOldestWithoutRequestIsEnded(t *testing.T) {
 	})
 }
 
-// TestLastDataHasTime checks that a connection whose application has closed is not ended at
-// once, if there is not much left to send.
-func TestLastDataHasTime(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s, stream := &Server{Logger: slog.New(slog.DiscardHandler)}, newSlowStream(0)
-		app, done := startPipeRelay(s, stream, circpool.Request{}, nil)
-		_, _ = app.Write([]byte("goodbye"))
-		time.Sleep(stalledLimit / 2)
-		_ = app.Close()
-		start := time.Now()
-		for !isDone(done) {
-			s.makeRoom()
-			time.Sleep(lookTime)
-		}
-		if took := time.Since(start); took < closedPatience || took > closedPatience+2*lookTime {
-			t.Errorf("the connection was ended after %v, want %v", took, closedPatience)
-		}
-	})
+// TestFTPUploadArrives checks that an upload arrives whole if the application closes the
+// connection at its end and waits on another one, although all places are taken and others need
+// one: both if nobody leaves uploads behind, and if a web page leaves many.
+func TestFTPUploadArrives(t *testing.T) {
+	old := maxConns
+	t.Cleanup(func() { maxConns = old })
+	maxConns = manyClosed + 20
+	const size = 3_000_000
+	for _, tt := range []struct{ page, table bool }{{false, true}, {false, false}, {true, true}, {true, false}} {
+		t.Run(fmt.Sprintf("page %v, socket table %v", tt.page, tt.table), func(t *testing.T) {
+			if !tt.table {
+				withoutSocketTable(t)
+			}
+			ftp := make(chan *slowStream, 2)
+			s := &Server{
+				OnionDialContext: func(_ context.Context, req circpool.Request) (io.ReadWriteCloser, error) {
+					if req.Host == "ftp.onion" {
+						stream := newSlowStream(time.Millisecond)
+						ftp <- stream
+						return stream, nil
+					}
+					return newSlowStream(100 * time.Millisecond), nil
+				},
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			proxy := startServer(t, newFakeNetwork(acceptAll), circpool.PoolConfig{Size: 1}, s)
+			dial := func(site string) net.Conn {
+				c, err := dialSite(proxy, site)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = c.Close() })
+				return c
+			}
+			dial("ftp.onion") // on which the application waits for the answer
+			<-ftp
+			for i := range maxConns - 2 {
+				c := dial(fmt.Sprintf("site%d.onion", i))
+				if tt.page {
+					_, _ = c.Write(make([]byte, 300_000))
+					_ = c.Close()
+				}
+			}
+			data := dial("ftp.onion")
+			stream := <-ftp
+			if _, err := data.Write(make([]byte, size)); err != nil {
+				t.Fatal(err)
+			}
+			_ = data.Close()
+
+			others := make(chan error, 10)
+			for range cap(others) {
+				go func() {
+					c, err := dialSite(proxy, "another.onion")
+					if err == nil {
+						_ = c.Close()
+					}
+					others <- err
+				}()
+			}
+			if tt.page {
+				for range cap(others) {
+					if err := <-others; err != nil {
+						t.Errorf("another connection: %v", err)
+					}
+				}
+			}
+			<-stream.closed
+			if n := stream.taken.Load(); n != size {
+				t.Errorf("%d of %d bytes arrived", n, size)
+			}
+		})
+	}
 }
 
-// TestLastDataThatGetsOnArrives checks that the last data arrives, if there is not much left,
-// even if that takes longer than closedPatience.
-func TestLastDataThatGetsOnArrives(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s, stream := &Server{Logger: slog.New(slog.DiscardHandler)}, newSlowStream(closedPatience/2)
-		app, done := startPipeRelay(s, stream, circpool.Request{}, make([]byte, maxReadAhead-1))
-		synctest.Wait()
-		_ = app.Close()
-		for !isDone(done) {
-			time.Sleep(s.makeRoom())
-		}
-		if n := stream.taken.Load(); n != maxReadAhead-1 {
-			t.Errorf("%d of %d bytes arrived", n, maxReadAhead)
-		}
-	})
+// TestFewClosedUploadsHaveTime checks that uploads whose applications have closed the
+// connection have as much time as others if they are not many.
+func TestFewClosedUploadsHaveTime(t *testing.T) {
+	const size = 100_000
+	for _, each := range []time.Duration{stalledLimit / 2, 0} {
+		synctest.Test(t, func(t *testing.T) {
+			s, start := &Server{Logger: slog.New(slog.DiscardHandler)}, time.Now()
+			var streams []*slowStream
+			for range manyClosed {
+				streams = append(streams, newSlowStream(each))
+				relayEndless(s, streams[len(streams)-1], &endlessConn{size: size}, "")
+			}
+			for _, stream := range streams {
+				for !isDone(stream.closed) {
+					time.Sleep(s.makeRoom())
+				}
+				took, taken := time.Since(start), stream.taken.Load()
+				if each > 0 && taken != size {
+					t.Errorf("%d of %d bytes arrived", taken, size)
+				}
+				if each == 0 && took < stalledLimit {
+					t.Errorf("one that has stalled was ended after %v", took)
+				}
+			}
+		})
+	}
 }
 
-// TestLeftoverThatGetsOnGoesLast checks which connection makes room if applications have
-// closed several with much left to send: first one that does not get on, even if the server
-// has to find out that its application has closed it.
-func TestLeftoverThatGetsOnGoesLast(t *testing.T) {
+// TestSurplus checks which of many uploads makes room if their applications have closed the
+// connection.
+func TestSurplus(t *testing.T) {
+	page, other, ftp := owner{"", "page.example"}, owner{"", "other.example"}, owner{"", "ftp.example"}
+	hosts := func(n int) (all []owner) {
+		for i := range n {
+			all = append(all, owner{"", fmt.Sprintf("%d.example", i)})
+		}
+		return all
+	}
+	for name, tt := range map[string]struct {
+		closed []owner // the first has waited longest
+		there  []owner
+		want   int // of closed, or -1
+	}{
+		"few":                       {hosts(manyClosed), nil, -1},
+		"few of each user":          {append(hosts(manyClosed), owner{"alice", "a.example"}), nil, -1},
+		"many":                      {hosts(manyClosed + 1), nil, 0},
+		"another user has few":      {append([]owner{{"alice", "0.example"}}, hosts(manyClosed+1)...), nil, 1},
+		"somebody waits":            {append([]owner{ftp, ftp, ftp}, hosts(manyClosed)...), []owner{ftp}, 3},
+		"somebody waits everywhere": {append(hosts(manyClosed), ftp), append(hosts(manyClosed), ftp), 0},
+		"many for one host":         {append([]owner{ftp, other}, slices.Repeat([]owner{page}, manyClosed+1)...), []owner{ftp, page}, 2},
+		"another user has more":     {append(slices.Repeat([]owner{{"alice", "a.example"}}, manyClosed+1), hosts(manyClosed+2)...), nil, manyClosed + 1},
+		"another user waits":        {append([]owner{ftp}, hosts(manyClosed)...), []owner{{"alice", "ftp.example"}}, 0},
+	} {
+		uploads := func(owners []owner) (list []*upload, w waits) {
+			w = make(waits)
+			for i, o := range owners {
+				list = append(list, &upload{owner: o})
+				w[list[i]] = time.Hour - time.Duration(i)*time.Second
+			}
+			return list, w
+		}
+		list, closed := uploads(tt.closed)
+		_, there := uploads(tt.there)
+		if got := slices.Index(list, closed.surplus(there)); got != tt.want {
+			t.Errorf("%s: upload %d makes room, want %d", name, got, tt.want)
+		}
+	}
+}
+
+// TestClosedUploadThatGetsOnGoesLast checks which of many closed uploads makes room first: one
+// that does not get on, even if the server has to find out that its application has closed it.
+// Only if there are none left does one make room that gets on.
+func TestClosedUploadThatGetsOnGoesLast(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &Server{Logger: slog.New(slog.DiscardHandler)}
-		start := func(user string, each time.Duration, known bool) *slowStream {
-			stream, app := newSlowStream(each), &endlessConn{size: 1 << 20, closed: make(chan struct{})}
-			up := s.startReading(app, circpool.Request{Isolation: user})
-			go func() { _ = s.relay(stream, up) }()
+		var getOn []*slowStream
+		for i := range manyClosed + 1 {
+			getOn = append(getOn, newSlowStream(100*time.Millisecond))
+			up := relayEndless(s, getOn[i], &endlessConn{size: 1 << 20}, fmt.Sprintf("%d.example", i))
 			synctest.Wait()
-			if known {
-				up.look()
+			up.look()
+		}
+		ended := func() (n int) {
+			for _, stream := range getOn {
+				if isDone(stream.closed) {
+					n++
+				}
 			}
-			return stream
+			return n
 		}
-		var program []*slowStream
-		for range 5 {
-			program = append(program, start("program", 100*time.Millisecond, true))
-		}
-		page := []*slowStream{start("page", 0, true), start("page", 0, false)}
-		time.Sleep(2 * time.Second)
-		s.makeRoom()
-		s.makeRoom() // looks
-		synctest.Wait()
-		s.makeRoom()
-		if !isDone(page[0].closed) || !isDone(page[1].closed) {
-			t.Error("those that do not get on were not ended")
-		}
-		for _, stream := range program {
-			if isDone(stream.closed) {
-				t.Error("one that gets on was ended")
-			}
-		}
-		for range program {
-			s.makeRoom()
-		}
-	})
-}
-
-// TestLongestStuckIsEndedFirst checks which connection makes room if several do not get on:
-// one of the user who has waited longest for them in all, not of the one who has most.
-func TestLongestStuckIsEndedFirst(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s := &Server{Logger: slog.New(slog.DiscardHandler)}
-		start := func(user string) *slowStream {
-			stream := newSlowStream(0)
-			app, _ := startPipeRelay(s, stream, circpool.Request{Isolation: user}, []byte("goodbye"))
-			_ = app.Close()
-			return stream
-		}
-		page := []*slowStream{start("page"), start("page")}
-		time.Sleep(stalledLimit / 2)
-		program := []*slowStream{start("program"), start("program"), start("program")}
+		stuck := newSlowStream(0)
+		relayEndless(s, stuck, &endlessConn{size: 1 << 20}, "stuck.example")
 		time.Sleep(2 * closedPatience)
-		s.makeRoom()
-		s.makeRoom()
-		if !isDone(page[0].closed) || !isDone(page[1].closed) {
-			t.Error("one of the program was ended first")
-		}
-		for range program {
+		for range 2 { // look and end
 			s.makeRoom()
+			synctest.Wait()
 		}
+		if n := ended(); !isDone(stuck.closed) || n > 0 {
+			t.Errorf("ended: the one that has stood still %v, others %d", isDone(stuck.closed), n)
+		}
+		s.makeRoom()
+		s.makeRoom()
+		if n := ended(); n != 1 {
+			t.Errorf("%d that get on were ended, want 1", n)
+		}
+		time.Sleep(time.Minute)
 	})
 }
 
-// TestClosedGoesBeforeStalled checks that an upload which has stalled is not ended while the
-// connection of an application that has closed it is about to make room.
+// TestClosedGoesBeforeStalled checks that an upload whose application is there is not ended
+// while there are many whose applications have closed the connection.
 func TestClosedGoesBeforeStalled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &Server{Logger: slog.New(slog.DiscardHandler)}
 		app, stalled := startPipeRelay(s, newSlowStream(0), circpool.Request{}, []byte("some data"))
 		defer func() { _ = app.Close() }()
 		time.Sleep(2 * stalledLimit)
-		app, closed := startPipeRelay(s, newSlowStream(0), circpool.Request{}, []byte("goodbye"))
-		_ = app.Close()
+		for range manyClosed + 2 {
+			app, _ := startPipeRelay(s, newSlowStream(0), circpool.Request{}, []byte("goodbye"))
+			_ = app.Close()
+		}
 		synctest.Wait()
-		for !isDone(closed) {
-			if isDone(stalled) {
+		for range 2 {
+			if needPlace(s); isDone(stalled) {
 				t.Fatal("the stalled upload was ended")
 			}
-			time.Sleep(s.makeRoom())
 		}
 		needPlace(s)
 		if !isDone(stalled) {
-			t.Error("the stalled upload was not ended when a second place was needed")
+			t.Error("the stalled upload was not ended when there were not many others left")
+		}
+		time.Sleep(closedLimit)
+	})
+}
+
+// slowTableConn is the connection of an application for which the socket table takes a second.
+type slowTableConn struct{ *endlessConn }
+
+func (slowTableConn) RemoteAddr() net.Addr { time.Sleep(time.Second); return nil }
+
+// TestSocketTableTakesLittleTime checks that the server does not read the table all the time,
+// nor keeps others waiting meanwhile.
+func TestSocketTableTakesLittleTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &Server{Logger: slog.New(slog.DiscardHandler)}
+		up := s.startReading(slowTableConn{&endlessConn{closed: make(chan struct{})}}, circpool.Request{})
+		defer up.end()
+		synctest.Wait()
+		start := time.Now()
+		go s.makeRoom()
+		time.Sleep(time.Second / 2)
+		if s.mu.TryLock() {
+			s.mu.Unlock()
+		} else {
+			t.Error("the server is locked while it reads the table")
+		}
+		time.Sleep(time.Second)
+		for read := false; !read; {
+			before := time.Now()
+			wait := s.makeRoom()
+			read = time.Since(before) > 0
+			time.Sleep(wait)
+		}
+		if took := time.Since(start).Round(time.Second); took != 11*time.Second {
+			t.Errorf("the server has read the table twice in %v, want 11 seconds", took)
 		}
 	})
 }
@@ -643,22 +765,6 @@ func TestLookIsOver(t *testing.T) {
 		close(gate)
 		if n := heldBy(up); n > maxReadAhead {
 			t.Errorf("a minute after a look without a result it reads %d bytes ahead", n)
-		}
-	})
-}
-
-// TestLeftoverHasNoTime checks that a connection is ended at once if its application has
-// closed it with much left to send.
-func TestLeftoverHasNoTime(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s, stream := &Server{Logger: slog.New(slog.DiscardHandler)}, newSlowStream(time.Second)
-		relayEndless(s, stream, &endlessConn{size: 1 << 20}, "")
-		for range 3 {
-			synctest.Wait()
-			s.makeRoom()
-		}
-		if !isDone(stream.closed) {
-			t.Error("it was not ended")
 		}
 	})
 }

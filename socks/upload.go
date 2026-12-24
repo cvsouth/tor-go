@@ -47,21 +47,19 @@ type upload struct {
 	closing sync.Once     // of stream
 	ended   atomic.Bool   // to make room for another connection
 
-	mu       sync.Mutex
-	changed  sync.Cond      // for data, eof, over and limit
-	stream   io.WriteCloser // nil until it is open
-	data     []byte         // read, but not yet given to the stream
-	more     [][]byte       // what follows data, if the server has read further than usual
-	held     int            // how much is in data and more
-	limit    int            // of held. It is only above maxReadAhead during a look
-	full     bool           // read waits because of the limit
-	looked   time.Time      // when the last look began
-	eof      bool           // nothing follows
-	over     bool           // the stream takes nothing any more
-	closed   time.Time      // when the application closed the connection, which can show before eof
-	leftover bool           // there was more than usual left to send then
-	since    time.Time      // when the stream was given the piece it has not taken, zero if it has
-	gotOn    time.Time      // when it was given a piece or took one
+	mu      sync.Mutex
+	changed sync.Cond      // for data, eof, over and limit
+	stream  io.WriteCloser // nil until it is open
+	data    []byte         // read, but not yet given to the stream
+	more    [][]byte       // what follows data, if the server has read further than usual
+	held    int            // how much is in data and more
+	limit   int            // of held. It is only above maxReadAhead during a look
+	full    bool           // read waits because of the limit
+	looked  time.Time      // when the last look began
+	eof     bool           // nothing follows
+	over    bool           // the stream takes nothing any more
+	since   time.Time      // when the stream was given the piece it has not taken, zero if it has
+	gotOn   time.Time      // when it was given a piece or took one
 
 	allRead, allSent chan struct{} // closed when read and send are done
 }
@@ -139,7 +137,7 @@ func (u *upload) add(data []byte, err error) (room int) {
 	if err != nil {
 		u.eof = true
 		if !errors.Is(err, os.ErrDeadlineExceeded) {
-			u.noteClosed()
+			u.setGone()
 		}
 		return 0
 	}
@@ -153,31 +151,6 @@ func (u *upload) add(data []byte, err error) (room int) {
 		u.full = false
 	}
 	return u.limit - u.held
-}
-
-// noteClosed notes that the application has closed the connection. The caller holds mu.
-func (u *upload) noteClosed() {
-	if !u.closed.IsZero() {
-		return
-	}
-	u.closed, u.leftover = time.Now(), u.leftover || u.held > maxReadAhead
-	u.setGone()
-}
-
-// leftBehind notes that the application has closed the connection and that there is more to
-// read from it than usual.
-func (u *upload) leftBehind() {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	u.leftover = true
-	u.noteClosed()
-}
-
-// appClosed is noteClosed for a caller that does not hold mu.
-func (u *upload) appClosed() {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	u.noteClosed()
 }
 
 // limitRest closes the stream if it does not take the rest of the upload.
