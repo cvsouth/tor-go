@@ -124,10 +124,27 @@ Then start the client with `-onion-auth-dir ~/.daphne/onion-auth`. It finds new 
 
 The keys work for everyone who can connect to the proxy, whatever their SOCKS username. As with C Tor, a website that knows the address of a service can find out whether you are let in, by having your browser load something from there.
 
+### Bridges
+
+Where access to Tor is blocked, the client can connect through a bridge. That is a relay which is in no public list. Ask for some at [bridges.torproject.org](https://bridges.torproject.org/options/en), with "none" as the pluggable transport, and put them into a file, one on each line:
+
+```
+192.0.2.1:443 4352E58420E68F5E40BADE7FADDFCC63A84E4D2B
+```
+
+```sh
+tor-client -bridge-file ~/.daphne/bridges.txt
+```
+
+The client then connects to nothing but these bridges, from its first start on. It uses one of them, and turns to the next one only if that fails. If none works, it says so and keeps trying. Use the option at every start: without it, the client connects to Tor directly.
+
+- **What they hide:** A bridge hides from someone who only compares addresses with the list of relays that you use Tor. It does not hide it from someone who looks at the connection itself, as many networks that block Tor do. Only a pluggable transport such as obfs4 hides that too, and this client cannot use those yet. Until then, use Tor Browser there.
+- **Keep them secret:** Whoever learns of a bridge can block it. The client does not log which ones you have. It remembers in `~/.daphne/tor-cache/bridges.json` which one worked, so do not publish that file either. `guards.json` stays as it is for when you no longer need bridges. A bridge can also be set with `-bridge '<line>'`, but then others who use the computer can see it.
+
 ### Not supported
 
 - UDP, because Tor only carries TCP connections. So most calls and games do not work through the proxy, and web pages are loaded without HTTP/3. Lookups of names are [the exception](#dns)
-- Bridges and pluggable transports, so the client does not work where access to Tor is blocked
+- Pluggable transports, so the client only works where Tor is blocked by the addresses of its relays
 - Networks without IPv4 (destinations with IPv6 addresses do work)
 - Hosting onion services, and running a relay
 

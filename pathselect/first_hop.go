@@ -1,6 +1,7 @@
 package pathselect
 
 import (
+	"cmp"
 	"net/netip"
 	"slices"
 	"time"
@@ -85,9 +86,19 @@ type way struct {
 
 func (g *guard) over(version ipVersion) way { return way{g, &g.contacts[version], version} }
 
+// firstHop returns a copy of the relay with its address. That of a bridge can be an IPv6
+// address in any case.
+func (w way) firstHop() *FirstHop {
+	relay := *w.relay
+	return &FirstHop{Relay: &relay, Addr: cmp.Or(address(&relay, w.version), address(&relay, ipv6))}
+}
+
 // usual returns the way to reach a guard if everything works. ok is false if there is none,
 // or if the guard is not listed.
 func (s *Guards) usual(g *guard) (w way, ok bool) {
+	if len(s.Bridges) > 0 { // They have one address, and the version of IP makes no difference
+		return g.over(ipv4), g.relay != nil
+	}
 	for _, version := range []ipVersion{ipv4, ipv6} {
 		if s.routes.has(version) && address(g.relay, version).IsValid() {
 			return g.over(version), true
@@ -127,6 +138,9 @@ func (s *Guards) addOthers(candidates []way, now time.Time) []way {
 // updateRoutes finds out over which versions of IP there is a route now. Without any it is
 // IPv4, as connections then fail at once. Caller must hold s.mu.
 func (s *Guards) updateRoutes() {
+	if len(s.Bridges) > 0 {
+		return
+	}
 	routes := Routes{IPv4: true}
 	if s.Routes != nil {
 		if found := s.Routes(); found.IPv6 {

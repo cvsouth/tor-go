@@ -538,6 +538,31 @@ func TestDNSAndConnections(t *testing.T) {
 	}
 }
 
+// Whatever credentials an application has, it must not get a circuit that looks up names.
+func TestDNSIsolationIsForNobodyElse(t *testing.T) {
+	const connect5, connect4 = "\x05\x01\x00\x03\x09a.example\x00\x50", "\x04\x01\x00\x50\x00\x00\x00\x01"
+	for what, request := range map[string]string{
+		"SOCKS5, username":             "\x05\x01\x02\x01\x03dns\x00" + connect5,
+		"SOCKS5, password":             "\x05\x01\x02\x01\x00\x03dns" + connect5,
+		"SOCKS5, both":                 "\x05\x01\x02\x01\x03dns\x03dns" + connect5,
+		"SOCKS5, extended":             "\x05\x01\x02\x01\x09<torS0X>0\x03dns" + connect5,
+		"SOCKS4, user ID":              connect4 + "dns\x00a.example\x00",
+		"HTTP, Proxy-Authorization":    "CONNECT a.example:80 HTTP/1.1\r\nProxy-Authorization: dns\r\n\r\n",
+		"HTTP, Tor-Stream-Isolation":   "CONNECT a.example:80 HTTP/1.1\r\nTor-Stream-Isolation: dns\r\n\r\n",
+		"HTTP, X-Tor-Stream-Isolation": "CONNECT a.example:80 HTTP/1.1\r\nX-Tor-Stream-Isolation: dns\r\n\r\n",
+		"HTTP, request for a page":     "GET http://a.example/ HTTP/1.1\r\nProxy-Authorization: dns\r\n\r\n",
+	} {
+		s := &Server{Logger: slog.New(slog.DiscardHandler), Assigner: &circpool.Assigner{}}
+		_, target, isolation, err := s.receive(newAppConn(fuzzConn{in: strings.NewReader(request)}))
+		if err != nil || target != "a.example:80" {
+			t.Errorf("%s: target %q, %v", what, target, err)
+		}
+		if !strings.Contains(isolation, "dns") || isolation == dnsIsolation {
+			t.Errorf("%s: isolation token %q", what, isolation)
+		}
+	}
+}
+
 func TestDNSLogsNoName(t *testing.T) {
 	n := newFakeNetwork(acceptAll)
 	n.resolve = func(_ int, name string) []byte {

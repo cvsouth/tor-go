@@ -38,7 +38,14 @@ func main() {
 	onionAuthKey := flag.String("onion-auth-key", "", "print your public key for the onion service with this `address`, which its owner needs to let you in, and exit. If there is no key in -onion-auth-dir, one is made")
 	extendedErrors := flag.Bool("socks-extended-errors", false, "tell applications with the SOCKS5 replies 0xF4 and 0xF5 that a key for an onion service is missing or wrong")
 	showVersion := flag.Bool("version", false, "print the version and exit")
+	bridgeLines := bridgeFlags()
 	flag.Parse()
+	bridges, err := bridgeLines()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	bridgeNames = hideBridges(bridges)
 	if flag.NArg() > 0 { // Most likely a flag without its dash
 		fmt.Fprintf(os.Stderr, "unexpected argument: %s\n", flag.Arg(0))
 		flag.Usage()
@@ -80,9 +87,13 @@ func main() {
 	cache := &directory.Cache{Dir: cacheDir(logger)}
 	cb := newCircuitBuilder(logger)
 	cb.guards.Dir, cb.guards.Logger = cache.Dir, logger // before bootstrap, which may build circuits
+	if err := cb.useBridges(bridges); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 	requests := newAppRequests()
 	go func() {
-		startUp(func() error { return bootstrap(consensusFromCache(cache), cb, cache) }, hasNetwork, requests)
+		startUp(func() error { return cb.withAdvice(bootstrap(consensusFromCache(cache), cb, cache)) }, cb.hasNetwork, requests)
 		close(requests.started)
 		sayReady(ln.Addr())
 		refreshConsensus(context.Background(), cb, func() (*directory.Consensus, error) {
@@ -90,7 +101,7 @@ func main() {
 		}, func(consensus *directory.Consensus) {
 			askForMicrodescriptors(fetchMicrodescs, directoryCachesFor(cb, consensus, 1), consensus, nil, logger)
 			saveMicrodescriptors(consensus, cache, logger)
-		}, hasNetwork, requests)
+		}, cb.hasNetwork, requests)
 	}()
 	pool := circpool.NewPool(&poolBuilder{cb: cb, requests: requests}, circpool.PoolConfig{Size: 3, Logger: logger})
 	assigner := circpool.NewAssigner(pool)
@@ -204,7 +215,7 @@ func setFirstConsensus(cb *circuitBuilder, consensus *directory.Consensus) {
 func fetchConsensus(cb *circuitBuilder, cache *directory.Cache) (*directory.Consensus, error) {
 	fetch := func(server dirServer, held *directory.Consensus) (*bootstrapData, error) {
 		keyCerts, _ := cache.LoadKeyCerts() // new ones are fetched if there are none
-		return fetchDocuments(server, held, keyCerts, directory.ValidateSignatures)
+		return fetchDocuments(server, held, keyCerts, validateSignatures)
 	}
 	current := cb.currentConsensus()
 	consensus, err := fetchNewerConsensus(consensusServers(cb), fetch, verifyConsensus, current, cache, cb.logger)
@@ -365,10 +376,12 @@ func cacheBootstrapData(data *bootstrapData, cache *directory.Cache, logger *slo
 	}
 }
 
+var validateSignatures = directory.ValidateSignatures // Changed by tests
+
 // verifyConsensus checks the signatures on a consensus and parses it. It does not
 // check whether the consensus is live.
 func verifyConsensus(text string, keyCerts []directory.KeyCert) (*directory.Consensus, error) {
-	if err := directory.ValidateSignatures(text, keyCerts); err != nil {
+	if err := validateSignatures(text, keyCerts); err != nil {
 		return nil, fmt.Errorf("validate signatures: %w", err)
 	}
 	fmt.Println("  Consensus cryptographically verified (≥5 RSA signatures)")
@@ -406,7 +419,7 @@ func populateMicrodescriptors(consensus *directory.Consensus, cb *circuitBuilder
 		setFirstConsensus(cb, consensus)
 		return directoryCachesFor(cb, consensus, maxDirCaches)
 	}
-	err := fetchMissingMicrodescriptors(fetchMicrodescs, caches, directoryAuthorities(cb.logger), consensus, cb.logger)
+	err := fetchMissingMicrodescriptors(fetchMicrodescs, caches, cb.directServers(), consensus, cb.logger)
 
 	ntorCount := countNtorKeys(consensus.Relays)
 	fmt.Printf("  %d relays with ntor keys\n", ntorCount)
@@ -620,6 +633,7 @@ type circuitBuilder struct {
 	consensus   *directory.Consensus // replaced by refreshConsensus, so read it with currentConsensus
 	logger      *slog.Logger
 	guards      pathselect.Guards
+	bridges     bridges // Used instead of the guards if there are any
 	vanguards   pathselect.Vanguards
 	links       link.Links // to the guards
 	warnings    warnlimit.Limit
@@ -808,6 +822,7 @@ func (cb *circuitBuilder) build(attempts circuitAttempts, begin func() (*unfinis
 // warnAttemptFailed logs why an attempt failed. Without a network connection there can
 // be many of these, so after the first one a reason is only a warning once a minute.
 func (cb *circuitBuilder) warnAttemptFailed(err error) {
+	err = cb.withAdvice(err)
 	level := slog.LevelDebug
 	if cb.warnings.Allow(hideRelays(err.Error())) { // the same for all relays
 		level = slog.LevelWarn
@@ -985,7 +1000,7 @@ func (cb *circuitBuilder) extend(c *circuit.Circuit, relay *descriptor.RelayInfo
 // depend on the target. A service could otherwise find out which guard it is.
 func (cb *circuitBuilder) selectOnionPath(target *[20]byte) (*pathselect.FirstHop, []*directory.Relay, error) {
 	consensus := cb.currentConsensus() // One snapshot, as it may be replaced at any time
-	guard, err := cb.guards.Select(consensus, nil)
+	guard, err := cb.selectFirstHop(consensus)
 	if err != nil {
 		return nil, nil, fmt.Errorf("select guard: %w", err)
 	}
@@ -1003,7 +1018,7 @@ type lastHopChooser func(consensus *directory.Consensus, guard *directory.Relay)
 // use another guard for each last hop that is near the first one.
 func (cb *circuitBuilder) selectOrdinaryPath(chooseLastHop lastHopChooser) (*pathselect.FirstHop, []*directory.Relay, error) {
 	consensus := cb.currentConsensus() // One snapshot, as it may be replaced at any time
-	guard, err := cb.guards.Select(consensus, nil)
+	guard, err := cb.selectFirstHop(consensus)
 	if err != nil {
 		return nil, nil, fmt.Errorf("select guard: %w", err)
 	}

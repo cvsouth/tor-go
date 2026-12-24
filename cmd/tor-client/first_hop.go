@@ -36,15 +36,23 @@ func (h *firstHop) Close() error {
 	return nil
 }
 
-// createFirstHop creates a circuit to the guard, on the link that the client has to
-// it or else on a new one. It makes sure that the relay is the guard.
-func (cb *circuitBuilder) createFirstHop(guard *pathselect.FirstHop) (*firstHop, error) {
-	began := time.Now()
-	share, err := cb.links.Get(link.Relay{
+// openLink returns a share in the link that the client has to the guard or bridge, or else
+// in a new one. It makes sure that the relay is the right one.
+func (cb *circuitBuilder) openLink(guard *pathselect.FirstHop) (*link.Share, error) {
+	if b := cb.bridges[guard.Addr]; b != nil {
+		return b.openLink(&cb.links, cb.logger)
+	}
+	return cb.links.Get(link.Relay{
 		Addr:      guard.Addr.String(),
 		Identity:  guard.Identity,
 		Ed25519ID: guard.Ed25519ID,
 	}, cb.logger)
+}
+
+// createFirstHop creates a circuit to the guard or bridge.
+func (cb *circuitBuilder) createFirstHop(guard *pathselect.FirstHop) (*firstHop, error) {
+	began := time.Now()
+	share, err := cb.openLink(guard)
 	if err != nil {
 		cb.guards.Failed(guard, began)
 		return nil, fmt.Errorf("guard handshake: %w", err)
@@ -54,14 +62,24 @@ func (cb *circuitBuilder) createFirstHop(guard *pathselect.FirstHop) (*firstHop,
 	if share.Reused {
 		timeout = reusedLinkTimeout
 	}
-	c, err := circuit.CreateWithin(timeout, share.Link, relayInfoFromConsensus(guard.Relay), cb.logger)
+	c, err := cb.create(timeout, share.Link, guard)
 	if err != nil {
-		if share.CreateFailed() {
+		if share.CreateFailed() && !cb.bridges[guard.Addr].refused(guard.Relay) {
 			cb.guards.Failed(guard, began)
 		}
 		share.Release()
 		return nil, fmt.Errorf("circuit create: %w", err)
 	}
 	share.Created()
+	cb.bridges[guard.Addr].created(guard.Relay)
 	return &firstHop{Circuit: c, share: share}, nil
+}
+
+func (cb *circuitBuilder) create(timeout time.Duration, l *link.Link, guard *pathselect.FirstHop) (*circuit.Circuit, error) {
+	if !guard.HasNtorKey { // It is a bridge that the client does not have the descriptor of
+		return circuit.CreateFast(timeout, l, guard.Addr.String(), cb.logger)
+	}
+	info := relayInfoFromConsensus(guard.Relay)
+	info.Address, info.ORPort = guard.Addr.Addr().String(), guard.Addr.Port()
+	return circuit.CreateWithin(timeout, l, info, cb.logger)
 }
