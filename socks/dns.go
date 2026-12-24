@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -13,7 +14,6 @@ import (
 
 	"github.com/cvsouth/tor-go/circpool"
 	"github.com/cvsouth/tor-go/circuit"
-	"github.com/cvsouth/tor-go/onion"
 	"github.com/cvsouth/tor-go/stream"
 )
 
@@ -52,24 +52,76 @@ type lookup struct {
 
 // lookup returns what an exit has to be asked for to answer q, or why it must not be.
 func (q question) lookup() (lookup, error) {
+	if err := checkEnding(q.name); err != nil {
+		return lookup{}, err
+	}
 	switch {
 	case q.flags&flagsOpcode != 0 || q.class != classINET:
 		return lookup{}, errUnsupported
 	case q.kind == typeA || q.kind == typeAAAA:
 		name, err := checkName(q.name)
+		if err == nil && !strings.Contains(name, ".") {
+			err = errInternalHost // such as "printer"
+		}
 		return lookup{name: name}, err
+	case q.kind == typeSVCB || q.kind == typeHTTPS:
+		return lookup{}, errNoRecord
 	case q.kind != typePTR:
 		return lookup{}, errUnsupported
 	}
-	addr, ok := reverseAddr(q.name)
-	if !ok {
+	network, whole := reverseNetwork(q.name)
+	if !whole {
 		return lookup{}, errUnsupported
 	}
+	addr := network.Addr().Unmap()
 	_, err := checkAddr(addr)
 	return lookup{addr: addr}, err
 }
 
-var errUnsupported = errors.New("only A, AAAA and PTR are supported, and PTR only for addresses")
+var (
+	errUnsupported = errors.New("only A, AAAA and PTR are supported, and PTR only for addresses")
+	// Browsers ask for the HTTPS record of each site next to its address. They do well
+	// without one. But if they hear that this is not supported, they ask the next DNS server.
+	errNoRecord = errors.New("exits cannot look up HTTPS records")
+
+	errOnionInside = errors.New("something follows the name of an onion service, such as a search domain")
+)
+
+// onionInside matches the names that have the address of an onion service in them, but not at
+// the end. The system makes such names when it adds a search domain, like "fritz.box", to a
+// .onion name that it could not look up. The exit relay would learn the address. It does not
+// do that with the names that applications send to the proxy, so there they are allowed:
+// some gateways have such names.
+var onionInside = regexp.MustCompile(`(^|\.)[a-z2-7]{56}\.onion\.+[^.]`)
+
+// checkEnding returns an error if a name only has a meaning in Tor or in the user's own
+// network. That does not depend on what is asked about it, nor on what is in front of the
+// ending: neither an exit nor another DNS server must learn the name.
+func checkEnding(name string) error {
+	name = "." + strings.ToLower(strings.TrimRight(name, "."))
+	if strings.HasSuffix(name, ".onion") {
+		return errOnionLookup
+	}
+	if onionInside.MatchString(name) {
+		return errOnionInside
+	}
+	network, _ := reverseNetwork(name[1:])
+	if isInternal(network) || slices.ContainsFunc(internalNames, func(end string) bool { return strings.HasSuffix(name, end) }) {
+		return errInternalHost
+	}
+	return nil
+}
+
+// internalNames are the endings of names that are not for the Internet: RFC 6762, RFC 6761,
+// RFC 8375 and ICANN's decision on .internal.
+var internalNames = []string{".local", ".localhost", ".home.arpa", ".internal"}
+
+// isInternal reports whether all of a network is internal.
+func isInternal(network netip.Prefix) bool {
+	return slices.ContainsFunc(internalPrefixes, func(p netip.Prefix) bool {
+		return p.Bits() <= network.Bits() && p.Contains(network.Addr())
+	})
+}
 
 // checkName is checkHost for a name in DNS, where it cannot be an address.
 func checkName(name string) (string, error) {
@@ -83,8 +135,8 @@ func checkName(name string) (string, error) {
 	if _, err := netip.ParseAddr(strings.Trim(name, "[]")); err == nil {
 		return "", errBadHost
 	}
-	if onion.IsOnionAddress(name) { // must never reach an exit
-		return "", errOnionLookup
+	if err := checkEnding(name); err != nil {
+		return "", err
 	}
 	return strings.TrimRight(name, "."), nil
 }
@@ -169,9 +221,6 @@ func (d *dnsServer) handle(ctx context.Context, msg []byte, from netip.AddrPort)
 	}
 	a := asker{q, from}
 	l, err := q.lookup()
-	if err == nil && d.WaitReady != nil {
-		err = d.WaitReady() // Meanwhile, other questions wait in the socket's buffer
-	}
 	if err != nil {
 		d.refuse(a, err)
 		return
@@ -198,13 +247,15 @@ func (d *dnsServer) handle(ctx context.Context, msg []byte, from netip.AddrPort)
 
 // refuse answers a question that an exit is not asked for.
 func (d *dnsServer) refuse(a asker, err error) {
-	code := uint16(codeFailure)
+	var code uint16
 	switch {
+	case errors.Is(err, errNoRecord):
+		code = codeSuccess
 	case errors.Is(err, errUnsupported):
 		code = codeUnsupported
 	case errors.Is(err, errBadHost):
 		code = codeBadFormat
-	case errors.Is(err, errInternalHost), errors.Is(err, errOnionLookup):
+	default: // The name is internal or that of an onion service
 		// C Tor answers that it has failed. But then programs ask the next DNS server,
 		// which must not learn a .onion name (RFC 7686).
 		code = codeNoName
@@ -243,7 +294,11 @@ func (d *dnsServer) forget(l lookup) {
 
 // lookUp has an exit look something up, and answers the questions that wait for it.
 func (d *dnsServer) lookUp(ctx context.Context, l lookup, p *progress) {
-	r, err := d.ask(ctx, l)
+	var r result
+	err := d.waitReady(ctx)
+	if err == nil {
+		r, err = d.ask(ctx, l)
+	}
 
 	d.mu.Lock()
 	dropped := d.running[l] != p
@@ -264,6 +319,24 @@ func (d *dnsServer) lookUp(ctx context.Context, l lookup, p *progress) {
 	}
 	for _, a := range p.askers {
 		d.reply(a.answer(r), a.addr)
+	}
+}
+
+// waitReady waits until exits can be asked, or ctx is done.
+func (d *dnsServer) waitReady(ctx context.Context) error {
+	if d.WaitReady == nil {
+		return nil
+	}
+	ready := make(chan error, 1)
+	go func() { ready <- d.WaitReady() }() // can take longer than anybody waits for the answer
+	select {
+	case err := <-ready:
+		return err
+	case <-ctx.Done():
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("the client was not ready within %v", lookupWindow)
+		}
+		return errAppGone
 	}
 }
 
