@@ -2,12 +2,14 @@ package socks
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -52,7 +54,7 @@ func TestWebPagesGetNoAnswer(t *testing.T) {
 			_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
 			_, _ = io.WriteString(conn, request) // fails if the proxy has closed the connection by then
 			answer, err := io.ReadAll(conn)
-			if len(answer) > 0 || err != nil && !strings.Contains(err.Error(), "reset") {
+			if len(answer) > 0 || errors.Is(err, os.ErrDeadlineExceeded) { // a reset connection is fine
 				t.Errorf("answer %q, %v", answer, err)
 			}
 			n.mu.Lock()
