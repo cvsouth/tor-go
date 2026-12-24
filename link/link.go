@@ -321,7 +321,8 @@ func handshakeWithRelay(dial func(addr string) (net.Conn, error), relay Relay, l
 }
 
 func dialTCP(addr string) (net.Conn, error) {
-	return net.DialTimeout("tcp", addr, 10*time.Second)
+	d := net.Dialer{Timeout: 10 * time.Second, Control: limitUnsent}
+	return d.Dial("tcp", addr)
 }
 
 // handshake connects with dial and performs the full link handshake. Unless check is nil,

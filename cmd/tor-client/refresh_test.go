@@ -397,7 +397,9 @@ func TestCompleteConsensus(t *testing.T) {
 				}
 				cb := &circuitBuilder{consensus: original, logger: testLogger()}
 				last, attempts := time.Now(), 0
-				completeConsensus(t.Context(), cb, time.Now().Add(tc.due), func(c *directory.Consensus) {
+				requests := newAppRequests()
+				requests.refresh.set(time.Now().Add(tc.due), time.Now().Add(tc.due), false)
+				completeConsensus(t.Context(), cb, requests, func(c *directory.Consensus) {
 					if wait := time.Since(last); wait < minRefreshRetry || wait > maxRefreshRetry {
 						t.Errorf("attempt %d came after %s", attempts+1, wait)
 					}

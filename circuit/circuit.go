@@ -176,10 +176,10 @@ func CreateWithin(timeout time.Duration, l *link.Link, relayInfo *descriptor.Rel
 }
 
 // create performs a handshake to build a circuit with one hop, a relay at addr. It gives
-// the cell that begins the handshake a circuit ID and sends it. finish has to wait for
-// the reply and return the keys.
+// first, the cell that begins the handshake, a circuit ID and sends it. finish has to wait
+// for the reply and return the keys.
 func create(
-	l *link.Link, addr string, request cell.Cell,
+	l *link.Link, addr string, first cell.Cell,
 	finish func(*link.CircuitReceiver) (*ntor.KeyMaterial, error), logger *slog.Logger,
 ) (*Circuit, error) {
 	if logger == nil {
@@ -202,7 +202,7 @@ func create(
 		return nil, fmt.Errorf("failed to allocate unique circuit ID after 16 attempts")
 	}
 	logger.Debug("circuit ID allocated", "circID", fmt.Sprintf("0x%08x", circID))
-	binary.BigEndian.PutUint32(request, circID)
+	binary.BigEndian.PutUint32(first, circID)
 
 	// Register with the link's circuit dispatch table so the link read loop
 	// routes cells for this circuit to our channel.
@@ -225,10 +225,9 @@ func create(
 		}()
 	}
 
-	logger.Debug("sending CREATE", "circID", fmt.Sprintf("0x%08x", circID), "cmd", request.Command())
-	l.ExpectAnswer()
-	if err := l.Writer.WriteCell(request); err != nil {
-		abandon(false)
+	logger.Debug("sending CREATE", "circID", fmt.Sprintf("0x%08x", circID), "cmd", first.Command())
+	if err := request(l, func() error { return l.Writer.WriteCell(first) }); err != nil {
+		abandon(true) // It may still be sent
 		return nil, fmt.Errorf("send CREATE: %w", err)
 	}
 
@@ -265,13 +264,37 @@ func create(
 	}, nil
 }
 
+var errSilent = errors.New("nothing arrives from the guard")
+
+// request sends a cell that has to be answered, by calling write. While an upload is
+// waiting for a connection that has died, that would block for minutes. So this returns
+// once the link is silent, as it does for those who wait for an answer. The cell may still
+// be sent after that.
+func request(l *link.Link, write func() error) error {
+	l.ExpectAnswer()
+	done := make(chan error, 1)
+	go func() { done <- write() }()
+	select {
+	case err := <-done:
+		return err
+	case <-l.Silent():
+		return errSilent
+	}
+}
+
 // SendRelay encrypts and sends a relay cell through the circuit.
-// The encrypt and write are atomic to prevent interleaving of cipher stream state.
 func (c *Circuit) SendRelay(relayCmd uint8, streamID uint16, data []byte) error {
 	switch relayCmd {
 	case RelayBegin, RelayBeginDir, RelayResolve, RelayEstablishRendezvous, RelayIntroduce1:
-		c.Link.ExpectAnswer()
+		return request(c.Link, func() error { return c.sendRelay(relayCmd, streamID, data) })
+	default:
+		return c.sendRelay(relayCmd, streamID, data)
 	}
+}
+
+// sendRelay does the encrypting and writing. They are atomic to prevent interleaving of
+// cipher stream state.
+func (c *Circuit) sendRelay(relayCmd uint8, streamID uint16, data []byte) error {
 	c.wmu.Lock()
 	select {
 	case <-c.done:
@@ -458,7 +481,7 @@ func readCellBefore(reader CellReader, deadline time.Time) (cell.Cell, error) {
 		}
 		return nil, fmt.Errorf("circuit receiver done")
 	case <-cr.Silent:
-		return nil, fmt.Errorf("nothing arrives from the guard")
+		return nil, errSilent
 	case <-time.After(remaining):
 		return nil, errReadTimeout
 	}
@@ -574,7 +597,7 @@ func (c *Circuit) addStreamLocked(id uint16, sr *StreamReceiver) error {
 	case <-c.done:
 		return fmt.Errorf("circuit is destroyed")
 	case <-c.LinkSilent():
-		return fmt.Errorf("nothing arrives from the guard")
+		return errSilent
 	default:
 	}
 

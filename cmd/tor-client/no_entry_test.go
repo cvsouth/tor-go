@@ -83,7 +83,7 @@ func TestOnionClientKnowsOfSecondLink(t *testing.T) {
 		conn, err = net.Dial("tcp", addr)
 		return conn, err
 	}
-	onions := newOnionClient(cb, testLogger())
+	onions := newOnionClient(cb, newAppRequests(), testLogger())
 	defer onions.Close()
 	built := mustBuild(t, cb)
 	built.Circuit.StartReadLoop()

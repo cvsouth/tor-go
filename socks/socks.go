@@ -91,6 +91,11 @@ type Server struct {
 	// apart by the request's Isolation, which stays empty without an Assigner.
 	OnionDialer func(req circpool.Request) (io.ReadWriteCloser, error)
 
+	// OnionDialContext, if set, is used instead of OnionDialer. ctx is done when the
+	// application has closed its connection, and the function should return then: until it
+	// does, the connection counts as one of those that the server handles at once.
+	OnionDialContext func(ctx context.Context, req circpool.Request) (io.ReadWriteCloser, error)
+
 	// WaitReady, if set, is called for each request before the server acts on it. It can
 	// hold the request while Tor cannot be used yet. If it returns an error, the
 	// application is told that the request has timed out.
@@ -499,18 +504,28 @@ func (s *Server) readRequest(conn net.Conn) (cmd byte, target string, err error)
 func (s *Server) handleOnion(conn net.Conn, req circpool.Request) {
 	s.Logger.Debug("SOCKS5 .onion CONNECT")
 
-	dial := s.OnionDialer
-	if dial == nil && s.OnionHandler != nil {
-		dial = func(req circpool.Request) (io.ReadWriteCloser, error) { return s.OnionHandler(req.Host, req.Port) }
-	}
-	if dial == nil {
+	dial := s.OnionDialContext
+	switch {
+	case dial != nil:
+	case s.OnionDialer != nil:
+		dial = func(_ context.Context, req circpool.Request) (io.ReadWriteCloser, error) { return s.OnionDialer(req) }
+	case s.OnionHandler != nil:
+		dial = func(_ context.Context, req circpool.Request) (io.ReadWriteCloser, error) {
+			return s.OnionHandler(req.Host, req.Port)
+		}
+	default:
 		s.Logger.Error("no handler for .onion addresses")
 		sendReply(conn, replyHostUnreachable)
 		return
 	}
-	rwc, err := dial(req)
+	gone, stopWatching := watch(conn)
+	rwc, err := dial(gone, req)
+	early := stopWatching()
 	if err != nil {
-		s.Logger.Error("onion connect failed", "error", err)
+		if gone.Err() != nil {
+			err = errAppGone
+		}
+		s.logFailure("onion connect failed", err)
 		sendReply(conn, failureReply(err))
 		return
 	}
@@ -520,6 +535,9 @@ func (s *Server) handleOnion(conn net.Conn, req circpool.Request) {
 	// Clear deadline for data relay phase
 	_ = conn.SetDeadline(time.Time{})
 
+	if len(early) > 0 {
+		_, _ = rwc.Write(early) // relay finds out if this fails
+	}
 	s.logEnd(relay(conn, rwc))
 }
 
