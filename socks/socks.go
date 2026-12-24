@@ -1,9 +1,10 @@
 // Package socks implements a proxy that sends connections through Tor. It speaks SOCKS5,
-// SOCKS4 and SOCKS4a. The example is a complete program that uses one.
+// SOCKS4 and SOCKS4a, and is also an HTTP proxy. The example is a complete program that
+// uses one.
 //
-// The commands are CONNECT and RESOLVE, Tor's extension that looks up a name. There is
-// no authentication: with an Assigner, usernames and passwords, or the user IDs of SOCKS4,
-// choose which connections may share a circuit.
+// The commands of SOCKS are CONNECT and RESOLVE, Tor's extension that looks up a name.
+// There is no authentication: with an Assigner, usernames and passwords, or the user IDs
+// of SOCKS4, choose which connections may share a circuit.
 package socks
 
 import (
@@ -72,18 +73,18 @@ const maxEarlyData = 16 << 10
 // for bidirectional data relay.
 type OnionHandler func(onionAddr string, port uint16) (io.ReadWriteCloser, error)
 
-// Server is a SOCKS proxy server that routes traffic through Tor circuits.
+// Server is a SOCKS and HTTP proxy server that routes traffic through Tor circuits.
 type Server struct {
 	Addr string
 
 	// Assigner chooses the circuit for each connection. Applications can then use
-	// SOCKS usernames and passwords to have connections kept apart, and a
-	// connection that one exit does not make is tried through another.
+	// usernames and passwords to have connections kept apart, and a connection that
+	// one exit does not make is tried through another.
 	Assigner *circpool.Assigner
 
 	// GetCirc is called to get a circuit for each connection if there is no
-	// Assigner. SOCKS credentials are not supported then, and SOCKS4 user IDs have no
-	// effect.
+	// Assigner. SOCKS5 credentials are not supported then, and SOCKS4 user IDs and
+	// credentials for an HTTP proxy have no effect.
 	GetCirc func(target string) (*circuit.Circuit, error)
 
 	OnionHandler OnionHandler // Optional handler for .onion addresses
@@ -345,6 +346,9 @@ func watch(conn net.Conn) (gone context.Context, stop func() []byte) {
 // close on to the other. It closes remote; the caller closes conn. The error is what
 // reading from remote ended with, or nil at the end of the data.
 func relay(conn net.Conn, remote io.ReadWriteCloser) error {
+	if c, ok := conn.(*appConn); ok && c.fromSite != nil {
+		remote = c.fromSite(remote)
+	}
 	closeRemote := sync.OnceFunc(func() { _ = remote.Close() })
 
 	go func() {
@@ -414,7 +418,7 @@ func (s *Server) doHandshake(conn net.Conn) (isolation string, err error) {
 		return "", fmt.Errorf("read version: %w", err)
 	}
 	if buf[0] != 0x05 {
-		return "", fmt.Errorf("SOCKS version %d: %w", buf[0], wrongProtocol(buf[0]))
+		return "", fmt.Errorf("SOCKS version %d: %w", buf[0], errProtocol)
 	}
 	methods := buf[:buf[1]]
 	if len(methods) == 0 {

@@ -18,8 +18,18 @@ func TestRefusalsAreLogged(t *testing.T) {
 		name, request string
 		want          refusal // empty if there is nothing that the user could change
 	}{
-		{"HTTP proxy", "GET http://secret.example/ HTTP/1.1\r\n\r\n", errHTTP},
-		{"HTTPS over an HTTP proxy", "CONNECT secret.example:443 HTTP/1.1\r\n\r\n", errHTTP},
+		{"request to a web server", "GET /secret HTTP/1.1\r\nHost: 127.0.0.1:9050\r\n\r\n", errWebServer},
+		{"HTTP without a head", "GET http://secret.example/ HTTP/1.1\r\n", ""},
+		{"HTTP with a bad header", "GET http://secret.example/ HTTP/1.1\r\nsecret\r\n\r\n", errBadHTTP},
+		{"HTTP with a long header", "GET http://secret.example/ HTTP/1.1\r\nA: " + strings.Repeat("secret", maxHTTPHead/6) + "\r\n\r\n", errLongHTTP},
+		{"HTTP with a chunked body", "PUT http://secret.example/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", errNoLength},
+		{"HTTPS without CONNECT", "GET https://secret.example/ HTTP/1.1\r\n\r\n", errScheme},
+		{"HTTP with a header for Tor", "GET http://secret.example/ HTTP/1.1\r\nTor-Stream-Isolation: secret\r\n\r\n", errTorField},
+		{"HTTP to a private address", "GET http://192.168.0.1/ HTTP/1.1\r\n\r\n", errInternalHost},
+		{"CONNECT to a private address", "CONNECT 192.168.0.1:80 HTTP/1.1\r\n\r\n", errInternalHost},
+		{"CONNECT to a bad name", "CONNECT secret/example:443 HTTP/1.1\r\n\r\n", errBadHost},
+		{"CONNECT without a port", "CONNECT secret.example HTTP/1.1\r\n\r\n", errNoPort},
+		{"CONNECT with RPC", "CONNECT secret.example:443 HTTP/1.1\r\nTor-RPC-Target: secret\r\n\r\n", errRPC},
 		{"SOCKS4 to a private address", "\x04\x01\x00\x50\xc0\xa8\x00\x01secret\x00", errInternalHost},
 		{"SOCKS4a with a bad name", "\x04\x01\x00\x50\x00\x00\x00\x01\x00secret example\x00", errBadHost},
 		{"SOCKS4, incoming connection", "\x04\x02\x00\x50\xc0\x00\x02\x01secret\x00", errCommand},
