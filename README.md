@@ -15,6 +15,8 @@ A complete Tor client implementation written in pure Go.
 - Directory authority consensus fetching with cryptographic signature validation
 - Bandwidth-weighted relay selection (guard, middle, exit)
 - Persistent entry guards, so that few relays ever see the client's address
+- Bridges and pluggable transports such as obfs4, snowflake and webtunnel, for networks that block Tor
+- Connections to the Tor network over IPv4, or over IPv6 where there is no IPv4
 - A small, lasting set of relays next to the guard for onion services (vanguards-lite), so that a hostile service cannot easily find the guard
 - Minimal dependencies: `golang.org/x/crypto` and `filippo.io/edwards25519`
 
@@ -127,9 +129,9 @@ The keys work for everyone who can connect to the proxy, whatever their SOCKS us
 
 ### Bridges
 
-Where access to Tor is blocked, the client can connect through a bridge, which is a relay that is in no public list. A pluggable transport also disguises the connection, so that it does not look like one to Tor: obfs4 makes it look like random data. Snowflake goes through the browsers of volunteers and looks like a video call. It is slower, but there is no fixed address to block. You need two things:
+Where access to Tor is blocked, the client can connect through a bridge, which is a relay that is in no public list. A pluggable transport also disguises the connection, so that it does not look like one to Tor: obfs4 makes it look like random data, and webtunnel like a visit to an ordinary website. Snowflake goes through the browsers of volunteers and looks like a video call. It is slower, but there is no fixed address to block. You need two things:
 
-- **Bridges:** Get obfs4 bridges from [bridges.torproject.org](https://bridges.torproject.org/options/en), from [@GetBridgesBot](https://t.me/GetBridgesBot) on Telegram, or from Tor Browser (Settings → Connection). There are [other ways](https://support.torproject.org/tor-browser/circumvention/getting-bridges/) if these are blocked too. Those for snowflake are the same for everybody. They are in the file `pt_config.json`, next to the program.
+- **Bridges:** Get obfs4 or webtunnel bridges from [bridges.torproject.org](https://bridges.torproject.org/options/en) or from [@GetBridgesBot](https://t.me/GetBridgesBot) on Telegram, or obfs4 bridges from Tor Browser (Settings → Connection). Copy the lines as they are: the address in one for webtunnel is only a placeholder. There are [other ways](https://support.torproject.org/tor-browser/circumvention/getting-bridges/) if these are blocked too. Those for snowflake are the same for everybody. They are in the file `pt_config.json`, next to the program. Snowflake needs IPv4 at present, because its servers have hardly any IPv6 addresses.
 - **The program for the transport:** lyrebird can do obfs4, snowflake and webtunnel. It is part of the [Tor Expert Bundle](https://www.torproject.org/download/tor/) for Linux, macOS and Windows: the file `tor/pluggable_transports/lyrebird`, or `lyrebird.exe` on Windows. It is not `tor` in the folder above, which would connect without the bridges, so the client does not accept that. The older obfs4proxy, which Debian and Homebrew have, is enough for obfs4.
 
 Put the bridges into a file, one on each line, and say which program is for which transport:
@@ -139,7 +141,7 @@ obfs4 192.0.2.1:443 4352E58420E68F5E40BADE7FADDFCC63A84E4D2B cert=... iat-mode=0
 ```
 
 ```sh
-tor-client -bridge-file ~/.daphne/bridges.txt -transport obfs4,snowflake=/usr/bin/lyrebird
+tor-client -bridge-file ~/.daphne/bridges.txt -transport obfs4,snowflake,webtunnel=/usr/bin/lyrebird
 ```
 
 The client starts the program and connects to nothing but these bridges, from its first start on. It uses one of them, and turns to the next one only if that fails. If none works, it says so and keeps trying. Use both options at every start. Once the client has used bridges, it does not start without any, so that it never connects to Tor directly because you forgot them. When you no longer need bridges, start it once with `-no-bridges`.
