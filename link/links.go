@@ -21,8 +21,8 @@ const (
 // Relay is what a link leads to. Circuits only share a link if all of it is equal.
 type Relay struct {
 	Addr      string   // IP:port
-	Identity  [20]byte // RSA identity
-	Ed25519ID [32]byte // Ed25519 identity, which the relay has to prove
+	Identity  [20]byte // RSA identity, which the relay has to prove if Ed25519ID is zero
+	Ed25519ID [32]byte // Ed25519 identity, which the relay has to prove; zero if not known
 }
 
 // Links lets the circuits to a relay share one link, as tor-spec asks for in
@@ -43,7 +43,7 @@ type Links struct {
 
 	padding atomic.Pointer[paddingParams] // See SetParams
 
-	dial func(Relay, *slog.Logger) (*Link, error) // Set by tests; HandshakeWithPinning if nil
+	dial func(Relay, *slog.Logger) (*Link, error) // Set by tests; HandshakeWithRelay if nil
 }
 
 // sharedLink is a link and its use by circuits.
@@ -116,9 +116,9 @@ func (ls *Links) connect(s *sharedLink, logger *slog.Logger) {
 	if dial == nil {
 		dial = func(relay Relay, logger *slog.Logger) (*Link, error) {
 			if ls.Dial != nil {
-				return handshake(ls.Dial, relay.Addr, relay.Ed25519ID[:], logger)
+				return handshakeWithRelay(ls.Dial, relay, logger)
 			}
-			return HandshakeWithPinning(relay.Addr, relay.Ed25519ID[:], logger)
+			return HandshakeWithRelay(relay, logger)
 		}
 	}
 	l, err := dial(s.relay, logger)
