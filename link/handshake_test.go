@@ -18,6 +18,7 @@ type line struct {
 	delay time.Duration // in each direction
 	rate  int           // bytes per second in each direction; unlimited if 0
 	queue time.Duration // how long the line is busy with other data before it sends ours
+	relay time.Duration // how long the relay is busy with something else at first
 }
 
 // carry passes on what arrives at one end, until that is closed.
@@ -64,6 +65,7 @@ func (l line) dial(serve func(net.Conn)) func(string) (net.Conn, error) {
 		go l.carry(a, b, 0)
 		go func() {
 			defer func() { _ = relay.Close() }()
+			time.Sleep(l.relay)
 			serve(relay)
 		}()
 		return client, nil
@@ -123,12 +125,10 @@ func TestSilentRelayInHandshake(t *testing.T) {
 	}
 }
 
-// TestSlowHandshakeEnds checks that a relay cannot draw out the handshake by sending a
-// little now and then.
+// TestSlowHandshakeEnds checks that a relay cannot draw out the handshake.
 func TestSlowHandshakeEnds(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		start := time.Now()
-		_, err := handshake(line{}.dial(func(conn net.Conn) {
+	for name, dial := range map[string]func(string) (net.Conn, error){
+		"sends a little now and then": line{}.dial(func(conn net.Conn) {
 			go waitForClose(conn)
 			for _, b := range append([]byte{22, 3, 3, 16, 0}, make([]byte, 100)...) { // a long TLS record
 				time.Sleep(answerTimeout / 2)
@@ -136,12 +136,23 @@ func TestSlowHandshakeEnds(t *testing.T) {
 					return
 				}
 			}
-		}), testAddr, nil, newTestLogger())
-		if took := time.Since(start); !errors.Is(err, os.ErrDeadlineExceeded) || took != handshakeTimeout {
-			t.Errorf("the handshake ended after %v with %v, want a timeout after %v", took, err, handshakeTimeout)
-		}
-		time.Sleep(time.Minute) // for the line to end
-	})
+		}),
+		"does not read": func(string) (net.Conn, error) {
+			client, _ := net.Pipe()
+			return client, nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				_, err := handshake(dial, testAddr, nil, newTestLogger())
+				if took := time.Since(start); !errors.Is(err, os.ErrDeadlineExceeded) || took != handshakeTimeout {
+					t.Errorf("the handshake ended after %v with %v, want a timeout after %v", took, err, handshakeTimeout)
+				}
+				time.Sleep(time.Minute) // for the line to end
+			})
+		})
+	}
 }
 
 // lateConn is a connection whose first read comes after its deadline.
@@ -182,6 +193,7 @@ func TestSlowLine(t *testing.T) {
 		"64 kbit/s, uplink busy":     {rate: 64 * kbit, delay: 500 * time.Millisecond, queue: 6 * time.Second},
 		"9 kbit/s":                   {rate: 9 * kbit, delay: 500 * time.Millisecond},
 		"answers that take 9 second": {delay: 4500 * time.Millisecond},
+		"busy uplink and relay":      {delay: 500 * time.Millisecond, queue: 8 * time.Second, relay: 12 * time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
