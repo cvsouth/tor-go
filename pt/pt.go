@@ -27,6 +27,9 @@ const (
 	readyTimeout = 10 * time.Second
 	// stopTimeout is how long a program that was told to end may take for it.
 	stopTimeout = time.Second
+	// killDelay is how long the program may take for all steps of that before it is killed. When
+	// it has ended, a child of it can hold its output open, which is read for as long.
+	killDelay = 2 * stopTimeout
 	// maxRestartDelay limits the wait before a program that has ended is started again. C
 	// Tor waits a second each time. Here the wait grows, for a program that cannot work.
 	maxRestartDelay = time.Minute
@@ -70,6 +73,9 @@ type Program struct {
 // writes can name addresses that only it knows, so all of that goes through hide before it is
 // logged or part of an error.
 func Start(path string, transports []string, stateDir string, hide func(string) string, logger *slog.Logger) *Program {
+	if abs, err := filepath.Abs(stateDir); err == nil {
+		stateDir = abs // as pt-spec wants it
+	}
 	p := &Program{
 		path: path, name: filepath.Base(path), transports: transports, stateDir: stateDir, hide: hide, logger: logger,
 		ended: make(chan struct{}), methods: make(map[string]netip.AddrPort), changed: make(chan struct{}),
@@ -125,11 +131,7 @@ func (p *Program) run() error {
 	cmd := exec.CommandContext(ctx, p.path)
 	cmd.Env = p.environment(os.Environ())
 	cmd.SysProcAttr = processAttributes()
-	cmd.Stdout = &lineWriter{line: func(line string) {
-		if err := p.handleLine(line); err != nil {
-			cancel(err)
-		}
-	}}
+	cmd.Stdout = &lineWriter{line: p.follow(cancel)}
 	cmd.Stderr = &lineWriter{line: p.logLine}
 	defer time.AfterFunc(startTimeout, func() {
 		if err := p.checkReady(); err != nil {
@@ -142,7 +144,7 @@ func (p *Program) run() error {
 	}
 	// The steps of pt-spec to end a program: close its input, SIGTERM, and SIGKILL. The
 	// last one is up to cmd.Wait. Windows only has the first one and the last one.
-	cmd.WaitDelay = 2 * stopTimeout
+	cmd.WaitDelay = killDelay
 	cmd.Cancel = func() error {
 		if errors.Is(context.Cause(ctx), errWrongProgram) {
 			return cmd.Process.Kill() // It may be about to connect to something
@@ -217,7 +219,7 @@ func (p *Program) proxyFor(transport string) (netip.AddrPort, <-chan struct{}, e
 		addr, ready, changed := p.methods[transport], p.ready, p.changed
 		p.mu.Unlock()
 		switch {
-		case addr.IsValid():
+		case ready && addr.IsValid():
 			return addr, changed, nil
 		case ready:
 			return netip.AddrPort{}, nil, fmt.Errorf("%s does not offer the transport", p.name)

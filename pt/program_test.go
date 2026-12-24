@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -41,6 +42,9 @@ func transportProgram(mode string) {
 	switch mode {
 	case "ends at once":
 		os.Exit(3)
+	case "child":
+		time.Sleep(2 * killDelay)
+		return
 	case "is Tor":
 		fmt.Println("Dec 24 04:26:54.700 [notice] Tor 0.4.9.18 running on Linux with Libevent 2.1.12-stable.")
 		signal.Ignore(syscall.SIGTERM) // It does not look at its input either
@@ -94,13 +98,17 @@ func describeTransports(mode string) {
 	case "SOCKS4":
 		fmt.Println("CMETHOD fake socks4 " + addr)
 	case "address of another computer":
-		fmt.Println("CMETHOD fake socks5 192.0.2.1:9001")
+		fmt.Println("CMETHOD secret socks5 192.0.2.1:9001")
+	case "error after a transport":
+		fmt.Println("CMETHOD fake socks5 " + addr)
+		fmt.Println("CMETHOD other secret " + addr)
 	case "incomplete line":
 		fmt.Println("CMETHOD fake socks5")
 	default:
 		fmt.Println(`STATUS TYPE=version IMPLEMENTATION="fake" VERSION="1"`)
 		fmt.Println("SOMETHING-NEW x")
-		fmt.Println(`LOG SEVERITY=notice MESSAGE="wants \"` + os.Getenv("TOR_PT_CLIENT_TRANSPORTS") + `\" in\n` + os.Getenv("TOR_PT_STATE_LOCATION") + `"`)
+		wants := fmt.Sprintf("wants %q in\n%s", os.Getenv("TOR_PT_CLIENT_TRANSPORTS"), os.Getenv("TOR_PT_STATE_LOCATION"))
+		fmt.Printf("LOG SEVERITY=notice MESSAGE=%q\n", wants)
 		fmt.Println("LOG SEVERITY=warning MESSAGE=unquoted")
 		fmt.Println(`LOG SEVERITY=warning MESSAGE="refused by secret"`)
 		fmt.Println("CMETHOD fake socks5 " + addr)
@@ -160,7 +168,16 @@ func serveSOCKS(conn net.Conn, mode string) {
 	default:
 		_, _ = conn.Write([]byte("\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50" + greeting))
 	}
-	if mode == "dies" {
+	if mode == "dies before its child" {
+		path, _ := os.Executable()
+		child := exec.Command(path)
+		child.Env = append(os.Environ(), modeVariable+"=child")
+		child.Stdout = os.Stdout
+		if err := child.Start(); err != nil {
+			panic(err)
+		}
+	}
+	if strings.HasPrefix(mode, "dies") {
 		time.Sleep(10 * time.Millisecond)
 		os.Exit(1)
 	}

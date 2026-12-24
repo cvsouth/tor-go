@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"time"
 )
@@ -15,9 +16,10 @@ import (
 const connectTimeout = 20 * time.Second
 
 // noticeTimeout is how long it can take until it is known that the program has ended.
-const noticeTimeout = time.Second
+const noticeTimeout = killDelay + time.Second
 
-// errNoAnswer means that the program did not say whether it can connect to the bridge.
+// errNoAnswer means that the program did not say whether it can connect to the bridge,
+// because it does not take connections, or has ended this one.
 var errNoAnswer = errors.New("no answer from the program")
 
 // maxField is the length limit of the username and of the password in SOCKS5.
@@ -118,8 +120,8 @@ func ask(conn net.Conn, msg []byte, version byte) (byte, error) {
 		return 0, fmt.Errorf("%w: %w", errNoAnswer, err)
 	}
 	var answer [2]byte
-	if _, err := io.ReadFull(conn, answer[:]); err != nil {
-		return 0, fmt.Errorf("%w: %w", errNoAnswer, err)
+	if err := read(conn, answer[:]); err != nil {
+		return 0, err
 	}
 	if answer[0] != version {
 		return 0, errors.New("the answer of the program is not SOCKS5")
@@ -127,11 +129,22 @@ func ask(conn net.Conn, msg []byte, version byte) (byte, error) {
 	return answer[1], nil
 }
 
+// read reads a part of an answer, which fills b.
+func read(conn net.Conn, b []byte) error {
+	_, err := io.ReadFull(conn, b)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return fmt.Errorf("no answer from the program in %v", connectTimeout) // but it still runs
+	} else if err != nil {
+		return fmt.Errorf("%w: %w", errNoAnswer, err)
+	}
+	return nil
+}
+
 // skipAddress reads the rest of the answer to a request, and nothing after it: a zero, the
 // kind of an address, the address, and a port. They say nothing of interest.
 func skipAddress(conn net.Conn) error {
 	var kind [2]byte
-	if _, err := io.ReadFull(conn, kind[:]); err != nil {
+	if err := read(conn, kind[:]); err != nil {
 		return err
 	}
 	size := 0
@@ -140,7 +153,7 @@ func skipAddress(conn net.Conn) error {
 		size = 4
 	case 3:
 		var length [1]byte
-		if _, err := io.ReadFull(conn, length[:]); err != nil {
+		if err := read(conn, length[:]); err != nil {
 			return err
 		}
 		size = int(length[0])
@@ -149,8 +162,7 @@ func skipAddress(conn net.Conn) error {
 	default:
 		return errors.New("the answer of the program is not SOCKS5")
 	}
-	_, err := io.CopyN(io.Discard, conn, int64(size)+2)
-	return err
+	return read(conn, make([]byte, size+2))
 }
 
 // replyText returns the meaning of a status in the answer to a request (RFC 1928).

@@ -2,6 +2,7 @@ package pt
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -51,7 +53,7 @@ func startTest(t *testing.T, mode string) (*Program, *logBuffer) {
 		t.Fatal(err)
 	}
 	logs := &logBuffer{}
-	p := Start(path, []string{"fake", "other"}, "/state dir", hideTest, slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	p := Start(path, []string{"fake", "other"}, "state dir", hideTest, slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(p.Close)
 	return p, logs
 }
@@ -112,8 +114,12 @@ func TestDial(t *testing.T) {
 	if _, err := p.Dial(new(net.Dialer), "fake", bridgeAddr, ""); err == nil {
 		t.Error("connected through a program that has ended")
 	}
+	stateDir, err := filepath.Abs("state dir")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{
-		`level=INFO msg="pluggable transport program: wants \"fake,other\" in\n/state dir"`,
+		fmt.Sprintf("level=INFO msg=%q", "pluggable transport program: wants \"fake,other\" in\n"+stateDir),
 		`level=WARN msg="pluggable transport program: unquoted"`,
 		`level=WARN msg="pluggable transport program cannot offer a transport"`,
 		`"SOMETHING-NEW x"`, "TYPE=version", "text on standard error, [hidden]", "it is broken, [hidden]", "refused by [hidden]",
@@ -153,24 +159,35 @@ func TestDialAnswers(t *testing.T) {
 }
 
 // TestProgramsThatFail starts programs that cannot be used. They are started again, and
-// connections fail.
+// connections wait for one that works.
 func TestProgramsThatFail(t *testing.T) {
 	for mode, want := range map[string]string{
 		"ends at once":                "exit status 3",
 		"another version":             "does not speak version 1",
 		"no version":                  "VERSION-ERROR no-version",
 		"error in environment":        "ENV-ERROR no state directory, [hidden]",
-		"SOCKS4":                      "socks4",
-		"address of another computer": "not on this computer",
+		"SOCKS4":                      "it wants socks4 for fake",
+		"address of another computer": "the address for [hidden] is not on this computer",
+		"error after a transport":     "it wants [hidden] for other",
 		"incomplete line":             "incomplete CMETHOD",
 	} {
 		t.Run(mode, func(t *testing.T) {
-			_, logs := startTest(t, mode)
+			p, logs := startTest(t, mode)
+			waited := make(chan error, 1)
+			go func() {
+				_, _, err := p.proxyFor("fake")
+				waited <- err
+			}()
 			waitForRestarts(t, logs, 2)
 			for _, want := range []string{want, "in=10ms", "in=20ms"} {
 				if !strings.Contains(logs.String(), want) {
 					t.Errorf("the log does not have %q:\n%s", want, logs)
 				}
+			}
+			select {
+			case err := <-waited:
+				t.Errorf("a connection did not wait for a program that works (%v)", err)
+			default:
 			}
 		})
 	}
@@ -180,6 +197,37 @@ func TestProgramsThatFail(t *testing.T) {
 	p.Close()
 	if took := time.Since(began); took > 10*time.Second {
 		t.Errorf("a program that does not exist was given up after %v", took)
+	}
+}
+
+// TestNothingAfterError checks that a program is not used any more after an error, whatever it
+// writes until it has ended.
+func TestNothingAfterError(t *testing.T) {
+	p := &Program{ctx: t.Context(), hide: hideTest, logger: slog.New(slog.DiscardHandler), methods: make(map[string]netip.AddrPort), changed: make(chan struct{})}
+	for range 2 {
+		var errs []error
+		handle := p.follow(func(err error) { errs = append(errs, err) })
+		offer := func() {
+			handle("CMETHOD fake socks5 127.0.0.1:1")
+			handle("CMETHODS DONE")
+		}
+		handle("VERSION 1")
+		offer()
+		if addr, _, err := p.proxyFor("fake"); err != nil || addr.Port() != 1 || errs != nil {
+			t.Fatalf("a program that works: %v, %v, %v", addr, err, errs)
+		}
+		_, changed, _ := p.proxyFor("fake")
+		handle("PROXY-ERROR something")
+		handle("VERSION 2")
+		offer()
+		select {
+		case <-changed:
+		default:
+			t.Error("connections do not get to know of the error")
+		}
+		if len(errs) != 1 || p.ready || len(p.methods) != 0 {
+			t.Errorf("after an error: errors %v, ready: %v, methods %v", errs, p.ready, p.methods)
+		}
 	}
 }
 
@@ -274,11 +322,30 @@ func TestRestart(t *testing.T) {
 	}
 }
 
+// TestDeathBeforeChild connects when the program has died, but a child of it holds its output
+// open.
+func TestDeathBeforeChild(t *testing.T) {
+	p, _ := startTest(t, "dies before its child")
+	for range 2 {
+		conn, err := p.Dial(new(net.Dialer), "fake", bridgeAddr, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, conn) // until the program dies
+		_ = conn.Close()
+	}
+}
+
 // TestDeathIsNoticedLater connects when the program has died, but this is not known yet. The
-// old address refuses connections then, or takes one and closes it.
+// old address refuses connections then, or takes one and closes it, at the latest within the
+// answer.
 func TestDeathIsNoticedLater(t *testing.T) {
-	for name, accepts := range map[string]bool{"refuses": false, "closes": true} {
+	for name, answer := range map[string]string{
+		"refuses": "", "closes": "", "in the answer": "\x05\x00\x05\x00", "in a name": "\x05\x00\x05\x00\x00\x03",
+		"in an address": "\x05\x00\x05\x00\x00\x01\x7f",
+	} {
 		t.Run(name, func(t *testing.T) {
+			accepts := name != "refuses"
 			p, _ := startTest(t, "works")
 			works, _, err := p.proxyFor("fake")
 			if err != nil {
@@ -294,6 +361,9 @@ func TestDeathIsNoticedLater(t *testing.T) {
 				go func() {
 					defer close(tried)
 					if conn, err := ln.Accept(); err == nil {
+						if _, err := conn.Write([]byte(answer)); answer != "" && err == nil {
+							_, _ = io.CopyN(io.Discard, conn, 3+10) // all that the client sends, or it could not read the answer
+						}
 						_ = conn.Close()
 					}
 				}()
@@ -329,7 +399,7 @@ func TestConnectTimeout(t *testing.T) {
 		conn, program := net.Pipe()
 		go serveSOCKS(program, "never connects")
 		began := time.Now()
-		if err := connect(conn, bridgeAddr, "x"); err == nil || time.Since(began) != connectTimeout {
+		if err := connect(conn, bridgeAddr, "x"); err == nil || errors.Is(err, errNoAnswer) || time.Since(began) != connectTimeout {
 			t.Errorf("error after %v: %v", time.Since(began), err)
 		}
 		_ = conn.Close()
@@ -348,7 +418,8 @@ func TestConnectTimeout(t *testing.T) {
 
 func TestProgramThatIsNeverReady(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := &Program{ctx: t.Context(), changed: make(chan struct{})}
+		methods := map[string]netip.AddrPort{"fake": netip.MustParseAddrPort("127.0.0.1:1")}
+		p := &Program{ctx: t.Context(), methods: methods, changed: make(chan struct{})}
 		if _, err := p.Dial(new(net.Dialer), "fake", bridgeAddr, ""); err == nil || !strings.Contains(err.Error(), "has not started") {
 			t.Errorf("error is %v", err)
 		}

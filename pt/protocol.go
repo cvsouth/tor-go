@@ -10,6 +10,23 @@ import (
 	"strings"
 )
 
+// follow returns a function that handles the lines of a new run of the program, until there is
+// an error in one. fail gets the error and ends the program, which takes some time. Meanwhile,
+// it is not used any more, whatever it writes.
+func (p *Program) follow(fail func(error)) func(line string) {
+	failed := false
+	return func(line string) {
+		if failed {
+			return
+		}
+		if err := p.handleLine(line); err != nil {
+			failed = true
+			p.setReady(false)
+			fail(err)
+		}
+	}
+}
+
 // handleLine handles a line that the program has written to its standard output. After an
 // error, the program is of no use.
 func (p *Program) handleLine(line string) error {
@@ -49,12 +66,12 @@ func (p *Program) addMethod(args []string) error {
 		return errors.New("it wrote an incomplete CMETHOD line")
 	}
 	if args[1] != "socks5" {
-		return fmt.Errorf("it wants %s for %s, which is not supported", args[1], args[0])
+		return fmt.Errorf("it wants %s for %s, which is not supported", p.hide(args[1]), p.hide(args[0]))
 	}
 	addr, err := netip.ParseAddrPort(args[2])
 	if err != nil || !addr.Addr().IsLoopback() {
 		// The client promises to connect to nothing but bridges.
-		return fmt.Errorf("the address for %s is not on this computer", args[0])
+		return fmt.Errorf("the address for %s is not on this computer", p.hide(args[0]))
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
