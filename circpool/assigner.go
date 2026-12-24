@@ -193,6 +193,7 @@ type Assigner struct {
 	retired  map[*assignment]struct{} // circuits that do not, but still have streams
 	mapping  map[key][]*assignment    // which of circuits the streams of a key go on
 	waiting  map[key]fetch            // keys with a pool.getBefore in progress
+	replaced map[string]time.Time     // when mayReplace allowed it, by isolation, until sweep forgets it
 	changed  chan struct{}            // closed and replaced when any of these changes
 
 	// Circuits that are added because no exit at hand takes a stream have a budget.
@@ -200,13 +201,10 @@ type Assigner struct {
 	// client build circuits all the time.
 	newPorts budget
 	// otherExits is for streams to a port that exits at hand do allow, but whose
-	// destination they refused or could not find, and for replacing circuits whose
-	// exits resolve no names. An application can ask for such destinations without
-	// end, which must not keep others from getting a circuit for their port.
+	// destination they refused or could not find. An application can ask for such
+	// destinations without end, which must not keep others from getting a circuit for
+	// their port.
 	otherExits budget
-	// silentExits is for replacing circuits whose exits do not answer. All that is asked
-	// for may be dead, which must not use up the others.
-	silentExits budget
 }
 
 // budget limits how often something is done.
@@ -254,6 +252,7 @@ func newAssigner(pool *Pool, grace, sweepEvery time.Duration) *Assigner {
 		retired:  make(map[*assignment]struct{}),
 		mapping:  make(map[key][]*assignment),
 		waiting:  make(map[key]fetch),
+		replaced: make(map[string]time.Time),
 		changed:  make(chan struct{}),
 	}
 	// Circuits in use are of no help to a stream with new credentials. Other streams
@@ -344,7 +343,7 @@ func (a *Assigner) Refused(req Request, circ *circuit.Circuit) {
 // Unresolved reports that the exit of circ could not resolve the name of req's
 // host. If resolvable is set, another exit could, and streams to that host and port
 // are given another circuit from then on. Otherwise the name may not exist. After
-// too many different names, circ gets no new streams at all.
+// too many different names, circ gets no new streams at all, if mayReplace allows it.
 func (a *Assigner) Unresolved(req Request, circ *circuit.Circuit, resolvable bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -359,17 +358,25 @@ func (a *Assigner) Unresolved(req Request, circ *circuit.Circuit, resolvable boo
 	if len(u.unresolved) < maxUnresolved {
 		return
 	}
-	proven := 0
-	for _, resolvable := range u.unresolved {
-		if resolvable {
-			proven++
-		}
-	}
-	// Without proof there is a limit, or an application that looks up names that do
-	// not exist would have the client build circuits all the time.
-	if proven >= maxUnresolved || a.otherExits.take() {
+	if a.mayReplace(req) {
 		a.retire(u)
 	}
+}
+
+// mayReplace reports whether a circuit may be given up because of what its exit has not
+// done for streams with req's isolation, and notes that.
+//
+// Whoever runs a server or a DNS zone decides which exits it answers. So a web page could
+// have one circuit after the other given up until there is one with the exit that it wants,
+// which then gets the streams of all others with this isolation. That is why it is only done
+// once in the time after which a circuit is replaced anyway. An exit that is really broken
+// rarely comes right after another one, and streams to what it has failed for go elsewhere.
+func (a *Assigner) mayReplace(req Request) bool {
+	if _, ok := a.replaced[req.Isolation]; ok {
+		return false
+	}
+	a.replaced[req.Isolation] = time.Now()
+	return true
 }
 
 // Opened reports that a stream was opened on circ. So its exit can resolve names,
@@ -388,7 +395,8 @@ func (a *Assigner) Opened(circ *circuit.Circuit) {
 // given time, when its caller stopped waiting. That can be the fault of the host or, if the
 // caller waited only briefly, of nobody. Once the host has been without an answer for 10
 // seconds, streams to it are given another circuit; others are not affected. After several
-// different hosts without any answer in between, circ gets no new streams at all.
+// different hosts without any answer in between, circ gets no new streams at all, if
+// mayReplace allows it.
 func (a *Assigner) Unanswered(req Request, circ *circuit.Circuit, begun time.Time) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -416,15 +424,14 @@ func (a *Assigner) Unanswered(req Request, circ *circuit.Circuit, begun time.Tim
 			delete(other.unanswered, req.Host)
 		}
 	}
-	// There is a limit, because all of the hosts may be dead.
-	if u.silent() && a.silentExits.take() {
+	if u.silent() && a.mayReplace(req) { // All of the hosts may be dead
 		a.retire(u)
 	}
 }
 
 // Answered reports that the exit of circ has answered a stream for req. If the stream was
 // opened, exits that did not answer for the same host, nor for any other since, are to
-// blame for that. Their circuits get no new streams.
+// blame for that. Their circuits get no new streams, if mayReplace allows it.
 func (a *Assigner) Answered(req Request, circ *circuit.Circuit, opened bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -438,7 +445,7 @@ func (a *Assigner) Answered(req Request, circ *circuit.Circuit, opened bool) {
 		return
 	}
 	for _, other := range slices.Clone(a.mapping[req.key()]) {
-		if s := other.unanswered[req.Host]; s.moved && s.since.After(other.answered) {
+		if s := other.unanswered[req.Host]; s.moved && s.since.After(other.answered) && a.mayReplace(req) {
 			a.retire(other)
 		}
 	}
@@ -739,7 +746,14 @@ func (a *Assigner) leastUsed(req Request) *assignment {
 		if u.onion != isOnion(req.Host) {
 			continue
 		}
-		if best == nil || usage[u] < usage[best] {
+		better := best == nil || usage[u] < usage[best]
+		if best != nil && u.extra != best.extra {
+			// Those that were added for some destination are the last choice. Otherwise a web
+			// page could have them added, for ports that hardly any exit but its own allows,
+			// and get the streams of others there.
+			better = best.extra
+		}
+		if better {
 			best = u
 		}
 	}
@@ -851,6 +865,7 @@ func (a *Assigner) sweep() {
 		}
 	}
 	a.trim(a.pool.config.MaxExtra)
+	maps.DeleteFunc(a.replaced, func(_ string, when time.Time) bool { return time.Since(when) >= a.pool.config.MaxAge })
 }
 
 // isOnion reports whether origin is a .onion address, with or without the

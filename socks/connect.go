@@ -250,19 +250,22 @@ func (s *Server) unresolved(req circpool.Request, circuits []*circuit.Circuit, r
 	if s.Assigner == nil {
 		return
 	}
-	if req.Isolation == dnsIsolation && !resolvable {
-		// The assigner may replace such circuits, but only so many. Programs look up so
-		// many names that do not work that nothing would be left for connections.
-		return
+	if req.Isolation == dnsIsolation {
+		if !resolvable {
+			return // Programs look up many names that do not work anywhere
+		}
+		resolvable = false // so that the name is not refused, see there
 	}
 	for _, circ := range circuits {
 		s.Assigner.Unresolved(req, circ, resolvable)
 	}
 }
 
-// refused tells the assigner that the exit of circ is no good for the destination.
+// refused tells the assigner that the exit of circ is no good for the destination. For names
+// to look up, it does not: they are tried on the same three circuits again. Otherwise a web
+// page could have more and more added, with names that every exit fails to find at first.
 func (s *Server) refused(req circpool.Request, circ *circuit.Circuit) {
-	if s.Assigner != nil {
+	if s.Assigner != nil && req.Isolation != dnsIsolation {
 		s.Assigner.Refused(req, circ)
 	}
 }
