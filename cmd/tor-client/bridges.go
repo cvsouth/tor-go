@@ -77,6 +77,9 @@ func bridgeFlags() func() ([]bridge.Line, error) {
 		return nil
 	})
 	return func() (lines []bridge.Line, err error) {
+		if err := swallowedFlag(); err != nil {
+			return nil, err
+		}
 		if len(sources) > 0 && flag.NArg() > 0 {
 			return nil, errors.New("unexpected argument. Has the bridge line quotes around it?")
 		}
@@ -89,6 +92,18 @@ func bridgeFlags() func() ([]bridge.Line, error) {
 		}
 		return lines, nil
 	}
+}
+
+// swallowedFlag returns an error if a flag has the next one as its value because its own is
+// missing. In -debug-log -bridge-file=x, package flag takes the second for the name of the log.
+// The client would then connect without the bridges, and nobody would notice.
+func swallowedFlag() (err error) {
+	flag.Visit(func(f *flag.Flag) {
+		if strings.HasPrefix(f.Value.String(), "-") { // It can be a bridge line, so the error does not have it
+			err = fmt.Errorf("the value of -%s is missing: what follows begins with a dash, like an option. If it is the name of a file, put ./ before it", f.Name)
+		}
+	})
+	return err
 }
 
 func readBridges(name string) ([]bridge.Line, error) {
