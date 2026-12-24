@@ -483,15 +483,12 @@ func (s *Server) readRequest(conn net.Conn) (cmd byte, target string, err error)
 		sendReply(conn, replyBadCommand)
 		return 0, "", fmt.Errorf("command %d: %w", cmd, errCommand)
 	}
-	host, err = checkHost(host)
+	host, err = s.checkTarget(cmd, host, hdr[3] == addrName)
 	if err != nil {
 		sendReply(conn, replyFailure) // as C Tor answers
 		return 0, "", err
 	}
 
-	if hdr[3] != addrName && cmd == cmdConnect {
-		s.warnAboutAddress(netip.MustParseAddr(strings.Trim(host, "[]")))
-	}
 	return cmd, fmt.Sprintf("%s:%d", host, port), nil
 }
 

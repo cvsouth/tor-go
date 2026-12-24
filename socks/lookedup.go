@@ -2,6 +2,7 @@ package socks
 
 import (
 	"net/netip"
+	"strings"
 	"sync"
 )
 
@@ -31,13 +32,20 @@ func (l *lookedUp) has(addr netip.Addr) bool {
 	return ok
 }
 
-// warnAboutAddress is called when an application wants to connect to an address, not to a
-// name. Then it often has asked a DNS server for the address, without Tor. C Tor warns of
-// that too. Applications such as torsocks look names up through Tor first, which is fine.
-func (s *Server) warnAboutAddress(addr netip.Addr) {
+// checkTarget is checkHost for a SOCKS request, which can have a name in it or an address.
+//
+// If an application wants to connect to an address, it often has asked a DNS server for
+// it, without Tor. The user should know, so there is a warning, as in C Tor. Applications
+// such as torsocks look names up through Tor first, which is fine.
+func (s *Server) checkTarget(cmd byte, host string, isName bool) (string, error) {
+	host, err := checkHost(host)
+	if err != nil || isName || cmd != cmdConnect {
+		return host, err
+	}
 	const reason = "an application gives an IP address, not a name: if it has looked up the name itself, " +
 		"your DNS server knows it. Set it to send names to the proxy, with SOCKS5 or SOCKS4a"
-	if !s.lookedUp.has(addr.Unmap()) && s.refusals.Allow(reason) {
+	if addr := netip.MustParseAddr(strings.Trim(host, "[]")); !s.lookedUp.has(addr) && s.refusals.Allow(reason) {
 		s.Logger.Warn(reason)
 	}
+	return host, nil
 }

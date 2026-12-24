@@ -5,12 +5,14 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync"
 )
 
 // appConn is the connection of an application, which can speak one of several
 // protocols. Everything after the request and its answer is the same for all of them.
 type appConn struct {
 	net.Conn
+	mu sync.Mutex // guards in: like any connection, this one can be read from by two goroutines
 	in *bufio.Reader
 	// encode returns the answer to a request, given the reply that it would have in
 	// SOCKS5 and, for a lookup, the address.
@@ -21,7 +23,11 @@ func newAppConn(conn net.Conn) *appConn {
 	return &appConn{Conn: conn, in: bufio.NewReader(conn), encode: encodeSOCKS5}
 }
 
-func (c *appConn) Read(p []byte) (int, error) { return c.in.Read(p) }
+func (c *appConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.in.Read(p)
+}
 
 func (c *appConn) CloseWrite() error {
 	if conn, ok := c.Conn.(interface{ CloseWrite() error }); ok {

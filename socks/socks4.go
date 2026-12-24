@@ -40,9 +40,8 @@ func (s *Server) parseSOCKS4(in *bufio.Reader) (cmd byte, target, isolation stri
 		return 0, "", "", fmt.Errorf("read user ID: %w", err)
 	}
 	// 0.0.0.x is no address that anybody can connect to. It announces a name.
-	addr := netip.AddrFrom4([4]byte(hdr[4:]))
 	hasName := hdr[4] == 0 && hdr[5] == 0 && hdr[6] == 0 && hdr[7] != 0
-	host := addr.String()
+	host := netip.AddrFrom4([4]byte(hdr[4:])).String()
 	if hasName {
 		if host, err = readTerminated(in); err != nil {
 			return 0, "", "", fmt.Errorf("read name: %w", err)
@@ -52,11 +51,8 @@ func (s *Server) parseSOCKS4(in *bufio.Reader) (cmd byte, target, isolation stri
 	if cmd = hdr[1]; cmd != cmdConnect && cmd != cmdResolve {
 		return 0, "", "", fmt.Errorf("command %d: %w", cmd, errCommand)
 	}
-	if host, err = checkHost(host); err != nil {
+	if host, err = s.checkTarget(cmd, host, hasName); err != nil {
 		return 0, "", "", err
-	}
-	if !hasName && cmd == cmdConnect {
-		s.warnAboutAddress(addr)
 	}
 	if s.Assigner != nil && userID != "" {
 		isolation = fmt.Sprintf("socks4 %q", userID)
