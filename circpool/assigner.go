@@ -201,9 +201,12 @@ type Assigner struct {
 	newPorts budget
 	// otherExits is for streams to a port that exits at hand do allow, but whose
 	// destination they refused or could not find, and for replacing circuits whose
-	// exits resolve no names or do not answer. An application can ask for such destinations without
+	// exits resolve no names. An application can ask for such destinations without
 	// end, which must not keep others from getting a circuit for their port.
 	otherExits budget
+	// silentExits is for replacing circuits whose exits do not answer. All that is asked
+	// for may be dead, which must not use up the others.
+	silentExits budget
 }
 
 // budget limits how often something is done.
@@ -414,7 +417,7 @@ func (a *Assigner) Unanswered(req Request, circ *circuit.Circuit, begun time.Tim
 		}
 	}
 	// There is a limit, because all of the hosts may be dead.
-	if u.silent() && a.otherExits.take() {
+	if u.silent() && a.silentExits.take() {
 		a.retire(u)
 	}
 }

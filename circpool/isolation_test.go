@@ -605,7 +605,8 @@ func TestCanceledStreamsDoNotMoveHost(t *testing.T) {
 }
 
 // TestDeadHostsDoNotReplaceCircuitsForEver checks that there is an end to it if all hosts
-// are dead, and that a single one always gets a circuit without costing many.
+// are dead, that a single one always gets a circuit without costing many, and that others
+// can still go to another exit.
 func TestDeadHostsDoNotReplaceCircuitsForEver(t *testing.T) {
 	for _, tt := range []struct {
 		hosts, limit int
@@ -623,6 +624,9 @@ func TestDeadHostsDoNotReplaceCircuitsForEver(t *testing.T) {
 			if n := builder.builtCount(); n > tt.limit {
 				t.Errorf("%d dead hosts, isolation %q: built %d circuits, want at most %d", tt.hosts, isolation, n, tt.limit)
 			}
+			refused := Request{Host: "a.com"}
+			a.Refused(refused, assign(t, a, refused))
+			assign(t, a, refused)
 		}
 	}
 }
