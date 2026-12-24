@@ -228,7 +228,7 @@ func (n *bridgeNet) client(dir string, lines ...bridge.Line) *bridgeClient {
 	c := &bridgeClient{circuitBuilder: newCircuitBuilder(testLogger()), t: n.t, cache: &directory.Cache{Dir: n.t.TempDir()}}
 	c.guards.Dir, c.guards.Logger = dir, c.logger
 	n.t.Cleanup(outgoing.Replace(nil))
-	if err := c.useBridges(lines); err != nil {
+	if err := c.useBridges(lines, false); err != nil {
 		n.t.Fatal(err)
 	}
 	outgoing.Replace(func(d *net.Dialer, addr string) (net.Conn, error) {
@@ -893,6 +893,11 @@ func TestBridgeFlags(t *testing.T) {
 		{[]string{"-debug-log", "-bridge=192.0.2.77:443 " + fingerprint}, []string{"value of -debug-log is missing"}, false},
 		{[]string{"-debug-log", "-bridge-file=" + file("192.0.2.77:443\n")}, []string{"value of -debug-log is missing"}, false},
 		{[]string{"-debug-log", "--", "-bridge=192.0.2.77:443"}, []string{"value of -debug-log is missing"}, false},
+		{[]string{"-debug-log", "-bridge=192.0.2.77:443", "-debug-log", "log"}, []string{"option for bridges was not understood"}, false},
+		{[]string{"-debug-log", "\u2013bridge=192.0.2.77:443"}, []string{"option for bridges was not understood"}, false},
+		{[]string{"-debug-log", "\u2014Bridge-file=77", "-bridge", "192.0.2.77:443"}, []string{"option for bridges was not understood"}, false},
+		{[]string{"\u2212bridge=192.0.2.77:443"}, []string{"option for bridges was not understood"}, false},
+		{[]string{"-debug-log", "bridge.log"}, nil, true},
 	} {
 		var usage bytes.Buffer
 		flag.CommandLine = flag.NewFlagSet("tor-client", flag.ContinueOnError)
@@ -902,7 +907,7 @@ func TestBridgeFlags(t *testing.T) {
 		if err := flag.CommandLine.Parse(tc.args); err != nil {
 			t.Errorf("%q: %v", tc.args, err)
 		}
-		lines, err := read()
+		lines, err := read(tc.args)
 		if !tc.ok {
 			if err == nil {
 				t.Errorf("%q: no error, but %d bridges", tc.args, len(lines))
@@ -953,7 +958,7 @@ func TestUseBridges(t *testing.T) {
 		var log bytes.Buffer
 		cb := newCircuitBuilder(slog.New(slog.NewTextHandler(&log, nil)))
 		restore := outgoing.Replace(nil)
-		err := cb.useBridges(lines)
+		err := cb.useBridges(lines, false)
 		restore()
 		var got []string
 		for addr, b := range cb.bridges {
@@ -966,6 +971,52 @@ func TestUseBridges(t *testing.T) {
 		if tc.says == "" && log.Len() > 0 || !strings.Contains(log.String(), tc.says) {
 			t.Errorf("%q: the client says %q, want %q", tc.lines, log.String(), tc.says)
 		}
+	}
+}
+
+// TestForgottenBridges checks that a client that has used bridges connects to Tor directly
+// only if the user says so.
+func TestForgottenBridges(t *testing.T) {
+	dir := t.TempDir()
+	use := func(lines []bridge.Line, noBridges bool) error {
+		cb := newCircuitBuilder(testLogger())
+		cb.guards.Dir = dir
+		defer outgoing.Replace(nil)()
+		err := cb.useBridges(lines, noBridges)
+		if len(lines) > 0 && err == nil {
+			_, err = cb.guards.Select(&directory.Consensus{}, nil) // The client has not even connected then
+		}
+		return err
+	}
+	lines := []bridge.Line{{Addr: netip.MustParseAddrPort("192.0.2.77:443")}}
+	guards := filepath.Join(dir, "guards.json")
+	if err := os.WriteFile(guards, []byte("guards"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		step      string
+		lines     []bridge.Line
+		noBridges bool
+		says      string
+	}{
+		{"never used any", nil, false, ""},
+		{"not needed", nil, true, ""},
+		{"first use", lines, false, ""},
+		{"forgotten", nil, false, "-no-bridges"},
+		{"still forgotten", nil, false, "-no-bridges"},
+		{"both", lines, true, "together"},
+		{"again", lines, false, ""},
+		{"no longer needed", nil, true, ""},
+		{"later", nil, false, ""},
+	} {
+		err := use(tc.lines, tc.noBridges)
+		if (err != nil) != (tc.says != "") || err != nil && !strings.Contains(err.Error(), tc.says) {
+			t.Errorf("%s: got error %v, want %q", tc.step, err, tc.says)
+		}
+	}
+	if text, err := os.ReadFile(guards); string(text) != "guards" {
+		t.Errorf("the file with the guards has changed: %q (%v)", text, err)
 	}
 }
 
@@ -989,7 +1040,7 @@ func TestBridgesDecideAboutNetwork(t *testing.T) {
 		}
 		cb := newCircuitBuilder(testLogger())
 		restore := outgoing.Replace(nil)
-		if err := cb.useBridges(lines); err != nil {
+		if err := cb.useBridges(lines, false); err != nil {
 			t.Fatal(err)
 		}
 		restore()

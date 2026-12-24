@@ -3,8 +3,12 @@ package pathselect
 import (
 	"cmp"
 	"crypto/sha1"
+	"errors"
+	"io/fs"
 	"math/rand/v2"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -21,6 +25,26 @@ import (
 //
 // They have a state file of their own, so the guards are the same as before when the user
 // no longer needs bridges.
+
+// UsedBridges reports whether Guards with the same Dir have used bridges, and ForgetBridges
+// was not called since then. If it is not sure, it reports true.
+func (s *Guards) UsedBridges() bool {
+	if s.Dir == "" {
+		return false
+	}
+	_, err := os.Stat(s.bridgesPath())
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
+// ForgetBridges removes what is known of the bridges that were used before.
+func (s *Guards) ForgetBridges() error {
+	if !s.UsedBridges() {
+		return nil
+	}
+	return os.Remove(s.bridgesPath())
+}
+
+func (s *Guards) bridgesPath() string { return filepath.Join(s.Dir, "bridges.json") }
 
 // bridgeID is what a bridge has in place of the identity of a guard, because the client may
 // not know that. As in C Tor, bridges are told apart by their address.

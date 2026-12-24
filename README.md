@@ -137,7 +137,7 @@ Where access to Tor is blocked, the client can connect through a bridge. That is
 tor-client -bridge-file ~/.daphne/bridges.txt
 ```
 
-The client then connects to nothing but these bridges, from its first start on. It uses one of them, and turns to the next one only if that fails. If none works, it says so and keeps trying. Use the option at every start: without it, the client connects to Tor directly.
+The client then connects to nothing but these bridges, from its first start on. It uses one of them, and turns to the next one only if that fails. If none works, it says so and keeps trying. Use the option at every start. Once the client has used bridges, it does not start without the option, so that it never connects to Tor directly because you forgot it. When you no longer need bridges, start it once with `-no-bridges`.
 
 - **What they hide:** A bridge hides from someone who only compares addresses with the list of relays that you use Tor. It does not hide it from someone who looks at the connection itself, as many networks that block Tor do. Only a pluggable transport such as obfs4 hides that too, and this client cannot use those yet. Until then, use Tor Browser there.
 - **Keep them secret:** Whoever learns of a bridge can block it. The client does not log which ones you have. It remembers in `~/.daphne/tor-cache/bridges.json` which one worked, so do not publish that file either. `guards.json` stays as it is for when you no longer need bridges. A bridge can also be set with `-bridge '<line>'`, but then others who use the computer can see it.
