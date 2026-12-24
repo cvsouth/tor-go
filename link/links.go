@@ -23,6 +23,9 @@ type Relay struct {
 	Addr      string   // IP:port
 	Identity  [20]byte // RSA identity, which the relay has to prove if Ed25519ID is zero
 	Ed25519ID [32]byte // Ed25519 identity, which the relay has to prove; zero if not known
+	// AnyIdentity accepts whoever answers at Addr if neither of them is known, for a bridge
+	// that the user knows only the address of. The link says who it was.
+	AnyIdentity bool
 }
 
 // Links lets the circuits to a relay share one link, as tor-spec asks for in

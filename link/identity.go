@@ -108,9 +108,9 @@ func certBody(payload []byte, certType byte) []byte {
 	return nil
 }
 
-// identified reports whether it is known who the relay is.
+// identified reports whether it is known who the relay is, or whether that does not matter.
 func (r Relay) identified() bool {
-	return r.Ed25519ID != [32]byte{} || r.Identity != [20]byte{}
+	return r.Ed25519ID != [32]byte{} || r.Identity != [20]byte{} || r.AnyIdentity
 }
 
 // check returns an error if the identities are not those of the relay. The RSA identity
@@ -123,6 +123,8 @@ func (r Relay) check(proved identities) error {
 		return errors.New("it is not known who the relay is")
 	case proved.noRSA != nil:
 		return fmt.Errorf("the relay does not prove its RSA identity: %w", proved.noRSA)
+	case r.Identity == [20]byte{}:
+		return nil // AnyIdentity
 	case subtle.ConstantTimeCompare(proved.rsa[:], r.Identity[:]) != 1:
 		return errors.New("the relay has another RSA identity than expected")
 	}

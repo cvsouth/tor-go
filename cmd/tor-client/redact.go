@@ -14,7 +14,11 @@ import (
 // The normal output often ends up in a file or in a bug report. The relays that the
 // client used could then show who its guards are and which onion services it visited,
 // so hideRelays takes them out of everything, also of errors. The debug log names
-// them, but not the address of this computer, which hideOwnAddress takes out.
+// them, but not the address of this computer or the bridges, which hideOwnAddress takes out.
+
+// bridgeNames replaces what could tell others which bridges the user has. main sets it
+// before anything is logged.
+var bridgeNames = strings.NewReplacer()
 
 var (
 	// relayMark matches what may be an IPv4 address, a relay's identity or key in
@@ -55,7 +59,7 @@ func isLoopback(mark string) bool {
 }
 
 func hideOwnAddress(text string) string {
-	return ownAddress.ReplaceAllString(text, "")
+	return ownAddress.ReplaceAllString(bridgeNames.Replace(text), "")
 }
 
 // logOptions returns options for a log handler that passes all text through hide.
