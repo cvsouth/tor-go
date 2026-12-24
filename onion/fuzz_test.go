@@ -1,6 +1,7 @@
 package onion
 
 import (
+	"crypto/ecdh"
 	"encoding/base64"
 	"os"
 	"strings"
@@ -164,7 +165,7 @@ func FuzzDescriptorLayers(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, before, text, after string) {
 		middle := before + "encrypted\n" + svc.encryptLayer(t, text, "hsdir-encrypted-data") + after
-		result, err := openDescriptor(svc.signDescriptor(svc.outerLayer(t, svc.signingCert(), middle)), svc.blinded, svc.subcred)
+		result, err := openDescriptor(svc.signDescriptor(svc.outerLayer(t, svc.signingCert(), middle)), svc.blinded, svc.subcred, 0, noClientKey)
 		if err != nil {
 			if before+after == "" && text == inner {
 				t.Fatalf("valid descriptor: %v", err)
@@ -175,6 +176,56 @@ func FuzzDescriptorLayers(f *testing.F) {
 			t.Fatal("no introduction points and no error")
 		}
 		checkIntroPoints(t, result.IntroPoints)
+	})
+}
+
+// FuzzAuthClients fuzzes the lines about clients in the descriptor of a service with client
+// authorization, which come from the service.
+func FuzzAuthClients(f *testing.F) {
+	key := simClientKey(f)
+	svc := newSimService(f, 1, "10.2.0.1")
+	svc.clients = []*ecdh.PublicKey{key.PublicKey()}
+	valid, cookie := svc.authLines(f)
+	message := "encrypted\n" + svc.encryptLayer(f, svc.introText(), "hsdir-encrypted-data", cookie...)
+
+	// Seed: valid lines
+	f.Add(valid)
+
+	// Seeds: without their order, and with something else among them
+	first, rest, _ := strings.Cut(valid, "\n")
+	f.Add(rest + first + "\n")
+	f.Add("new-field 1\n\n" + valid)
+
+	// Seeds: lines cut short
+	f.Add("desc-auth-type\ndesc-auth-ephemeral-key\nauth-client\n")
+	f.Add(first + "\nauth-client AAAAAAAAAAA AAAAAAAAAAAAAAAAAAAAAA\n")
+
+	// Seed: message markers among the lines
+	f.Add(valid + "-----BEGIN MESSAGE-----\nAAAA\n-----END MESSAGE-----\n")
+
+	f.Fuzz(func(t *testing.T, lines string) {
+		_, clients, err := parseAuthClients(lines)
+		if err != nil && clients != nil {
+			t.Fatalf("clients and an error: %v", err)
+		}
+		for _, c := range clients {
+			if len(c.id) != clientIDLen || len(c.iv) != 16 || len(c.encryptedCookie) != cookieLen {
+				t.Fatalf("client with fields of wrong size: %+v", c)
+			}
+		}
+
+		text := svc.signDescriptor(svc.outerLayer(t, svc.signingCert(), lines+message))
+		result, err := openDescriptor(text, svc.blinded, svc.subcred, 0, func() *ecdh.PrivateKey { return key })
+		if err != nil {
+			if lines == valid {
+				t.Fatalf("valid descriptor: %v", err)
+			}
+			return
+		}
+		checkIntroPoints(t, result.IntroPoints)
+		if len(clients) == 0 {
+			t.Fatal("opened without a descriptor cookie")
+		}
 	})
 }
 

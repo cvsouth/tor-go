@@ -2,6 +2,7 @@ package onion
 
 import (
 	"context"
+	"crypto/ecdh"
 	"errors"
 	"fmt"
 	"io"
@@ -41,6 +42,13 @@ type Client struct {
 	// client can create, and the Client then keeps within that. It must not call the
 	// Client. Set it before the first call of Connect.
 	SecondLink func() bool
+
+	// ClientKey, if set, returns the client's X25519 key for a service with client
+	// authorization, or nil if there is none. It is called with the public key from the
+	// service's address, as DecodeOnion returns it, each time such a service is looked
+	// up. The key is for the streams of all isolation tokens. It must not call the Client.
+	// Set it before the first call of Connect.
+	ClientKey func(service [32]byte) *ecdh.PrivateKey
 
 	builder   CircuitBuilder
 	consensus func() *directory.Consensus
@@ -445,7 +453,7 @@ func (c *Client) tryConsensus(consensus *directory.Consensus, pubkey [32]byte, s
 	// also the relays: only one service, or a few, use a given introduction point.
 	c.logger.Debug("resolving onion service")
 	builder.prepare()
-	desc, err := resolve(pubkey, blindedKey, consensus, minRevision, builder)
+	desc, err := resolve(pubkey, blindedKey, consensus, minRevision, builder, c.ClientKey)
 	if err != nil {
 		return nil, fmt.Errorf("resolve onion service: %w", err)
 	}

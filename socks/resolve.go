@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"strings"
@@ -43,7 +44,7 @@ func (s *Server) handleResolve(conn net.Conn, req circpool.Request) {
 	})
 	stopWatching()
 	if err != nil {
-		s.logFailure("resolve failed", err)
+		s.logFailure("resolve failed", reply, err)
 		sendReply(conn, reply)
 		return
 	}
@@ -68,11 +69,13 @@ func (s *Server) sendAddr(conn net.Conn, addr netip.Addr) {
 	answer(conn, replySuccess, addr)
 }
 
-// logFailure logs why a request failed. It is no error if the application gave up.
-func (s *Server) logFailure(msg string, err error) {
-	if errors.Is(err, errAppGone) {
-		s.Logger.Debug(msg, "error", err)
-		return
+// logFailure logs why a request failed. It is no error if the application gave up. As
+// applications can repeat such a request all the time, the others are only an error once a
+// minute for each reply.
+func (s *Server) logFailure(msg string, reply byte, err error) {
+	level := slog.LevelDebug
+	if !errors.Is(err, errAppGone) && s.refusals.Allow(fmt.Sprint(msg, reply)) {
+		level = slog.LevelError
 	}
-	s.Logger.Error(msg, "error", err)
+	s.Logger.Log(context.Background(), level, msg, "error", err)
 }

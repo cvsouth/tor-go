@@ -31,8 +31,11 @@ import (
 )
 
 func main() {
-	socksAddr := flag.String("socks-addr", "127.0.0.1:9050", "accept SOCKS connections at this loopback `address`")
+	socksAddr := flag.String("socks-addr", "127.0.0.1:9050", "accept connections from applications that use SOCKS or an HTTP proxy at this loopback `address`")
 	debugLog := flag.String("debug-log", "", "write a debug log to `file`. It names your guard and the other relays used, which can show which onion services you visited")
+	onionAuthDir := flag.String("onion-auth-dir", "", "read your keys for onion services with client authorization from the files in `directory`, which have the format of C Tor's ClientOnionAuthDir")
+	onionAuthKey := flag.String("onion-auth-key", "", "print your public key for the onion service with this `address`, which its owner needs to let you in, and exit. If there is no key in -onion-auth-dir, one is made")
+	extendedErrors := flag.Bool("socks-extended-errors", false, "tell applications with the SOCKS5 replies 0xF4 and 0xF5 that a key for an onion service is missing or wrong")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 	if flag.NArg() > 0 { // Most likely a flag without its dash
@@ -43,6 +46,9 @@ func main() {
 	if *showVersion {
 		fmt.Printf("Daphne Tor Client %s\n", currentVersion())
 		return
+	}
+	if *onionAuthKey != "" {
+		os.Exit(runOnionAuthKey(*onionAuthDir, *onionAuthKey, os.Stdout, os.Stderr))
 	}
 
 	// First of all, so that no other program can take the port while the client
@@ -56,6 +62,11 @@ func main() {
 	logger, logFile := setupLogging(*debugLog)
 	defer func() { _ = logFile.Close() }()
 	slog.SetDefault(logger) // Some messages go to the default logger
+	keys, err := openOnionKeys(*onionAuthDir, logger)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 
 	fmt.Printf("=== Daphne Tor Client %s ===\n", currentVersion())
 	fmt.Println()
@@ -79,7 +90,7 @@ func main() {
 	assigner := circpool.NewAssigner(pool)
 
 	// It runs from the beginning, as startUp has to know of requests. They wait.
-	if err := runSOCKSProxy(ln, pool, assigner, cb, requests, logger); err != nil {
+	if err := runSOCKSProxy(ln, pool, assigner, cb, requests, keys, *extendedErrors, logger); err != nil {
 		fmt.Fprintf(os.Stderr, "SOCKS5 server error: %v\n", err)
 		_ = logFile.Close()
 		os.Exit(1)
@@ -499,18 +510,21 @@ func sayReady(proxy net.Addr) {
 // stop, and then returns nil.
 func runSOCKSProxy(
 	ln net.Listener, pool *circpool.Pool, assigner *circpool.Assigner, cb *circuitBuilder,
-	requests *appRequests, logger *slog.Logger,
+	requests *appRequests, keys *onionKeys, extendedErrors bool, logger *slog.Logger,
 ) error {
 	fmt.Printf("\nStarting SOCKS5 proxy on %s...\n", ln.Addr())
 
 	onions := newOnionClient(cb, requests, logger)
+	onions.ClientKey = keys.find
 	srv := &socks.Server{
 		Logger:   logger,
 		Assigner: assigner,
 		OnionDialContext: func(ctx context.Context, req circpool.Request) (io.ReadWriteCloser, error) {
-			return onions.ConnectContext(ctx, req.Host, req.Port, req.Isolation)
+			conn, err := onions.ConnectContext(ctx, req.Host, req.Port, req.Isolation)
+			return conn, keys.explain(err)
 		},
-		WaitReady: requests.wait,
+		ExtendedErrors: extendedErrors,
+		WaitReady:      requests.wait,
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -605,7 +619,7 @@ type circuitBuilder struct {
 
 func newCircuitBuilder(logger *slog.Logger) *circuitBuilder {
 	cb := &circuitBuilder{logger: logger}
-	cb.links.OnSilent = func(relay link.Relay, opened time.Time) { cb.guards.Silent(relay.Identity, opened) }
+	cb.links.OnSilent = func(relay link.Relay, opened time.Time) { cb.guards.Silent(relay.Identity, relay.Addr, opened) }
 	return cb
 }
 
@@ -900,7 +914,7 @@ func (cb *circuitBuilder) beginCircuit(guard *pathselect.FirstHop, rest []*direc
 	if err != nil {
 		return nil, err
 	}
-	if !cb.guards.Succeeded(guard.Identity) {
+	if !cb.guards.Succeeded(guard) {
 		_ = c.Close()
 		return nil, errors.New("a guard that was used before may work again")
 	}

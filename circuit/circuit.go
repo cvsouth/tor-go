@@ -130,8 +130,9 @@ type Circuit struct {
 	setupWg         sync.WaitGroup // tracks in-flight ReceiveRelaySetup calls
 
 	// Circuit-level flow control (protected by streamsMu)
-	circDataReceived int // DATA cells received since last circuit SENDME
-	circWindow       int // Circuit-level receive window (init 1000)
+	circDataReceived int       // DATA cells received since last circuit SENDME
+	circWindow       int       // Circuit-level receive window (init 1000)
+	windowUsedUp     time.Time // when TryDecrementCircuitWindow last took the end of it
 
 	dataSent      int      // DATA cells encrypted so far; guarded by wmu
 	sendMeDigests [][]byte // digests that the next circuit SENDMEs must carry, oldest first; guarded by streamsMu
@@ -149,6 +150,39 @@ func Create(l *link.Link, relayInfo *descriptor.RelayInfo, logger *slog.Logger) 
 
 // CreateWithin is Create with a limit on the wait for the relay's reply.
 func CreateWithin(timeout time.Duration, l *link.Link, relayInfo *descriptor.RelayInfo, logger *slog.Logger) (*Circuit, error) {
+	hs, err := ntor.NewHandshake(relayInfo.NodeID, relayInfo.NtorOnionKey)
+	if err != nil {
+		return nil, fmt.Errorf("ntor handshake init: %w", err)
+	}
+	defer hs.Close() // Zero ephemeral private key on all exit paths
+
+	create2 := cell.NewFixedCell(0, cell.CmdCreate2)
+	p := create2.Payload()
+	clientData := hs.ClientData()
+	binary.BigEndian.PutUint16(p[0:2], 0x0002) // HTYPE = ntor
+	binary.BigEndian.PutUint16(p[2:4], 84)     // HLEN = 84
+	copy(p[4:88], clientData[:])
+
+	return create(l, orAddr(relayInfo), create2, func(linkRecv *link.CircuitReceiver) (*ntor.KeyMaterial, error) {
+		serverData, err := receiveCreated2(linkRecv, timeout)
+		if err != nil {
+			return nil, err
+		}
+		km, err := hs.Complete(serverData)
+		if err != nil {
+			return nil, fmt.Errorf("ntor complete: %w", err)
+		}
+		return km, nil
+	}, logger)
+}
+
+// create performs a handshake to build a circuit with one hop, a relay at addr. It gives
+// first, the cell that begins the handshake, a circuit ID and sends it. finish has to wait
+// for the reply and return the keys.
+func create(
+	l *link.Link, addr string, first cell.Cell,
+	finish func(*link.CircuitReceiver) (*ntor.KeyMaterial, error), logger *slog.Logger,
+) (*Circuit, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -169,21 +203,7 @@ func CreateWithin(timeout time.Duration, l *link.Link, relayInfo *descriptor.Rel
 		return nil, fmt.Errorf("failed to allocate unique circuit ID after 16 attempts")
 	}
 	logger.Debug("circuit ID allocated", "circID", fmt.Sprintf("0x%08x", circID))
-
-	// Create ntor handshake
-	hs, err := ntor.NewHandshake(relayInfo.NodeID, relayInfo.NtorOnionKey)
-	if err != nil {
-		return nil, fmt.Errorf("ntor handshake init: %w", err)
-	}
-	defer hs.Close() // Zero ephemeral private key on all exit paths
-
-	// Build CREATE2 cell
-	clientData := hs.ClientData()
-	create2 := cell.NewFixedCell(circID, cell.CmdCreate2)
-	p := create2.Payload()
-	binary.BigEndian.PutUint16(p[0:2], 0x0002) // HTYPE = ntor
-	binary.BigEndian.PutUint16(p[2:4], 84)     // HLEN = 84
-	copy(p[4:88], clientData[:])
+	binary.BigEndian.PutUint32(first, circID)
 
 	// Register with the link's circuit dispatch table so the link read loop
 	// routes cells for this circuit to our channel.
@@ -206,31 +226,19 @@ func CreateWithin(timeout time.Duration, l *link.Link, relayInfo *descriptor.Rel
 		}()
 	}
 
-	logger.Debug("sending CREATE2", "circID", fmt.Sprintf("0x%08x", circID))
-	if err := request(l, func() error { return l.Writer.WriteCell(create2) }); err != nil {
+	logger.Debug("sending CREATE", "circID", fmt.Sprintf("0x%08x", circID), "cmd", first.Command())
+	if err := request(l, func() error { return l.Writer.WriteCell(first) }); err != nil {
 		abandon(true) // It may still be sent
-		return nil, fmt.Errorf("send CREATE2: %w", err)
+		return nil, fmt.Errorf("send CREATE: %w", err)
 	}
 
-	// Read response from link's circuit channel with a timeout.
-	// The timeout is a select instead of SetDeadline, because SetDeadline on
-	// the TLS connection would interrupt the link read loop's in-progress reads.
-	serverData, err := receiveCreated2(linkRecv, timeout)
+	km, err := finish(linkRecv)
 	if err != nil {
 		abandon(!errors.Is(err, errDestroyedByRelay))
 		return nil, err
 	}
 
-	logger.Debug("received CREATED2")
-
-	// Complete ntor handshake
-	km, err := hs.Complete(serverData)
-	if err != nil {
-		abandon(true)
-		return nil, fmt.Errorf("ntor complete: %w", err)
-	}
-
-	logger.Debug("ntor handshake complete")
+	logger.Debug("circuit handshake complete")
 
 	// Initialize AES-128-CTR ciphers with zero IV
 	hop, err := initHop(km)
@@ -242,7 +250,7 @@ func CreateWithin(timeout time.Duration, l *link.Link, relayInfo *descriptor.Rel
 		abandon(true)
 		return nil, fmt.Errorf("init hop: %w", err)
 	}
-	hop.addr = orAddr(relayInfo)
+	hop.addr = addr
 
 	return &Circuit{
 		ID:               circID,
@@ -880,7 +888,9 @@ func (c *Circuit) TryDecrementCircuitWindow() bool {
 	if c.circWindow <= 0 {
 		return false
 	}
-	c.circWindow--
+	if c.circWindow--; c.circWindow == 0 {
+		c.windowUsedUp = time.Now()
+	}
 	return true
 }
 
@@ -892,8 +902,15 @@ func (c *Circuit) RestoreCircuitWindow() {
 	c.streamsMu.Unlock()
 }
 
+// windowStall is how long the last relay can leave all DATA that the send window allows
+// without a SENDME, until the circuit gets no new streams. They could send nothing. A relay
+// that works sends one for each 50 kB, so this only is too short for an uplink that takes
+// minutes for that.
+const windowStall = 2 * time.Minute
+
 // AcceptsStreams reports whether new streams can be opened on the circuit. When it
-// is not done yet but its link has gone silent, only the streams it has go on.
+// is not done yet but its link has gone silent, or the last relay has stopped
+// acknowledging DATA, only the streams it has go on.
 func (c *Circuit) AcceptsStreams() bool {
 	var linkDone <-chan struct{}
 	if c.Link != nil { // It is nil in tests
@@ -907,8 +924,10 @@ func (c *Circuit) AcceptsStreams() bool {
 	case <-c.LinkSilent():
 		return false
 	default:
-		return true
 	}
+	c.streamsMu.RLock()
+	defer c.streamsMu.RUnlock()
+	return c.circWindow > 0 || time.Since(c.windowUsedUp) < windowStall
 }
 
 // LinkSilent returns a channel that is closed when the link of the circuit goes
@@ -1134,21 +1153,10 @@ const CreateTimeout = 30 * time.Second
 func receiveCreated2(linkRecv *link.CircuitReceiver, timeout time.Duration) ([64]byte, error) {
 	var serverData [64]byte
 
-	resp, err := readCellBefore(linkRecv, time.Now().Add(timeout))
+	rp, err := receiveCreated(linkRecv, timeout, cell.CmdCreated2, "CREATED2")
 	if err != nil {
-		return serverData, fmt.Errorf("read CREATED2: %w", err)
+		return serverData, err
 	}
-
-	cmd := resp.Command()
-	if cmd == cell.CmdDestroy {
-		reason := resp.Payload()[0]
-		return serverData, fmt.Errorf("relay sent DESTROY (reason=%d) instead of CREATED2: %w", reason, errDestroyedByRelay)
-	}
-	if cmd != cell.CmdCreated2 {
-		return serverData, fmt.Errorf("expected CREATED2 (11), got command %d", cmd)
-	}
-
-	rp := resp.Payload()
 	hlen := binary.BigEndian.Uint16(rp[0:2])
 	if hlen != 64 {
 		return serverData, fmt.Errorf("CREATED2 HLEN=%d, expected 64", hlen)
@@ -1156,6 +1164,25 @@ func receiveCreated2(linkRecv *link.CircuitReceiver, timeout time.Duration) ([64
 
 	copy(serverData[:], rp[2:66])
 	return serverData, nil
+}
+
+// receiveCreated reads the reply to a CREATE cell and returns its payload. The timeout is
+// a select instead of SetDeadline, because SetDeadline on the TLS connection would
+// interrupt the link read loop's in-progress reads.
+func receiveCreated(linkRecv *link.CircuitReceiver, timeout time.Duration, want uint8, name string) ([]byte, error) {
+	resp, err := readCellBefore(linkRecv, time.Now().Add(timeout))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", name, err)
+	}
+	switch cmd := resp.Command(); cmd {
+	case want:
+		return resp.Payload(), nil
+	case cell.CmdDestroy:
+		reason := resp.Payload()[0]
+		return nil, fmt.Errorf("relay sent DESTROY (reason=%d) instead of %s: %w", reason, name, errDestroyedByRelay)
+	default:
+		return nil, fmt.Errorf("expected %s (%d), got command %d", name, want, cmd)
+	}
 }
 
 func allocateCircID() (uint32, error) {

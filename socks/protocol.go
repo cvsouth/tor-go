@@ -3,30 +3,40 @@ package socks
 import (
 	"bufio"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 )
 
 // appConn is the connection of an application, which can speak one of several
 // protocols. Everything after the request and its answer is the same for all of them.
 type appConn struct {
 	net.Conn
-	mu sync.Mutex // guards in: like any connection, this one can be read from by two goroutines
 	in *bufio.Reader
+
+	mu   sync.Mutex // guards rest: like any connection, this one can be read from by two goroutines
+	rest io.Reader  // what is for the destination, usually all that follows the request
+
 	// encode returns the answer to a request, given the reply that it would have in
 	// SOCKS5 and, for a lookup, the address.
 	encode func(reply byte, addr netip.Addr) []byte
+	// canSendMore is whether the application may still be sending when it gets an error.
+	canSendMore bool
+	// fromSite, if set, returns the stream to use in place of the one to the destination.
+	fromSite func(io.ReadWriteCloser) io.ReadWriteCloser
 }
 
 func newAppConn(conn net.Conn) *appConn {
-	return &appConn{Conn: conn, in: bufio.NewReader(conn), encode: encodeSOCKS5}
+	in := bufio.NewReader(conn)
+	return &appConn{Conn: conn, in: in, rest: in, encode: encodeSOCKS5}
 }
 
 func (c *appConn) Read(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.in.Read(p)
+	return c.rest.Read(p)
 }
 
 func (c *appConn) CloseWrite() error {
@@ -45,6 +55,9 @@ func (s *Server) receive(conn *appConn) (cmd byte, target, isolation string, err
 		return 0, "", "", err
 	case first[0] == 0x04:
 		cmd, target, isolation, err = s.readSOCKS4(conn)
+	case isLetter(first[0]): // GET, CONNECT and so on
+		cmd = cmdConnect
+		target, isolation, err = s.readHTTP(conn)
 	default:
 		if isolation, err = s.doHandshake(conn); err != nil {
 			return 0, "", "", err
@@ -61,13 +74,32 @@ func (s *Server) receive(conn *appConn) (cmd byte, target, isolation string, err
 	return cmd, target, isolation, nil
 }
 
+func isLetter(b byte) bool { return 'A' <= b && b <= 'Z' || 'a' <= b && b <= 'z' }
+
 // answer sends the answer to a request. A connection that is no appConn speaks SOCKS5.
 func answer(conn net.Conn, reply byte, addr netip.Addr) {
-	encode := encodeSOCKS5
-	if c, ok := conn.(*appConn); ok {
-		encode = c.encode
+	c, ok := conn.(*appConn)
+	if !ok {
+		c = newAppConn(conn)
 	}
-	_, _ = conn.Write(encode(reply, addr))
+	b := c.encode(reply, addr)
+	if c.canSendMore && reply != replySuccess {
+		c.end(b)
+		return
+	}
+	if len(b) > 0 {
+		_, _ = c.Write(b)
+	}
+}
+
+// end sends an error to an application that may still be sending, and waits for it to close
+// the connection. Closing one with unread data can destroy the error before it is read.
+func (c *appConn) end(b []byte) {
+	_, _ = c.Write(b)
+	if c.CloseWrite() == nil {
+		_ = c.SetReadDeadline(time.Now().Add(lingerTimeout))
+		_, _ = io.Copy(io.Discard, c.Conn)
+	}
 }
 
 func encodeSOCKS5(reply byte, addr netip.Addr) []byte {

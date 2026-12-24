@@ -99,14 +99,17 @@ type fakeNet struct {
 
 // clientLink is what the client writes its cells to.
 type clientLink struct {
-	w      io.Writer
-	mu     sync.Mutex // a test that holds it stalls the link
-	writes []int      // how many cells came with each write
+	w       io.Writer
+	waiting atomic.Int32 // how many writes have not been taken yet
+	mu      sync.Mutex   // a test that holds it stalls the link
+	writes  []int        // how many cells came with each write
 }
 
 func (l *clientLink) Write(p []byte) (int, error) {
+	l.waiting.Add(1)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.waiting.Add(-1)
 	l.writes = append(l.writes, len(p)/cell.FixedCellLen)
 	return l.w.Write(p)
 }
