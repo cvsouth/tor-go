@@ -21,6 +21,12 @@ func silentCircuit(t *testing.T) *Circuit { return silentCircuitTo(t, io.Discard
 
 // silentCircuitTo is silentCircuit on a link that writes to w.
 func silentCircuitTo(t *testing.T, w io.Writer) *Circuit {
+	c, _ := circuitOnPipe(t, w)
+	return c
+}
+
+// circuitOnPipe is silentCircuitTo, but what is written to the pipe arrives.
+func circuitOnPipe(t *testing.T, w io.Writer) (*Circuit, *io.PipeWriter) {
 	pr, pw := io.Pipe()
 	t.Cleanup(func() { _ = pw.Close() })
 	l := link.NewTestLink(cell.NewReader(bufio.NewReader(pr)), cell.NewWriter(w))
@@ -32,7 +38,7 @@ func silentCircuitTo(t *testing.T, w io.Writer) *Circuit {
 		t.Fatal(err)
 	}
 	c.Link, c.cellReader = l, recv
-	return c
+	return c, pw
 }
 
 var silentRelay = &descriptor.RelayInfo{Address: "192.0.2.1", NtorOnionKey: [32]byte{9}}
@@ -223,6 +229,51 @@ func TestLateCreateIsUndone(t *testing.T) {
 			t.Errorf("CREATE2 for circuit %x and DESTROY for %x", id, sent[cell.CmdDestroy])
 		}
 	})
+}
+
+// TestExtendWithoutAnswer checks which errors of Extend say that nothing came back. The
+// others are held against the relay, so nobody on the way to the guard may cause them.
+func TestExtendWithoutAnswer(t *testing.T) {
+	padding := func(_ *Circuit, w *io.PipeWriter) {
+		for _, err := w.Write(cell.NewFixedCell(0, cell.CmdPadding)); err == nil; _, err = w.Write(cell.NewFixedCell(0, cell.CmdPadding)) {
+			time.Sleep(4 * time.Second)
+		}
+	}
+	destroy := func(c *Circuit, w *io.PipeWriter) { _, _ = w.Write(cell.NewFixedCell(c.ID, cell.CmdDestroy)) }
+	hangUp := func(_ *Circuit, w *io.PipeWriter) { _ = w.Close() }
+	broken := make(stuckWriter)
+	close(broken)
+
+	for name, tt := range map[string]struct {
+		to    io.Writer
+		guard []func(*Circuit, *io.PipeWriter)
+		want  bool
+	}{
+		"nothing arrives":                   {io.Discard, nil, true},
+		"only padding arrives":              {io.Discard, []func(*Circuit, *io.PipeWriter){padding}, true},
+		"connection ends":                   {io.Discard, []func(*Circuit, *io.PipeWriter){hangUp}, true},
+		"EXTEND2 cannot be sent":            {broken, nil, true},
+		"DESTROY":                           {io.Discard, []func(*Circuit, *io.PipeWriter){destroy}, false},
+		"DESTROY, then the connection ends": {io.Discard, []func(*Circuit, *io.PipeWriter){destroy, hangUp}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, w := circuitOnPipe(t, tt.to)
+				go func() {
+					time.Sleep(time.Second)
+					for _, does := range tt.guard {
+						does(c, w)
+					}
+				}()
+				err := c.Extend(silentRelay, nil)
+				if err == nil || errors.Is(err, ErrNoAnswer) != tt.want {
+					t.Errorf("error %v; want it to be ErrNoAnswer: %v", err, tt.want)
+				}
+				_ = w.Close()
+				time.Sleep(time.Minute) // Until all goroutines have ended
+			})
+		})
+	}
 }
 
 func waitCircuitDone(t *testing.T, c *Circuit) {

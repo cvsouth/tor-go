@@ -344,3 +344,66 @@ func TestAnswerDueOnQuietLink(t *testing.T) {
 		}
 	})
 }
+
+// TestHadTime checks that a relay only counts as having had time to answer if it answers a
+// test before that time and one after it.
+func TestHadTime(t *testing.T) {
+	for _, end := range []string{"second test is answered", "link ends", "not needed any more"} {
+		t.Run(end, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := newLinkNet(t)
+				l, cells := n.get(testRelay).Link, n.serve(false)
+				done, result := make(chan struct{}), make(chan bool, 1)
+				go func() { result <- l.HadTime(done) }()
+				test := func() cell.Cell { // The next one that has arrived, or nil
+					synctest.Wait()
+					for len(cells) > 0 {
+						if c := <-cells; c.Command() == cell.CmdCreateFast {
+							return c
+						}
+					}
+					return nil
+				}
+				answer := func(test cell.Cell) {
+					t.Helper()
+					if test == nil {
+						t.Fatal("relay was not tested")
+					}
+					_, _ = n.relays[0].Write(cell.NewFixedCell(test.CircID(), cell.CmdCreatedFast))
+				}
+
+				first := test()
+				time.Sleep(20 * time.Second) // Something holds the test up, and what was sent before it
+				if test() != nil {
+					t.Error("relay got a second test before it answered the first")
+				}
+				answer(first)
+				time.Sleep(10*time.Second - time.Millisecond)
+				if test() != nil || len(result) != 0 {
+					t.Error("relay had less than 10 seconds")
+				}
+				if end == "not needed any more" {
+					close(done)
+				}
+				time.Sleep(time.Millisecond)
+				switch second := test(); end {
+				case "second test is answered":
+					answer(second)
+				case "link ends":
+					time.Sleep(time.Hour)
+					if second == nil || len(result) != 0 {
+						t.Error("relay counts as having had time without an answer")
+					}
+					_ = l.Close()
+				default:
+					if second != nil {
+						t.Error("relay was tested although nobody needs it")
+					}
+				}
+				if got := <-result; got != (end == "second test is answered") {
+					t.Errorf("HadTime returned %v", got)
+				}
+			})
+		})
+	}
+}

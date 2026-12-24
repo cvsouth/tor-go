@@ -157,6 +157,8 @@ type loopbackRelay struct {
 	onExtend func(circID uint32, relay [20]byte) extendAnswer
 	// onExtend2, if set, is called with each EXTEND2 message.
 	onExtend2 func(msg []byte)
+	// padding, if set, is how often it sends PADDING, also when it ignores all cells.
+	padding time.Duration
 }
 
 // extendAnswer is what comes of extending a circuit to a relay.
@@ -288,6 +290,14 @@ func (r *loopbackRelay) serve(tcp net.Conn) error {
 		if err := out.WriteCell(c); err != nil {
 			return err
 		}
+	}
+
+	if r.padding > 0 {
+		go func() {
+			for out.WriteCell(cell.NewFixedCell(0, cell.CmdPadding)) == nil {
+				time.Sleep(r.padding)
+			}
+		}()
 	}
 
 	var held []cell.Cell

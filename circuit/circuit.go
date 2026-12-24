@@ -370,6 +370,10 @@ var (
 	errDestroyedByRelay = errors.New("circuit destroyed by relay")
 )
 
+// ErrNoAnswer is in the errors of Extend if nothing came back on the circuit. This need not
+// be the relay's fault: the link to the guard may have failed.
+var ErrNoAnswer = errors.New("no cell received")
+
 // receiveSetupRelay reads one relay cell while the circuit is being set up. Every
 // message that setup waits for (EXTENDED2, RENDEZVOUS_ESTABLISHED, INTRODUCE_ACK,
 // RENDEZVOUS2) is sent by the hop that is the last one at that moment, so a cell
@@ -409,7 +413,7 @@ func (c *Circuit) receiveRelayBefore(deadline time.Time) (hopIdx int, relayCmd u
 	for {
 		incoming, rerr := readCellBefore(reader, deadline)
 		if rerr != nil {
-			return 0, 0, 0, nil, nil, fmt.Errorf("read cell: %w", rerr)
+			return 0, 0, 0, nil, nil, fmt.Errorf("%w: %w", ErrNoAnswer, rerr)
 		}
 
 		cmd := incoming.Command()
