@@ -17,18 +17,26 @@ import (
 
 // portNetwork is a network where circuits for any port can be built, and their exits only
 // allow that one and those for the web.
-type portNetwork struct{ *fakeNetwork }
+type portNetwork struct {
+	*fakeNetwork
+	forPort map[int]bool // whether the circuit of an exit was built for another port than the web's
+}
 
 func (n portNetwork) HasExit(uint16) bool { return true }
 
 func (n portNetwork) BuildExit(port uint16) (*circuit.Circuit, io.Closer, func(uint16) bool, error) {
+	time.Sleep(time.Second)
 	circ, conn, err := n.Build()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.forPort[int(circ.ID&^0x80000000)] = port != 0
 	return circ, conn, func(p uint16) bool { return p == port || p == 80 || p == 443 }, err
 }
 
 // steeringPage is a web page that wants an exit of its choice to get what others look up and
 // connect to. So it has circuits replaced all the time, until there is one with that exit. It
-// uses names and hosts of its own for that, which not all exits get an answer from.
+// uses names and hosts of its own for that, which not all exits get an answer from, or ports
+// that hardly any other exit allows.
 type steeringPage struct {
 	way   string
 	asked map[string]int // how often, by host
@@ -39,8 +47,8 @@ func (p *steeringPage) request(i int) (host string, port uint16) {
 	switch p.way {
 	case "one name that fails every other time":
 		return "same.page.example", 443
-	case "ports":
-		return fmt.Sprintf("host%d.page.example", i), uint16(1024 + i%100)
+	case "ports", "ports, given up":
+		return "same.page.example", uint16(1024 + i)
 	}
 	return fmt.Sprintf("host%d.page.example", i), 443
 }
@@ -49,7 +57,7 @@ func (p *steeringPage) request(i int) (host string, port uint16) {
 // a host of the page gets no address or no answer, the second one does, and so on.
 func (p *steeringPage) connect(_ int, target string) int {
 	host, _, _ := strings.Cut(target, ":")
-	if !strings.HasSuffix(host, ".page.example") || p.way == "ports" {
+	if !strings.HasSuffix(host, ".page.example") || strings.HasPrefix(p.way, "ports") {
 		return 0
 	}
 	p.asked[host]++
@@ -72,9 +80,10 @@ func (p *steeringPage) resolve(exit int, name string) []byte {
 	return resolverFails
 }
 
-// request looks up a host if isolation is the one for that, or else connects to it.
-func request(s *Server, isolation, host string, port uint16) {
-	ctx, cancel := context.WithTimeout(context.Background(), lookupWindow)
+// request looks up a host if isolation is the one for that, or else connects to it. It gives
+// up after the given time.
+func request(s *Server, isolation, host string, port uint16, patience time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
 	defer cancel()
 	if isolation == dnsIsolation {
 		_, _ = s.ask(ctx, lookup{name: host})
@@ -87,39 +96,46 @@ func request(s *Server, isolation, host string, port uint16) {
 }
 
 // TestPageCannotChooseTheExit checks how many exits get something of others while such a page
-// is open.
+// is open, and which.
 func TestPageCannotChooseTheExit(t *testing.T) {
+	type isolations struct{ page, others string }
+	same := []isolations{{dnsIsolation, dnsIsolation}, {"", ""}, {"alice", "alice"}}
 	for _, tt := range []struct {
 		way        string
-		isolations []string
+		isolations []isolations
 	}{
-		{"none", []string{dnsIsolation, "", "alice"}},
-		{"names that fail at first", []string{dnsIsolation, "", "alice"}},
-		{"one name that fails every other time", []string{dnsIsolation, ""}},
-		{"hosts without an answer", []string{dnsIsolation, "", "alice"}},
-		{"ports", []string{""}},
+		{"none", same},
+		{"names that fail at first", same},
+		{"one name that fails every other time", same},
+		{"hosts without an answer", same},
+		{"ports", same[1:]},
+		{"ports, given up", append(same[1:], isolations{"alice", "bob"}, isolations{"alice", ""}, isolations{"alice", dnsIsolation})},
 	} {
-		for _, isolation := range tt.isolations {
-			t.Run(fmt.Sprintf("%s, isolation %q", tt.way, isolation), func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) { testSteering(t, tt.way, isolation) })
+		for _, iso := range tt.isolations {
+			t.Run(fmt.Sprintf("%s, isolation %q, others %q", tt.way, iso.page, iso.others), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) { testSteering(t, tt.way, iso.page, iso.others) })
 			})
 		}
 	}
 }
 
-func testSteering(t *testing.T, way, isolation string) {
+func testSteering(t *testing.T, way, isolation, others string) {
 	const length = time.Hour
+	patience := lookupWindow
+	if way == "ports, given up" {
+		patience = time.Second / 2 // before the circuit is built
+	}
 	p := &steeringPage{way: way, asked: make(map[string]int)}
-	n := newFakeNetwork(p.connect)
+	n := portNetwork{newFakeNetwork(p.connect), make(map[int]bool)}
 	n.resolve, n.ended = p.resolve, make(chan struct{}, 1<<16)
-	s := newServer(t, portNetwork{n}, io.Discard)
+	s := newServer(t, n, io.Discard)
 
 	start := time.Now()
 	var page sync.WaitGroup
 	page.Go(func() {
 		for i := 0; way != "none" && time.Since(start) < length; i++ {
 			host, port := p.request(i)
-			request(s, isolation, host, port)
+			request(s, isolation, host, port, patience)
 			time.Sleep(time.Second)
 		}
 	})
@@ -127,7 +143,7 @@ func testSteering(t *testing.T, way, isolation string) {
 	for i := 0; time.Since(start) < length; i++ {
 		time.Sleep(20 * time.Second)
 		host := fmt.Sprintf("host%d.example", i)
-		request(s, isolation, host, 443)
+		request(s, others, host, 443, lookupWindow)
 		n.mu.Lock()
 		for _, b := range n.begins {
 			if strings.HasPrefix(b.target, host) {
@@ -144,11 +160,20 @@ func testSteering(t *testing.T, way, isolation string) {
 	if len(exits) < 6 || len(exits) > 14 {
 		t.Errorf("%d exits got something of others in %v, want 6 to 14", len(exits), length)
 	}
-	// Lookups must not use up the circuits that can be added for connections.
 	n.mu.Lock() // The pool may still build one
 	defer n.mu.Unlock()
-	if n.built > 50 && isolation == dnsIsolation {
-		t.Errorf("%d circuits were built in %v", n.built, length)
+	for exit := range exits {
+		if n.forPort[exit] {
+			t.Errorf("exit %d got something of others, but was chosen for a port of the page", exit)
+		}
+	}
+	// There is a budget for more circuits. Lookups must not use up that of connections.
+	limit := 200
+	if isolation == dnsIsolation {
+		limit = 50
+	}
+	if n.built > limit {
+		t.Errorf("%d circuits were built in %v, want at most %d", n.built, length, limit)
 	}
 }
 
