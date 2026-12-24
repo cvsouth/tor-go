@@ -46,6 +46,8 @@ func TestRefusalsAreLogged(t *testing.T) {
 		{"no name", request(cmdConnect, name("")), errBadHost},
 		{"lookup of a local name", request(cmdResolve, name("secret.local")), errInternalHost},
 		{"lookup of a .onion name", request(cmdResolve, name("secret.onion")), errOnionLookup},
+		{"lookup of a .onion name with a search domain", request(cmdResolve, name("secret"+strings.Repeat("a", 50)+".onion.example")), errOnionInside},
+		{"CONNECT to a .onion name with a search domain", "CONNECT secret" + strings.Repeat("a", 50) + ".onion.example:443 HTTP/1.1\r\n\r\n", errOnionInside},
 		{"connection without a request", "", ""},
 		{"request that ends early", hello + "\x05\x01\x00\x01\xc0", ""},
 	} {

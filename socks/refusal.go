@@ -29,6 +29,8 @@ const (
 	errNoPort       refusal = "it has no port to connect to, or port 0"
 	errInternalHost refusal = "internal addresses cannot be reached through Tor"
 	errOnionLookup  refusal = "a .onion name has no address to look up: the application has to connect to the name"
+	errOnionInside  refusal = "something follows the name of an onion service, such as a search domain: " +
+		"an exit relay would learn the name"
 )
 
 // logNoRequest logs why a connection ended without a request that the server accepts.

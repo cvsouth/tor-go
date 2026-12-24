@@ -18,7 +18,11 @@ import (
 	"github.com/cvsouth/tor-go/circpool"
 )
 
-const typeMX = 15
+const (
+	typeSOA = 6
+	typeMX  = 15
+	typeSRV = 33
+)
 
 // encoded returns a name as it is in a DNS message.
 func encoded(name string) string {
@@ -114,6 +118,7 @@ func TestDNS(t *testing.T) {
 		{"address without a name", "1.2.0.192.in-addr.arpa", typePTR, resolved(), codeNoName, "", "1.2.0.192.in-addr.arpa", 1},
 		{"address with an address", "1.2.0.192.in-addr.arpa", typePTR, resolved("192.0.2.1"), codeFailure, "", "1.2.0.192.in-addr.arpa", maxAttempts},
 		{"address that is said to be this computer", "1.2.0.192.in-addr.arpa", typePTR, hostname("localhost"), codeNoName, "", "1.2.0.192.in-addr.arpa", 1},
+		{"address that is said to be a .onion name", "1.2.0.192.in-addr.arpa", typePTR, hostname("name.onion."), codeNoName, "", "1.2.0.192.in-addr.arpa", 1},
 		{"name that is an address", "1.2.0.192.in-addr.arpa", typePTR, hostname("192.0.2.9"), codeNoName, "", "1.2.0.192.in-addr.arpa", 1},
 		{"name that is no name", "1.2.0.192.in-addr.arpa", typePTR, hostname("a b\x00"), codeNoName, "", "1.2.0.192.in-addr.arpa", 1},
 		{"longer name than there can be", "1.2.0.192.in-addr.arpa", typePTR, hostname(strings.Repeat(strings.Repeat("a", 62)+".", 4) + "aaa"), codeSuccess, "", "1.2.0.192.in-addr.arpa", 1},
@@ -130,7 +135,32 @@ func TestDNS(t *testing.T) {
 		{".onion before a NUL", "name.onion\x00.example", typeA, nil, codeBadFormat, "", "", 0},
 		{"no name", "", typeA, nil, codeBadFormat, "", "", 0},
 		{"another type", "a.example", typeMX, nil, codeUnsupported, "", "", 0},
-		{"another type for .onion", onionName, typeMX, nil, codeUnsupported, "", "", 0},
+		{"mail server of a TLD", "example", typeMX, nil, codeUnsupported, "", "", 0},
+		{"HTTPS record", "a.example", typeHTTPS, nil, codeSuccess, "", "", 0},
+		{"SVCB record", "_dns.a.example", typeSVCB, nil, codeSuccess, "", "", 0},
+
+		// Another DNS server must not learn these names either, so there must be an answer.
+		{"mail server of .onion", onionName, typeMX, nil, codeNoName, "", "", 0},
+		{"service of .onion", "_xmpp-client._tcp." + onionName, typeSRV, nil, codeNoName, "", "", 0},
+		{"HTTPS record of .onion", onionName, typeHTTPS, nil, codeNoName, "", "", 0},
+		{"name of .onion", onionName, typePTR, nil, codeNoName, "", "", 0},
+		{"no valid name, but .onion", "a b." + onionName, typeA, nil, codeNoName, "", "", 0},
+		{".onion with a search domain", onionName + ".lan.example", typeA, nil, codeNoName, "", "", 0},
+		{"mail server of .onion with a search domain", "www." + onionName + ".example", typeMX, nil, codeNoName, "", "", 0},
+		{"service in the local network", "My Printer._ipp._tcp.local", typeSRV, nil, codeNoName, "", "", 0},
+		{"HTTPS record in the local network", "printer.local", typeHTTPS, nil, codeNoName, "", "", 0},
+		{"home network", "nas.Home.Arpa", typeA, nil, codeNoName, "", "", 0},
+		{"home network itself", "home.arpa", typeSOA, nil, codeNoName, "", "", 0},
+		{"company network", "nas.internal", typeA, nil, codeNoName, "", "", 0},
+		{"name without a domain", "printer", typeA, nil, codeNoName, "", "", 0},
+		{"internal IPv4 network", "168.192.in-addr.arpa", typeSOA, nil, codeNoName, "", "", 0},
+		{"service in an internal IPv4 network", "lb._dns-sd._udp.0.1.168.192.in-addr.arpa", typePTR, nil, codeNoName, "", "", 0},
+		{"internal IPv6 network", "0.8.e.f.ip6.arpa", typeSOA, nil, codeNoName, "", "", 0},
+		{"network that is partly internal", "0.0.ip6.arpa", typeSOA, nil, codeUnsupported, "", "", 0},
+		{"onion as another name", "www.onion.example", typeA, resolved("192.0.2.1"), codeSuccess, v4, "www.onion.example", 1},
+
+		{"name of an address with a zero", "01.2.0.192.in-addr.arpa", typePTR, nil, codeUnsupported, "", "", 0},
+		{"name below that of an address", "a.1.2.0.192.in-addr.arpa", typePTR, nil, codeUnsupported, "", "", 0},
 		{"name of a name", "a.example", typePTR, nil, codeUnsupported, "", "", 0},
 		{"name of a network", "2.0.192.in-addr.arpa", typePTR, nil, codeUnsupported, "", "", 0},
 		{"name of an IPv6 network", reverse6[2:], typePTR, nil, codeUnsupported, "", "", 0},
@@ -297,11 +327,12 @@ func TestDNSLongestName(t *testing.T) {
 
 func TestDNSCodeForOtherMessages(t *testing.T) {
 	dns, _ := startDNS(t, newFakeNetwork(acceptAll), &Server{})
-	good := dnsMessage(9, encoded("a.example"), typeA)
+	good, onion := dnsMessage(9, encoded("a.example"), typeA), dnsMessage(9, encoded("name.onion"), typeA)
 	for what, tt := range map[string][2]string{ // and the flags of the answer
 		"status request": {good[:2] + "\x10\x00" + good[4:], "\x90\x84"},
 		"update":         {good[:2] + "\x28\x00" + good[4:], "\xa8\x84"},
 		"dot in a label": {dnsMessage(9, "\x06a.name\x07example\x00", typeA), "\x81\x81"},
+		".onion, class":  {onion[:len(onion)-1] + "\x03", "\x81\x83"},
 		"another class":  {good[:len(good)-1] + "\x03", "\x81\x84"},
 		"more flags":     {good[:2] + "\x07\x7f" + good[4:len(good)-3] + "\x0f\x00\x01", "\x81\x94"},
 	} {
@@ -592,29 +623,42 @@ func TestDNSLogsNoName(t *testing.T) {
 }
 
 func TestDNSBeforeTheClientIsReady(t *testing.T) {
-	n := newFakeNetwork(acceptAll)
-	n.resolve = func(int, string) []byte { return resolved("192.0.2.1") }
-	ready := make(chan error, 1)
-	waiting := make(chan struct{}, 10)
-	dns, _ := startDNS(t, n, &Server{WaitReady: func() error {
-		waiting <- struct{}{}
-		return <-ready
-	}})
-	question := dnsMessage(1, encoded("a.example"), typeA)
-	if answer := askDNS(t, dns, dnsMessage(1, encoded("name.onion"), typeA)); answer[3]&0xf != codeNoName {
-		t.Errorf("answer for .onion %q", answer)
-	}
-	ready <- errors.New("the client has not started yet")
-	if answer := askDNS(t, dns, question); answer[3]&0xf != codeFailure {
-		t.Errorf("answer before the client is ready %q", answer)
-	}
-	if len(waiting) != 1 || len(n.exits("a.example")) != 0 {
-		t.Errorf("%d questions had to wait, exits were asked %v", len(waiting), n.begins)
-	}
-	ready <- nil
-	if answer := askDNS(t, dns, question); answer[3]&0xf != codeSuccess {
-		t.Errorf("answer %q", answer)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		n := newFakeNetwork(acceptAll)
+		n.resolve = func(int, string) []byte { return resolved("192.0.2.1") }
+		s := newServer(t, n, io.Discard)
+		ready := make(chan struct{})
+		var waiting atomic.Int32
+		s.WaitReady = func() error {
+			waiting.Add(1)
+			select {
+			case <-ready:
+				return nil
+			case <-time.After(2 * time.Minute):
+				return errors.New("the client has not started yet")
+			}
+		}
+		d := newDNSTest(t, s)
+		const from = "127.0.0.1:1000"
+
+		// Nobody waits as long as WaitReady does.
+		d.ask(1, "a.example", typeA, from)
+		time.Sleep(10 * time.Second)
+		d.ask(2, "b.example", typeA, from)
+		d.ask(3, "name.onion", typeA, from) // needs no exit
+		d.expect(dnsAnswer{3, codeNoName, typeA, from})
+		time.Sleep(lookupWindow - 10*time.Second)
+		synctest.Wait()
+		d.expect(dnsAnswer{1, codeFailure, typeA, from})
+		time.Sleep(time.Second)
+		close(ready)
+		d.expect(dnsAnswer{2, codeSuccess, typeA, from})
+		if len(d.answers) != 0 || waiting.Load() != 2 || len(n.exits("a.example")) != 0 {
+			t.Errorf("%d more answers, %d questions had to wait, exits were asked %v", len(d.answers), waiting.Load(), n.begins)
+		}
+		d.checkNoneLeft()
+		time.Sleep(2 * time.Minute) // for WaitReady
+	})
 }
 
 func TestDNSLookupEndsWithTheServer(t *testing.T) {
@@ -632,6 +676,26 @@ func TestDNSLookupEndsWithTheServer(t *testing.T) {
 			t.Errorf("%d streams were ended, %d answers, logged:\n%s", len(n.ended), len(d.answers), log.String())
 		}
 	})
+}
+
+func TestDNSCloseBeforeTheClientIsReady(t *testing.T) {
+	ready, waiting := make(chan struct{}), make(chan struct{})
+	defer close(ready)
+	s := &Server{WaitReady: func() error {
+		close(waiting)
+		<-ready
+		return nil
+	}}
+	dns, _ := startDNS(t, newFakeNetwork(acceptAll), s) // which waits for ServeDNS to return
+	conn, err := net.Dial("udp", dns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.Write([]byte(dnsMessage(1, encoded("a.example"), typeA))); err != nil {
+		t.Fatal(err)
+	}
+	<-waiting
 }
 
 func TestDNSClose(t *testing.T) {

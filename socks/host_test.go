@@ -14,6 +14,7 @@ import (
 )
 
 func TestCheckHost(t *testing.T) {
+	onionAddr := strings.Repeat("abcdefg234567z", 4)
 	for _, tt := range []struct {
 		host string
 		want string
@@ -29,6 +30,10 @@ func TestCheckHost(t *testing.T) {
 		{"notlocal", "notlocal", nil},
 		{"name.onion", "name.onion", nil},
 		{"www.Name.Onion.", "www.name.onion.", nil},
+		{"www." + onionAddr + ".onion.", "www." + onionAddr + ".onion.", nil},
+		{"name.onion.example", "name.onion.example", nil}, // not an onion service
+		{onionAddr + "a.onion.example", onionAddr + "a.onion.example", nil},
+		{"a-" + onionAddr[2:] + ".onion.example", "a-" + onionAddr[2:] + ".onion.example", nil},
 
 		// The terminator of a C string
 		{"example.com\x00", "example.com", nil},
@@ -88,6 +93,8 @@ func TestCheckHost(t *testing.T) {
 		{"fd00::1", "", errInternalHost},
 		{"fe80::1", "", errInternalHost},
 		{"fec0::1", "", errInternalHost},
+		{onionAddr + ".onion.fritz.box", "", errOnionInside},
+		{"www." + strings.ToUpper(onionAddr) + ".Onion.example.", "", errOnionInside},
 		{"LocalHost", "", errInternalHost},
 		{"a.localhost.", "", errInternalHost},
 		{"printer.local", "", errInternalHost},
@@ -109,6 +116,7 @@ func TestBadHostsAreRefused(t *testing.T) {
 		"onion name and a space":  domain("secret.onion "),
 		"port in the name":        domain("secret.example:22"),
 		"internal name":           domain("secret.local"),
+		"onion name and a suffix": domain("secret" + strings.Repeat("a", 50) + ".onion.example"),
 		"internal address":        {0x01, 192, 168, 0, 1},
 	} {
 		t.Run(name, func(t *testing.T) {

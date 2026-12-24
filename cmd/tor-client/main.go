@@ -115,18 +115,6 @@ func main() {
 	}
 }
 
-// listenLoopback listens at an address that only this computer can reach.
-func listenLoopback(addr string) (net.Listener, error) {
-	tcpAddr, err := net.ResolveTCPAddr("tcp", addr)
-	if err != nil {
-		return nil, err
-	}
-	if !tcpAddr.IP.IsLoopback() {
-		return nil, fmt.Errorf("%s is not a loopback address", addr)
-	}
-	return net.ListenTCP("tcp", tcpAddr)
-}
-
 // setupLogging logs to stdout and, if debugLog is not empty, in more detail to
 // that file. The returned file is nil if there is none.
 func setupLogging(debugLog string) (*slog.Logger, *os.File) {
