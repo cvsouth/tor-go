@@ -49,12 +49,25 @@ func transportFlag() func(args []string) (transports, error) {
 			if err != nil {
 				return nil, fmt.Errorf("cannot use the program for %s: %w", names, err)
 			}
+			if isTor(path) {
+				return nil, errors.New("tor is not a program for pluggable transports, and it would connect to the Tor network directly. " +
+					"The one in the Tor Expert Bundle is lyrebird, in the folder pluggable_transports next to tor")
+			}
 			for _, transport := range strings.Split(names, ",") {
 				programs[transport] = path
 			}
 		}
 		return programs, nil
 	}
+}
+
+// isTor reports whether the program is C Tor, going by its name or that of the file that it is
+// a symbolic link to. Without arguments, Tor starts as an ordinary client.
+func isTor(path string) bool {
+	target, _ := filepath.EvalSymlinks(path)
+	return slices.ContainsFunc([]string{path, target}, func(file string) bool {
+		return strings.TrimSuffix(strings.ToLower(filepath.Base(file)), ".exe") == "tor"
+	})
 }
 
 // startPrograms starts the programs that the bridges need. They end with this process.

@@ -19,6 +19,7 @@ func (p *Program) handleLine(line string) error {
 		if args != "1" {
 			return errors.New("it does not speak version 1 of the protocol")
 		}
+		p.speaks.Store(true)
 	case "VERSION-ERROR", "ENV-ERROR", "PROXY-ERROR":
 		return fmt.Errorf("it reports %s", line)
 	case "CMETHOD":
@@ -31,6 +32,9 @@ func (p *Program) handleLine(line string) error {
 		p.log(args)
 	default: // STATUS, or something newer
 		p.logLine(line)
+		if strings.Contains(line, "[notice] Tor ") && !p.speaks.Load() { // The first line of C Tor
+			return fmt.Errorf("%w but Tor itself, which would connect without the bridges", errWrongProgram)
+		}
 	}
 	return nil
 }

@@ -31,6 +31,11 @@ import (
 )
 
 func main() {
+	if os.Getenv("TOR_PT_MANAGED_TRANSPORT_VER") != "" {
+		// Another client was given this one with -transport. Do not start as an ordinary client.
+		fmt.Println("ENV-ERROR this is a Tor client and not a program for pluggable transports")
+		os.Exit(2)
+	}
 	socksAddr := flag.String("socks-addr", "127.0.0.1:9050", "accept connections from applications that use SOCKS or an HTTP proxy at this loopback `address`")
 	dnsAddr := flag.String("dns-addr", "", "also answer DNS questions, by looking names up through Tor, at this loopback `address`, for example 127.0.0.1:9053")
 	debugLog := flag.String("debug-log", "", "write a debug log to `file`. It names your guard and the other relays used, which can show which onion services you visited")
