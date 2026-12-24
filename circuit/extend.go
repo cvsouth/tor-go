@@ -7,7 +7,6 @@ import (
 	"net"
 	"time"
 
-	"github.com/cvsouth/tor-go/cell"
 	"github.com/cvsouth/tor-go/descriptor"
 	"github.com/cvsouth/tor-go/ntor"
 )
@@ -26,7 +25,10 @@ const (
 
 // Extend extends the circuit through an additional relay using EXTEND2/EXTENDED2.
 // Set ExtendByEd25519ID first.
-// The EXTEND2 is sent as a RELAY_EARLY cell (encrypted to the last hop).
+// The EXTEND2 is sent as a RELAY_EARLY cell (encrypted to the last hop). Relays accept only
+// MaxRelayEarly of these, and the first cells of a circuit use them up. So extend a circuit
+// before you send anything else. Without one left, Extend fails and leaves the circuit as
+// it was.
 // Extend must NOT be called after StartReadLoop - the read loop owns cell reading.
 func (c *Circuit) Extend(relayInfo *descriptor.RelayInfo, logger *slog.Logger) error {
 	if logger == nil {
@@ -99,22 +101,19 @@ func (c *Circuit) Extend(relayInfo *descriptor.RelayInfo, logger *slog.Logger) e
 	return nil
 }
 
-// sendExtend2 sends EXTEND2 as RELAY_EARLY. Encrypting and writing are atomic, to prevent
-// another goroutine from interleaving between them.
+// sendExtend2 sends EXTEND2, which relays accept only as RELAY_EARLY. Encrypting and
+// writing are atomic, to prevent another goroutine from interleaving between them.
 func (c *Circuit) sendExtend2(payload []byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	if c.RelayEarlySent >= MaxRelayEarly {
+		return fmt.Errorf("RELAY_EARLY budget exhausted (%d/%d)", c.RelayEarlySent, MaxRelayEarly)
+	}
 	relayCell, err := c.encryptRelayLocked(RelayExtend2, 0, payload)
 	if err != nil {
 		return fmt.Errorf("encrypt: %w", err)
 	}
-	if c.RelayEarlySent >= MaxRelayEarly {
-		return fmt.Errorf("RELAY_EARLY budget exhausted (%d/%d)", c.RelayEarlySent, MaxRelayEarly)
-	}
-	c.RelayEarlySent++
-	earlyCell := cell.NewFixedCell(c.ID, cell.CmdRelayEarly)
-	copy(earlyCell.Payload(), relayCell.Payload())
-	return c.Link.Writer.WriteCell(earlyCell)
+	return c.Link.Writer.WriteCell(relayCell)
 }
 
 // receiveExtended2 waits for an EXTENDED2 relay cell and returns the 64-byte
