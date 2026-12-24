@@ -40,7 +40,7 @@ func (c *deadlineConn) Write(p []byte) (int, error) {
 	}
 	c.mu.Unlock()
 
-	n, err := c.Conn.Write(p)
+	n, err := writeWithin(c.Conn, p)
 	if errors.Is(err, os.ErrDeadlineExceeded) {
 		_ = c.Close()
 		if c.onTimeout != nil {
