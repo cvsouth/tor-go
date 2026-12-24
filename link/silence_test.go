@@ -355,53 +355,46 @@ func TestHadTime(t *testing.T) {
 				l, cells := n.get(testRelay).Link, n.serve(false)
 				done, result := make(chan struct{}), make(chan bool, 1)
 				go func() { result <- l.HadTime(done) }()
-				test := func() cell.Cell { // The next one that has arrived, or nil
+				var last cell.Cell
+				checkTests := func(want int, when string) {
+					t.Helper()
 					synctest.Wait()
+					got := 0
 					for len(cells) > 0 {
 						if c := <-cells; c.Command() == cell.CmdCreateFast {
-							return c
+							last = c
+							got++
 						}
 					}
-					return nil
-				}
-				answer := func(test cell.Cell) {
-					t.Helper()
-					if test == nil {
-						t.Fatal("relay was not tested")
+					if got != want || len(result) != 0 {
+						t.Errorf("%s: relay got %d more tests, want %d; HadTime has returned: %v", when, got, want, len(result) != 0)
 					}
-					_, _ = n.relays[0].Write(cell.NewFixedCell(test.CircID(), cell.CmdCreatedFast))
 				}
+				answer := func() { _, _ = n.relays[0].Write(cell.NewFixedCell(last.CircID(), cell.CmdCreatedFast)) }
 
-				first := test()
-				time.Sleep(20 * time.Second) // Something holds the test up, and what was sent before it
-				if test() != nil {
-					t.Error("relay got a second test before it answered the first")
-				}
-				answer(first)
+				checkTests(1, "at the start")
+				time.Sleep(20 * time.Second) // Something holds up the test and what was sent before it
+				checkTests(0, "before the answer")
+				answer()
 				time.Sleep(10*time.Second - time.Millisecond)
-				if test() != nil || len(result) != 0 {
-					t.Error("relay had less than 10 seconds")
-				}
+				checkTests(0, "just before the relay had 10 seconds")
 				if end == "not needed any more" {
 					close(done)
+					time.Sleep(time.Millisecond)
+				} else {
+					time.Sleep(time.Millisecond)
+					checkTests(1, "after 10 seconds")
 				}
-				time.Sleep(time.Millisecond)
-				switch second := test(); end {
-				case "second test is answered":
-					answer(second)
-				case "link ends":
-					time.Sleep(time.Hour)
-					if second == nil || len(result) != 0 {
-						t.Error("relay counts as having had time without an answer")
-					}
-					_ = l.Close()
-				default:
-					if second != nil {
-						t.Error("relay was tested although nobody needs it")
-					}
+				if end == "second test is answered" {
+					answer()
 				}
-				if got := <-result; got != (end == "second test is answered") {
-					t.Errorf("HadTime returned %v", got)
+				synctest.Wait()
+				if want := end != "link ends"; (len(result) != 0) != want {
+					t.Errorf("HadTime has returned: %v, want %v", !want, want)
+				}
+				_ = l.Close()
+				if got, want := <-result, end == "second test is answered"; got != want {
+					t.Errorf("HadTime returned %v, want %v", got, want)
 				}
 			})
 		})
