@@ -41,7 +41,7 @@ func ResolveContext(ctx context.Context, circ *circuit.Circuit, name string) ([]
 	if namesOnionService(name) {
 		return nil, errors.New(".onion names have no address, and an exit relay must not learn them")
 	}
-	s, err := request(circ, circuit.RelayResolve, append([]byte(name), 0))
+	s, err := request(ctx, circ, circuit.RelayResolve, append([]byte(name), 0))
 	if err != nil {
 		return nil, err
 	}
