@@ -1,0 +1,426 @@
+package pt
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+var bridgeAddr = netip.MustParseAddrPort("192.0.2.77:9001")
+
+// logBuffer is what a program was logged with.
+type logBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *logBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// startTest starts the test binary as a transport program that behaves as mode says.
+func startTest(t *testing.T, mode string) (*Program, *logBuffer) {
+	t.Helper()
+	t.Setenv(modeVariable, mode)
+	t.Setenv("TOR_PT_PROXY", "socks5://192.0.2.1:1")
+	path, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := &logBuffer{}
+	p := Start(path, []string{"fake", "other"}, "/state dir", slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(p.Close)
+	return p, logs
+}
+
+// greet connects to a bridge and returns what the program has understood.
+func greet(t *testing.T, p *Program, addr netip.AddrPort, args string) string {
+	t.Helper()
+	conn, err := p.Dial(new(net.Dialer), "fake", addr, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	// The first bytes to the bridge may be on their way before the greeting is read.
+	if _, err := conn.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.(*net.TCPConn).CloseWrite()
+	got, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	greeting, echo, _ := strings.Cut(string(got), "\n")
+	if echo != "hello" {
+		t.Errorf("the bridge got %q", echo)
+	}
+	return greeting
+}
+
+func TestDial(t *testing.T) {
+	p, logs := startTest(t, "works")
+	long := strings.Repeat("0123456789", 51)
+	ipv6 := netip.MustParseAddrPort("[2001:db8::77]:443")
+	for _, test := range []struct {
+		addr       netip.AddrPort
+		args, want string
+	}{
+		{bridgeAddr, "", `0501 00 192.0.2.77:9001 "" ""`},
+		{ipv6, "", `0501 00 [2001:db8::77]:443 "" ""`},
+		{bridgeAddr, "cert=x;iat-mode=0", `0502 0002 192.0.2.77:9001 "cert=x;iat-mode=0" "\x00"`},
+		{bridgeAddr, long[:255], fmt.Sprintf(`0502 0002 192.0.2.77:9001 %q "\x00"`, long[:255])},
+		{bridgeAddr, long[:256], fmt.Sprintf(`0502 0002 192.0.2.77:9001 %q "5"`, long[:255])},
+		{bridgeAddr, long, fmt.Sprintf(`0502 0002 192.0.2.77:9001 %q %q`, long[:255], long[255:])},
+	} {
+		if got := greet(t, p, test.addr, test.args); got != test.want {
+			t.Errorf("the program got %s, want %s", got, test.want)
+		}
+	}
+	if _, err := p.Dial(new(net.Dialer), "fake", bridgeAddr, long+"1"); err == nil {
+		t.Error("arguments that do not fit into SOCKS5: no error")
+	}
+	for _, transport := range []string{"other", "unknown"} {
+		if _, err := p.Dial(new(net.Dialer), transport, bridgeAddr, ""); err == nil || !strings.Contains(err.Error(), "does not offer") {
+			t.Errorf("transport %s: %v", transport, err)
+		}
+	}
+
+	p.Close()
+	if _, err := p.Dial(new(net.Dialer), "fake", bridgeAddr, ""); err == nil {
+		t.Error("connected through a program that has ended")
+	}
+	for _, want := range []string{
+		`level=INFO msg="pluggable transport program: wants \"fake,other\" in\n/state dir"`,
+		`level=WARN msg="pluggable transport program: unquoted"`,
+		`level=WARN msg="pluggable transport program cannot offer a transport"`,
+		`"SOMETHING-NEW x"`, "TYPE=version", "text on standard error",
+	} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("the log does not have %s:\n%s", want, logs)
+		}
+	}
+}
+
+// TestDialAnswers has programs answer in unusual ways.
+func TestDialAnswers(t *testing.T) {
+	for _, test := range []struct{ mode, args, want, wantErr string }{
+		{"answers with a name", "key=secret", `0502 0002 192.0.2.77:9001 "key=secret" "\x00"`, ""},
+		{"answers with IPv6", "key=secret", `0502 0002 192.0.2.77:9001 "key=secret" "\x00"`, ""},
+		{"takes no arguments", "key=secret", `0502 0002 192.0.2.77:9001 "" ""`, ""}, // C Tor goes on without them, too
+		{"refuses arguments", "key=secret", "", "refuses the arguments"},
+		{"wants a password", "", "", "without a password"},
+		{"bridge refuses", "key=secret", "", "connection refused"},
+	} {
+		t.Run(test.mode, func(t *testing.T) {
+			p, _ := startTest(t, test.mode)
+			if test.wantErr == "" {
+				if got := greet(t, p, bridgeAddr, test.args); got != test.want {
+					t.Errorf("the program got %s, want %s", got, test.want)
+				}
+				return
+			}
+			_, err := p.Dial(new(net.Dialer), "fake", bridgeAddr, test.args)
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Errorf("error %v, want %q", err, test.wantErr)
+			} else if strings.Contains(err.Error(), "77") || strings.Contains(err.Error(), "secret") {
+				t.Errorf("the error says which bridge it is: %v", err)
+			}
+		})
+	}
+}
+
+// TestProgramsThatFail starts programs that cannot be used. They are started again, and
+// connections fail.
+func TestProgramsThatFail(t *testing.T) {
+	for mode, want := range map[string]string{
+		"ends at once":                "exit status 3",
+		"another version":             "does not speak version 1",
+		"no version":                  "VERSION-ERROR no-version",
+		"error in environment":        "ENV-ERROR no state directory",
+		"SOCKS4":                      "socks4",
+		"address of another computer": "not on this computer",
+		"incomplete line":             "incomplete CMETHOD",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			_, logs := startTest(t, mode)
+			waitForRestarts(t, logs, 2)
+			for _, want := range []string{want, "in=10ms", "in=20ms"} {
+				if !strings.Contains(logs.String(), want) {
+					t.Errorf("the log does not have %q:\n%s", want, logs)
+				}
+			}
+		})
+	}
+
+	p := Start("/no such program", []string{"fake"}, "", slog.New(slog.DiscardHandler))
+	began := time.Now()
+	p.Close()
+	if took := time.Since(began); took > 10*time.Second {
+		t.Errorf("a program that does not exist was given up after %v", took)
+	}
+}
+
+func waitFor(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); !done(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no %s after 30 seconds", what)
+		}
+	}
+}
+
+// waitForRestarts waits until a program has ended n times. After that, there is no address
+// left at which it took connections.
+func waitForRestarts(t *testing.T, logs *logBuffer, n int) {
+	t.Helper()
+	waitFor(t, "restart", func() bool { return strings.Count(logs.String(), "starting it again") >= n })
+}
+
+// TestRestart uses a program that dies while it is used. A connection that is made while it
+// is away waits for it.
+func TestRestart(t *testing.T) {
+	p, logs := startTest(t, "dies")
+	for n := range 3 {
+		conn, err := p.Dial(new(net.Dialer), "fake", bridgeAddr, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, conn) // until the program dies
+		_ = conn.Close()
+		waitForRestarts(t, logs, n+1)
+	}
+}
+
+// TestDeathIsNoticedLater connects when the program has died, but this is not known yet. The
+// old address refuses connections then, or takes one and closes it.
+func TestDeathIsNoticedLater(t *testing.T) {
+	for name, accepts := range map[string]bool{"refuses": false, "closes": true} {
+		t.Run(name, func(t *testing.T) {
+			p, _ := startTest(t, "works")
+			works, _, err := p.proxyFor("fake")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = ln.Close() }()
+			tried := make(chan struct{})
+			if accepts {
+				go func() {
+					defer close(tried)
+					if conn, err := ln.Accept(); err == nil {
+						_ = conn.Close()
+					}
+				}()
+			} else {
+				_ = ln.Close()
+				time.AfterFunc(50*time.Millisecond, func() { close(tried) })
+			}
+			set := func(addr netip.AddrPort) {
+				p.setReady(false)
+				p.mu.Lock()
+				p.methods["fake"] = addr
+				p.mu.Unlock()
+				p.setReady(true)
+			}
+			set(ln.Addr().(*net.TCPAddr).AddrPort())
+			go func() {
+				<-tried
+				set(works)
+			}()
+			conn, err := p.Dial(new(net.Dialer), "fake", bridgeAddr, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = conn.Close()
+		})
+	}
+}
+
+// TestConnectTimeout has a program that does not answer, and one with a slow bridge: once
+// it is connected, the bridge can take as long as it wants.
+func TestConnectTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, program := net.Pipe()
+		go serveSOCKS(program, "never connects")
+		began := time.Now()
+		if err := connect(conn, bridgeAddr, "x"); err == nil || time.Since(began) != connectTimeout {
+			t.Errorf("error after %v: %v", time.Since(began), err)
+		}
+		_ = conn.Close()
+
+		conn, program = net.Pipe()
+		go serveSOCKS(program, "slow bridge")
+		if err := connect(conn, bridgeAddr, "x"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(conn, make([]byte, 10)); err != nil {
+			t.Errorf("read from a slow bridge: %v", err)
+		}
+		_ = conn.Close()
+	})
+}
+
+func TestProgramThatIsNeverReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &Program{ctx: t.Context(), changed: make(chan struct{})}
+		if _, err := p.Dial(new(net.Dialer), "fake", bridgeAddr, ""); err == nil || !strings.Contains(err.Error(), "has not started") {
+			t.Errorf("error is %v", err)
+		}
+	})
+}
+
+// TestClose ends programs of both kinds: those that end when their input is closed, and
+// others, which get SIGTERM. Both have the time to end by themselves. Windows has no
+// SIGTERM, so there the others are killed.
+func TestClose(t *testing.T) {
+	for _, mode := range []string{"works", "ignores its input"} {
+		t.Run(mode, func(t *testing.T) {
+			p, logs := startTest(t, mode)
+			conn, err := p.Dial(new(net.Dialer), "fake", bridgeAddr, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close() }()
+			began := time.Now()
+			p.Close()
+			if took := time.Since(began); took > 10*time.Second {
+				t.Errorf("Close took %v", took)
+			}
+			// The end of the process closes the connection.
+			_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+			if _, err := io.Copy(io.Discard, conn); os.IsTimeout(err) {
+				t.Error("the program still runs")
+			}
+			if !strings.Contains(logs.String(), "goodbye") && (mode == "works" || runtime.GOOS != "windows") {
+				t.Errorf("the program could not end by itself:\n%s", logs)
+			}
+			if strings.Contains(logs.String(), "starting it again") {
+				t.Errorf("the program was started again:\n%s", logs)
+			}
+		})
+	}
+}
+
+// dyingClient is a client that starts a program, writes where it listens, and waits to be
+// killed.
+func dyingClient(program string) {
+	_ = os.Setenv(modeVariable, program)
+	path, _ := os.Executable()
+	p := Start(path, []string{"fake"}, "", slog.New(slog.DiscardHandler))
+	addr, _, err := p.proxyFor("fake")
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(addr)
+	time.Sleep(time.Hour)
+}
+
+// TestProgramEndsWithKilledClient kills a client, which can do nothing about its program
+// then. This must work on all systems. Linux also ends one that does not look at its input.
+func TestProgramEndsWithKilledClient(t *testing.T) {
+	for _, mode := range []string{"works", "ignores its input"} {
+		if mode == "works" || runtime.GOOS == "linux" {
+			t.Run(mode, func(t *testing.T) { testKilledClient(t, mode) })
+		}
+	}
+}
+
+func testKilledClient(t *testing.T, program string) {
+	path, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := exec.Command(path)
+	client.Env = append(os.Environ(), modeVariable+"=client that dies: "+program)
+	out, err := client.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var addr string
+	_, err = fmt.Fscanln(out, &addr)
+	conn, dialErr := net.Dial("tcp", addr)
+	_ = client.Process.Kill()
+	_ = client.Wait()
+	if err != nil || dialErr != nil {
+		t.Fatalf("connect to the program: %v, %v", err, dialErr)
+	}
+	defer func() { _ = conn.Close() }()
+	waitFor(t, "end of the program", func() bool {
+		c, err := net.DialTimeout("tcp", addr, time.Second)
+		if err == nil {
+			_ = c.Close()
+		}
+		return err != nil
+	})
+}
+
+func TestEnvironment(t *testing.T) {
+	p := &Program{transports: []string{"obfs4", "webtunnel"}, stateDir: "/state"}
+	got := p.environment([]string{"PATH=/bin", "TOR_PT_PROXY=x", "tor_pt_client_transports=y", "HOME=/h"})
+	want := []string{"PATH=/bin", "HOME=/h", "TOR_PT_MANAGED_TRANSPORT_VER=1", "TOR_PT_CLIENT_TRANSPORTS=obfs4,webtunnel",
+		"TOR_PT_STATE_LOCATION=/state", "TOR_PT_EXIT_ON_STDIN_CLOSE=1"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if runtime.GOOS == "windows" && processAttributes() == nil {
+		t.Error("the program would open a window")
+	}
+}
+
+func TestLineWriter(t *testing.T) {
+	var lines []string
+	w := &lineWriter{line: func(line string) { lines = append(lines, line) }}
+	long := strings.Repeat("x", maxLine)
+	for _, part := range []string{"one\ntw", "o\r\n\nthr", "", "ee", "\n", long, "y", "y\nfour\nfive"} {
+		if n, err := w.Write([]byte(part)); n != len(part) || err != nil {
+			t.Errorf("Write: %d, %v", n, err)
+		}
+	}
+	if want := []string{"one", "two", "", "three", long, "four"}; !slices.Equal(lines, want) {
+		t.Errorf("got %.100q, want %.100q", lines, want)
+	}
+}
+
+func FuzzHandleLine(f *testing.F) {
+	f.Add(`VERSION 1`)
+	f.Add(`CMETHOD fake socks5 127.0.0.1:1`)
+	f.Add(`CMETHOD fake socks5 [::1]:1`)
+	f.Add(`LOG SEVERITY=error MESSAGE="a \"b\" \303\244\n"`)
+	f.Add(`STATUS TYPE=version VERSION="1" x=y =`)
+	f.Fuzz(func(t *testing.T, line string) {
+		p := &Program{logger: slog.New(slog.DiscardHandler), methods: make(map[string]netip.AddrPort), changed: make(chan struct{})}
+		p.ctx = t.Context()
+		_ = p.handleLine(line)
+		for name, addr := range p.methods {
+			if !addr.Addr().IsLoopback() {
+				t.Errorf("transport %q is at %v", name, addr)
+			}
+		}
+	})
+}

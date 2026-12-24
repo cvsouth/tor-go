@@ -1,0 +1,185 @@
+// Package pt runs pluggable transports: programs that disguise the connection to a bridge,
+// for example lyrebird for obfs4. It starts them and connects through them by the "managed
+// proxy" protocol of pt-spec, version 1, as C Tor does.
+package pt
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	// readyTimeout is how long to wait for a program that is starting. It normally takes
+	// far less than a second.
+	readyTimeout = 10 * time.Second
+	// stopTimeout is how long a program that was told to end may take for it.
+	stopTimeout = time.Second
+	// maxRestartDelay limits the wait before a program that has ended is started again. C
+	// Tor waits a second each time. Here the wait grows, for a program that cannot work.
+	maxRestartDelay = time.Minute
+)
+
+var minRestartDelay = time.Second // Changed by tests
+
+// Program is a program that offers transports. It is started again whenever it ends.
+type Program struct {
+	path       string
+	name       string // For logs
+	transports []string
+	stateDir   string
+	logger     *slog.Logger
+
+	ctx    context.Context // Done when the program is to end for good
+	cancel func()
+	ended  chan struct{} // Closed when it has
+
+	mu      sync.Mutex
+	methods map[string]netip.AddrPort // Where it takes connections for each transport
+	ready   bool                      // Whether methods is complete
+	changed chan struct{}             // Closed when ready changes
+}
+
+// Start starts the program at path for the transports. It may keep files in stateDir.
+func Start(path string, transports []string, stateDir string, logger *slog.Logger) *Program {
+	p := &Program{
+		path: path, name: filepath.Base(path), transports: transports, stateDir: stateDir, logger: logger,
+		ended: make(chan struct{}), methods: make(map[string]netip.AddrPort), changed: make(chan struct{}),
+	}
+	p.ctx, p.cancel = context.WithCancel(context.Background())
+	go p.keepRunning()
+	return p
+}
+
+// Close ends the program and waits for it. If the client dies without calling it, the
+// program ends too, because its standard input is closed then.
+func (p *Program) Close() {
+	p.cancel()
+	<-p.ended
+}
+
+func (p *Program) keepRunning() {
+	defer close(p.ended)
+	runtime.LockOSThread() // Linux ends the program with the thread that has started it
+	defer runtime.UnlockOSThread()
+	delay := minRestartDelay
+	for {
+		began := time.Now()
+		err := p.run()
+		if p.ctx.Err() != nil {
+			return
+		}
+		if time.Since(began) > maxRestartDelay {
+			delay = minRestartDelay
+		}
+		p.logger.Warn("pluggable transport program ended, starting it again", "program", p.name, "err", err, "in", delay)
+		select {
+		case <-time.After(delay):
+		case <-p.ctx.Done():
+			return
+		}
+		delay = min(2*delay, maxRestartDelay)
+	}
+}
+
+// run runs the program until it ends, it breaks the protocol, or p.ctx is done.
+func (p *Program) run() error {
+	ctx, cancel := context.WithCancelCause(p.ctx)
+	defer cancel(nil)
+	cmd := exec.CommandContext(ctx, p.path)
+	cmd.Env = p.environment(os.Environ())
+	cmd.SysProcAttr = processAttributes()
+	cmd.Stdout = &lineWriter{line: func(line string) {
+		if err := p.handleLine(line); err != nil {
+			cancel(err)
+		}
+	}}
+	cmd.Stderr = &lineWriter{line: p.logLine}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	// The steps of pt-spec to end a program: close its input, SIGTERM, and SIGKILL. The
+	// last one is up to cmd.Wait. Windows only has the first one and the last one.
+	cmd.WaitDelay = 2 * stopTimeout
+	cmd.Cancel = func() error {
+		time.AfterFunc(stopTimeout, func() { _ = cmd.Process.Signal(syscall.SIGTERM) })
+		return stdin.Close()
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	err = cmd.Wait()
+	p.setReady(false)
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	if err == nil {
+		err = errors.New("it reported no error")
+	}
+	return err
+}
+
+// environment returns the environment for the program: that of the client, with what
+// pt-spec says to tell it.
+func (p *Program) environment(own []string) []string {
+	var env []string
+	for _, v := range own {
+		if !strings.HasPrefix(strings.ToUpper(v), "TOR_PT_") {
+			env = append(env, v)
+		}
+	}
+	return append(env,
+		"TOR_PT_MANAGED_TRANSPORT_VER=1",
+		"TOR_PT_CLIENT_TRANSPORTS="+strings.Join(p.transports, ","),
+		"TOR_PT_STATE_LOCATION="+p.stateDir,
+		"TOR_PT_EXIT_ON_STDIN_CLOSE=1",
+	)
+}
+
+// setReady notes whether the program has said all about its transports.
+func (p *Program) setReady(ready bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !ready {
+		clear(p.methods)
+	}
+	p.ready = ready
+	close(p.changed)
+	p.changed = make(chan struct{})
+}
+
+// proxyFor returns the address at which the program takes connections for the transport.
+// If the program is starting, it waits for that. The channel is closed when it has ended.
+func (p *Program) proxyFor(transport string) (netip.AddrPort, <-chan struct{}, error) {
+	timeout := time.NewTimer(readyTimeout)
+	defer timeout.Stop()
+	for {
+		p.mu.Lock()
+		addr, ready, changed := p.methods[transport], p.ready, p.changed
+		p.mu.Unlock()
+		switch {
+		case addr.IsValid():
+			return addr, changed, nil
+		case ready:
+			return netip.AddrPort{}, nil, fmt.Errorf("%s does not offer the transport", p.name)
+		}
+		select {
+		case <-changed:
+		case <-timeout.C:
+			return netip.AddrPort{}, nil, fmt.Errorf("%s has not started to work as a program for pluggable transports", p.name)
+		case <-p.ctx.Done():
+			return netip.AddrPort{}, nil, fmt.Errorf("%s was ended", p.name)
+		}
+	}
+}
