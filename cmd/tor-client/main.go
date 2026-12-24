@@ -30,7 +30,7 @@ import (
 )
 
 func main() {
-	socksAddr := flag.String("socks-addr", "127.0.0.1:9050", "accept SOCKS5 connections at this loopback `address`")
+	socksAddr := flag.String("socks-addr", "127.0.0.1:9050", "accept SOCKS connections at this loopback `address`")
 	debugLog := flag.String("debug-log", "", "write a debug log to `file`. It names your guard and the other relays used, which can show which onion services you visited")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()

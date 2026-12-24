@@ -11,6 +11,9 @@ import (
 // can be an unusual form of an IPv4 address, such as 0x7f.1.
 var hostName = regexp.MustCompile(`^([0-9A-Za-z][0-9A-Za-z_-]*\.)*[A-Za-z][0-9A-Za-z_-]*\.*$`)
 
+// maxHostLen is how long a name can be in DNS, in SOCKS5 and in C Tor.
+const maxHostLen = 255
+
 // internalPrefixes are the addresses that are not on the Internet, as in C Tor's
 // tor_addr_is_internal.
 var internalPrefixes = []netip.Prefix{
@@ -46,7 +49,7 @@ func checkHost(host string) (string, error) {
 		return checkAddr(addr.Unmap())
 	}
 
-	if !hostName.MatchString(host) {
+	if len(host) > maxHostLen || !hostName.MatchString(host) {
 		return "", errBadHost
 	}
 	host = strings.ToLower(host)
