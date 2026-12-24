@@ -216,6 +216,31 @@ func TestUploadsDoNotDelayOthers(t *testing.T) {
 	}
 }
 
+// A cell of another stream must not overtake cells of its circuit that are encrypted
+// already and wait for the link. The relay could not decrypt any of them.
+func TestSmallWriteDoesNotOvertake(t *testing.T) {
+	n := newFakeNet(t)
+	c, fc := n.buildCircuit(t, exit+1)
+	c.StartReadLoop()
+	large, small := begin(t, c), begin(t, c)
+	for range 40 {
+		n.toRelay.mu.Lock()
+		done := make(chan error, 1)
+		go func() { done <- write(large, 8) }()
+		time.Sleep(time.Millisecond) // until it waits for the link
+		n.toRelay.mu.Unlock()
+		if _, err := small.Write([]byte("x")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		for range 9 {
+			fc.next(t, circuit.RelayData)
+		}
+	}
+}
+
 // uploadSizes are the sizes of the writes of TestConcurrentWritesStayInOrder.
 var uploadSizes = []int{1, 498, 499, 5000, 20000}
 
