@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -29,8 +30,11 @@ import (
 )
 
 func main() {
-	socksAddr := flag.String("socks-addr", "127.0.0.1:9050", "accept SOCKS5 connections at this loopback `address`")
+	socksAddr := flag.String("socks-addr", "127.0.0.1:9050", "accept SOCKS connections at this loopback `address`")
 	debugLog := flag.String("debug-log", "", "write a debug log to `file`. It names your guard and the other relays used, which can show which onion services you visited")
+	onionAuthDir := flag.String("onion-auth-dir", "", "read your keys for onion services with client authorization from the files in `directory`, which have the format of C Tor's ClientOnionAuthDir")
+	onionAuthKey := flag.String("onion-auth-key", "", "print your public key for the onion service with this `address`, which its owner needs to let you in, and exit. If there is no key in -onion-auth-dir, one is made")
+	extendedErrors := flag.Bool("socks-extended-errors", false, "tell applications with the SOCKS5 replies 0xF4 and 0xF5 that a key for an onion service is missing or wrong")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 	if flag.NArg() > 0 { // Most likely a flag without its dash
@@ -41,6 +45,9 @@ func main() {
 	if *showVersion {
 		fmt.Printf("Daphne Tor Client %s\n", currentVersion())
 		return
+	}
+	if *onionAuthKey != "" {
+		os.Exit(runOnionAuthKey(*onionAuthDir, *onionAuthKey, os.Stdout, os.Stderr))
 	}
 
 	// First of all, so that no other program can take the port while the client
@@ -54,6 +61,11 @@ func main() {
 	logger, logFile := setupLogging(*debugLog)
 	defer func() { _ = logFile.Close() }()
 	slog.SetDefault(logger) // Some messages go to the default logger
+	keys, err := openOnionKeys(*onionAuthDir, logger)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 
 	fmt.Printf("=== Daphne Tor Client %s ===\n", currentVersion())
 	fmt.Println()
@@ -73,11 +85,11 @@ func main() {
 			saveMicrodescriptors(consensus, cache, logger)
 		}, hasNetwork, requests)
 	}()
-	pool := circpool.NewPool(&poolBuilder{cb: cb, started: requests.started}, circpool.PoolConfig{Size: 3, Logger: logger})
+	pool := circpool.NewPool(&poolBuilder{cb: cb, requests: requests}, circpool.PoolConfig{Size: 3, Logger: logger})
 	assigner := circpool.NewAssigner(pool)
 
 	// It runs from the beginning, as startUp has to know of requests. They wait.
-	if err := runSOCKSProxy(ln, pool, assigner, cb, requests, logger); err != nil {
+	if err := runSOCKSProxy(ln, pool, assigner, cb, requests, keys, *extendedErrors, logger); err != nil {
 		fmt.Fprintf(os.Stderr, "SOCKS5 server error: %v\n", err)
 		_ = logFile.Close()
 		os.Exit(1)
@@ -253,11 +265,13 @@ func fetchNewerConsensus(
 	fmt.Println("Fetching consensus...")
 	best, held, expired := current, current, 0
 	var bestData *bootstrapData
+	var errs []error // one for each server, nil if it sent something valid
 	for server := range inTurn(servers) {
 		data, consensus, err := fetchVerified(server, held, fetch, verify)
 		if errors.Is(err, directory.ErrBadDiff) {
 			held = nil
 		}
+		errs = append(errs, err)
 		if err != nil {
 			logger.Warn("consensus fetch failed", "directory", server.name, "error", err)
 			continue
@@ -280,13 +294,23 @@ func fetchNewerConsensus(
 
 	switch {
 	case best == nil, best == current && (expired == 0 || checkClock(current) == nil):
-		return nil, errors.New("no directory supplied a valid new consensus")
+		return nil, notSupplied(errs)
 	case !best.ReasonablyLive():
 		return nil, checkClock(best)
 	case best == current:
 		return current, nil
 	}
 	return cacheConsensus(best, bestData, cache, logger), nil
+}
+
+// notSupplied returns the error for when no server supplied a valid new consensus, given
+// what became of each. It wraps errNotConnected if none could be reached.
+func notSupplied(errs []error) error {
+	err := errors.New("no directory supplied a valid new consensus")
+	if slices.ContainsFunc(errs, func(err error) bool { return !errors.Is(err, errNotConnected) }) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", err, errNotConnected)
 }
 
 // fetchVerified fetches a consensus from the server and verifies it.
@@ -485,18 +509,21 @@ func sayReady(proxy net.Addr) {
 // stop, and then returns nil.
 func runSOCKSProxy(
 	ln net.Listener, pool *circpool.Pool, assigner *circpool.Assigner, cb *circuitBuilder,
-	requests *appRequests, logger *slog.Logger,
+	requests *appRequests, keys *onionKeys, extendedErrors bool, logger *slog.Logger,
 ) error {
 	fmt.Printf("\nStarting SOCKS5 proxy on %s...\n", ln.Addr())
 
-	onions := newOnionClient(cb, logger)
+	onions := newOnionClient(cb, requests, logger)
+	onions.ClientKey = keys.find
 	srv := &socks.Server{
 		Logger:   logger,
 		Assigner: assigner,
-		OnionDialer: func(req circpool.Request) (io.ReadWriteCloser, error) {
-			return onions.Connect(req.Host, req.Port, req.Isolation)
+		OnionDialContext: func(ctx context.Context, req circpool.Request) (io.ReadWriteCloser, error) {
+			conn, err := onions.ConnectContext(ctx, req.Host, req.Port, req.Isolation)
+			return conn, keys.explain(err)
 		},
-		WaitReady: requests.wait,
+		ExtendedErrors: extendedErrors,
+		WaitReady:      requests.wait,
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -517,8 +544,8 @@ func runSOCKSProxy(
 	return nil
 }
 
-func newOnionClient(cb *circuitBuilder, logger *slog.Logger) *onion.Client {
-	onions := onion.NewClient(cb, cb.currentConsensus, logger)
+func newOnionClient(cb *circuitBuilder, requests *appRequests, logger *slog.Logger) *onion.Client {
+	onions := onion.NewClient(cb, func() *directory.Consensus { return requests.freshConsensus(cb, true) }, logger)
 	onions.SecondLink = cb.links.MayBeSecond
 	return onions
 }
@@ -537,8 +564,8 @@ func relayInfoFromConsensus(relay *directory.Relay) *descriptor.RelayInfo {
 // poolBuilder wraps circuitBuilder to implement circpool.ExitBuilder.
 // It builds circuits with a random exit that allows the port.
 type poolBuilder struct {
-	cb      *circuitBuilder
-	started <-chan struct{} // if not nil, builds wait until it is closed
+	cb       *circuitBuilder
+	requests *appRequests // if not nil, builds wait until the client has what it needs
 }
 
 func (pb *poolBuilder) Build() (*circuit.Circuit, io.Closer, error) {
@@ -547,8 +574,9 @@ func (pb *poolBuilder) Build() (*circuit.Circuit, io.Closer, error) {
 }
 
 func (pb *poolBuilder) BuildExit(port uint16) (*circuit.Circuit, io.Closer, func(uint16) bool, error) {
-	if pb.started != nil {
-		<-pb.started
+	if pb.requests != nil {
+		<-pb.requests.started
+		pb.requests.freshConsensus(pb.cb, false)
 	}
 	built, exit, err := pb.cb.buildOrdinaryCircuit(buildAttempts, func(consensus *directory.Consensus, guard *directory.Relay) (*directory.Relay, error) {
 		return selectExit(consensus, port, guard)
@@ -630,17 +658,17 @@ const defaultSlowAttempt = 3 * time.Second
 // vanguards-lite has for clients: guard, second-layer relay, rendezvous point; or
 // guard, second-layer relay, middle, target.
 func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
-	return cb.buildOnionCircuit(nil, target)
+	return cb.BuildCircuitContext(context.Background(), nil, target)
 }
 
 // ExtendCircuit implements onion.Extender.
 func (cb *circuitBuilder) ExtendCircuit(built *onion.BuiltCircuit, target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
-	return cb.buildOnionCircuit(built, target)
+	return cb.BuildCircuitContext(context.Background(), built, target)
 }
 
-// buildOnionCircuit makes the first attempt to reach target with ready, a circuit
-// without a target, if that is not nil.
-func (cb *circuitBuilder) buildOnionCircuit(ready *onion.BuiltCircuit, target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
+// BuildCircuitContext implements onion.ContextBuilder. It makes the first attempt to reach
+// target with ready, a circuit without a target, if that is not nil.
+func (cb *circuitBuilder) BuildCircuitContext(ctx context.Context, ready *onion.BuiltCircuit, target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
 	begun := make(chan *onion.BuiltCircuit, 1)
 	if ready != nil {
 		begun <- ready
@@ -656,17 +684,17 @@ func (cb *circuitBuilder) buildOnionCircuit(ready *onion.BuiltCircuit, target *d
 		return nil, fmt.Errorf("%w: %w", onion.ErrNoEntry, checkClock(c))
 	}
 	if target == nil {
-		return cb.build(circuitAttempts{left: buildAttempts}, func() (*unfinishedCircuit, error) {
+		return cb.build(circuitAttempts{left: buildAttempts}.until(ctx), func() (*unfinishedCircuit, error) {
 			return cb.beginOnionCircuit(nil)
 		})
 	}
 	// The part that the target has no influence on is built first, with attempts of its
 	// own.
-	return cb.build(toTarget, func() (*unfinishedCircuit, error) {
+	return cb.build(toTarget.until(ctx), func() (*unfinishedCircuit, error) {
 		built, ok := <-begun
 		if !ok {
 			var err error
-			built, err = cb.build(toMiddle, func() (*unfinishedCircuit, error) {
+			built, err = cb.build(toMiddle.until(ctx), func() (*unfinishedCircuit, error) {
 				return cb.beginOnionCircuit(&target.NodeID)
 			})
 			if err != nil {
@@ -745,6 +773,8 @@ func (cb *circuitBuilder) build(attempts circuitAttempts, begin func() (*unfinis
 			go cb.attempt(begin, created, results, done)
 		}
 		select {
+		case <-attempts.stop:
+			attempts.left, attempts.stop = 0, nil
 		case <-slow.C:
 			attempts.slow()
 		case <-created:
@@ -817,10 +847,17 @@ type circuitAttempts struct {
 	running int
 	left    int // circuits that may still be begun; one more may come if it is 0
 
-	slowGuard     time.Duration // give up if a guard takes longer to fail; never if 0
+	stop          <-chan struct{} // no more may be begun after it is closed; nil if it never is
+	slowGuard     time.Duration   // give up if a guard takes longer to fail; never if 0
 	beginFailures int
 	failures      int // of circuits that were begun
 	lastFailure   time.Time
+}
+
+// until returns a with stop set, so that no attempts are begun when ctx is done.
+func (a circuitAttempts) until(ctx context.Context) circuitAttempts {
+	a.stop = ctx.Done()
+	return a
 }
 
 // start reports whether to make another attempt now.

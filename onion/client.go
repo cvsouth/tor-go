@@ -2,6 +2,7 @@ package onion
 
 import (
 	"context"
+	"crypto/ecdh"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +26,12 @@ const (
 	// maxUnused is how many services without open streams a Client remembers. How
 	// many have open streams is up to the caller.
 	maxUnused = 64
+	// attemptGrace is how long an attempt to connect to a service goes on when nobody
+	// waits for it any more. Those who give up often try again at once, as a browser does
+	// when the user reloads a page, and need not start from the beginning then. In this
+	// time, an attempt hardly begins more circuits than the three of its start. There can
+	// be maxUnused such attempts.
+	attemptGrace = 2 * time.Second
 )
 
 // Client connects to onion services. It keeps the descriptor and the rendezvous
@@ -35,6 +42,13 @@ type Client struct {
 	// client can create, and the Client then keeps within that. It must not call the
 	// Client. Set it before the first call of Connect.
 	SecondLink func() bool
+
+	// ClientKey, if set, returns the client's X25519 key for a service with client
+	// authorization, or nil if there is none. It is called with the public key from the
+	// service's address, as DecodeOnion returns it, each time such a service is looked
+	// up. The key is for the streams of all isolation tokens. It must not call the Client.
+	// Set it before the first call of Connect.
+	ClientKey func(service [32]byte) *ecdh.PrivateKey
 
 	builder   CircuitBuilder
 	consensus func() *directory.Consensus
@@ -58,7 +72,7 @@ type serviceKey struct {
 
 // service is what a Client knows about a service. Client.mu guards it.
 type service struct {
-	desc    *ConnectResult // The one that worked last; nil while connecting for the first time
+	desc    *ConnectResult // The last one fetched; nil if there is none yet
 	circuit *sharedCircuit // Takes new streams; nil if there is none
 	lastUse time.Time      // When a stream was last put on circuit
 }
@@ -69,16 +83,19 @@ type sharedCircuit struct {
 	ready   chan struct{} // Closed when the rendezvous is over and built or err is set
 	built   *BuiltCircuit
 	err     error
+	giveUp  context.CancelFunc // Ends the rendezvous, and closes built if it is set
 
 	// Guarded by Client.mu.
 	streams     int         // Those open and those waiting for the circuit
+	left        time.Time   // When there was last a stream
 	lingerUntil time.Time   // Until then, the service may not have got all data of a stream
 	closing     bool        // settle has closed it, or left that to lingering
 	expiry      *time.Timer // Calls settle again; nil until the circuit first had no streams
 }
 
 // NewClient returns a Client that builds its circuits with builder. It calls
-// consensus for the current consensus each time it connects to a service.
+// consensus for the current consensus each time it connects to a service. That can wait
+// for a new one, which counts towards the time that the connection may take.
 func NewClient(builder CircuitBuilder, consensus func() *directory.Consensus, logger *slog.Logger) *Client {
 	if logger == nil {
 		logger = slog.Default()
@@ -125,22 +142,33 @@ func (c *Client) Close() {
 // service share a circuit if they have the same isolation token. Those with
 // different tokens share nothing that would let the service link them.
 func (c *Client) Connect(address string, port uint16, isolation string) (io.ReadWriteCloser, error) {
-	conn, err := c.connectStream(address, port, isolation)
+	return c.ConnectContext(context.Background(), address, port, isolation)
+}
+
+// ConnectContext is Connect for a caller that may stop waiting sooner, when ctx is done.
+// The attempt to reach the service then ends too, unless others wait for it or ask for the
+// same service within 2 seconds. ctx has no influence on a stream that is open.
+func (c *Client) ConnectContext(ctx context.Context, address string, port uint16, isolation string) (io.ReadWriteCloser, error) {
+	conn, err := c.connectStream(ctx, address, port, isolation)
 	if err != nil && c.ctx.Err() != nil {
 		return nil, errClientClosed
 	}
 	return conn, err
 }
 
-func (c *Client) connectStream(address string, port uint16, isolation string) (io.ReadWriteCloser, error) {
+func (c *Client) connectStream(ctx context.Context, address string, port uint16, isolation string) (io.ReadWriteCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err // so that no circuit is built for nothing
+	}
 	pubkey, err := DecodeOnion(address)
 	if err != nil {
 		return nil, fmt.Errorf("decode .onion address: %w", err)
 	}
 	key := serviceKey{pubkey, isolation}
 	deadline := time.Now().Add(connectTimeout)
-	ctx, cancel := context.WithDeadline(c.ctx, deadline)
+	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
+	defer context.AfterFunc(c.ctx, cancel)()
 
 	for retried := false; ; retried = true {
 		circ, err := c.circuit(ctx, key)
@@ -204,9 +232,10 @@ func (c *Client) circuit(ctx context.Context, key serviceKey) (*sharedCircuit, e
 	}
 	circ := s.circuit
 	if circ == nil {
-		circ = &sharedCircuit{service: s, ready: make(chan struct{})}
+		attempt, giveUp := context.WithCancel(context.Background())
+		circ = &sharedCircuit{service: s, ready: make(chan struct{}), giveUp: giveUp}
 		s.circuit = circ
-		go c.connect(key, circ, s.desc)
+		go c.connect(attempt, key, circ, s.desc)
 	}
 	circ.streams++
 	s.lastUse = time.Now()
@@ -217,24 +246,31 @@ func (c *Client) circuit(ctx context.Context, key serviceKey) (*sharedCircuit, e
 		return circ, circ.err
 	case <-ctx.Done():
 		c.release(circ, false)
-		return nil, fmt.Errorf("%w: %w", errTimeUp, ctx.Err())
+		return nil, fmt.Errorf("no connection to the onion service yet: %w", ctx.Err())
 	}
 }
 
-// connect makes circ ready. known is the descriptor of an earlier connection, if
-// there was one.
-func (c *Client) connect(key serviceKey, circ *sharedCircuit, known *ConnectResult) {
-	built, desc, err := c.rendezvous(key, known)
+// connect makes circ ready, unless ctx ends first, which circ.giveUp does. known is the
+// descriptor from an earlier attempt, if there was one.
+func (c *Client) connect(ctx context.Context, key serviceKey, circ *sharedCircuit, known *ConnectResult) {
+	built, err := c.rendezvous(ctx, key, circ, known)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	defer close(circ.ready)
 	if err != nil {
 		circ.err = err
-		delete(c.services, key)
+		s := circ.service
+		if s.circuit == circ {
+			s.circuit, s.desc = nil, nil
+		}
+		// If nobody waited any more, there can be a descriptor or another attempt.
+		if s.circuit == nil && s.desc == nil && c.services[key] == s {
+			delete(c.services, key)
+		}
 		return
 	}
-	circ.built, circ.service.desc = built, desc
+	circ.built = built
 	go func() {
 		<-built.Circuit.Done()
 		c.retire(circ)
@@ -249,6 +285,7 @@ func (c *Client) release(circ *sharedCircuit, linger bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	circ.streams--
+	circ.left = time.Now()
 	if linger {
 		circ.lingerUntil = time.Now().Add(circuitLinger)
 	}
@@ -267,13 +304,18 @@ func (c *Client) retire(circ *sharedCircuit) {
 }
 
 // settle closes a circuit that has no streams and will get no more, or comes back
-// to it when that is the case. Caller must hold c.mu.
+// to it when that is the case. If the circuit is not there yet, it ends the attempt to
+// connect. Caller must hold c.mu.
 func (c *Client) settle(circ *sharedCircuit) {
-	if circ.streams > 0 || circ.built == nil || circ.closing {
+	if circ.streams > 0 || circ.closing {
 		return
 	}
 	if s := circ.service; s.circuit == circ {
-		if wait := time.Until(s.lastUse.Add(c.reuse)); wait > 0 && c.ctx.Err() == nil {
+		end := s.lastUse.Add(c.reuse)
+		if circ.built == nil {
+			end = circ.left.Add(attemptGrace)
+		}
+		if wait := time.Until(end); wait > 0 && c.ctx.Err() == nil {
 			if circ.expiry != nil {
 				circ.expiry.Reset(wait)
 				return
@@ -292,22 +334,37 @@ func (c *Client) settle(circ *sharedCircuit) {
 	if circ.expiry != nil {
 		circ.expiry.Stop()
 	}
-	if time.Now().Before(circ.lingerUntil) {
+	switch {
+	case circ.built == nil:
+		circ.giveUp()
+	case time.Now().Before(circ.lingerUntil):
 		lingering.add(circ.built)
-	} else {
+	default:
 		go func() { _ = circ.built.LinkCloser.Close() }() // May block
 	}
 }
 
 // forgetUnused limits how many services without open streams are remembered, by
-// dropping those that were used least recently. Caller must hold c.mu.
+// dropping those that were used least recently. Services that nobody waits for any more
+// have a limit of their own, so that they do not take the place of others. Caller must
+// hold c.mu.
 func (c *Client) forgetUnused() {
-	var unused []serviceKey
+	var unused, left []serviceKey
 	for key, s := range c.services {
-		if s.circuit == nil || s.circuit.built != nil && s.circuit.streams == 0 {
+		switch circ := s.circuit; {
+		case circ == nil || circ.built != nil && circ.streams == 0:
 			unused = append(unused, key)
+		case circ.streams == 0:
+			left = append(left, key)
 		}
 	}
+	c.forgetOldest(unused)
+	c.forgetOldest(left)
+}
+
+// forgetOldest drops all but maxUnused of the services, of which none has streams. Caller
+// must hold c.mu.
+func (c *Client) forgetOldest(unused []serviceKey) {
 	if len(unused) <= maxUnused {
 		return
 	}
@@ -324,48 +381,57 @@ func (c *Client) forgetUnused() {
 	}
 }
 
-// rendezvous builds a circuit to a service, and returns it with the descriptor
-// that it used. It takes no longer than connectTimeout.
-func (c *Client) rendezvous(key serviceKey, known *ConnectResult) (*BuiltCircuit, *ConnectResult, error) {
-	ctx, giveUp := context.WithCancel(context.Background())
-	timer := time.AfterFunc(connectTimeout, giveUp)
-	// Not a child of c.ctx: once this has succeeded, ctx must not end, or the circuit
-	// would be closed under its streams.
-	detach := context.AfterFunc(c.ctx, giveUp)
-	built, desc, err := c.tryRendezvous(ctx, key, known)
+// rendezvous builds a circuit to the service of circ. It takes no longer than
+// connectTimeout.
+func (c *Client) rendezvous(ctx context.Context, key serviceKey, circ *sharedCircuit, known *ConnectResult) (*BuiltCircuit, error) {
+	timer := time.AfterFunc(connectTimeout, circ.giveUp)
+	// ctx is not a child of c.ctx: once this has succeeded, it must not end, or the
+	// circuit would be closed under its streams.
+	detach := context.AfterFunc(c.ctx, circ.giveUp)
+	built, err := c.tryRendezvous(ctx, key, circ.service, known)
 	if !detach() {
 		timer.Stop()
-		return nil, nil, errClientClosed
+		return nil, errClientClosed
 	}
 	if timer.Stop() {
 		if err != nil {
-			giveUp() // so that nothing is left of the circuits
+			circ.giveUp() // so that nothing is left of the circuits
 		}
-		return built, desc, err
+		return built, err
 	}
 	if err == nil { // the timeout has just closed the new circuit
 		err = context.DeadlineExceeded
 	}
-	return nil, nil, fmt.Errorf("%w: %w", errTimeUp, err)
+	return nil, fmt.Errorf("%w: %w", errTimeUp, err)
 }
 
-func (c *Client) tryRendezvous(ctx context.Context, key serviceKey, known *ConnectResult) (*BuiltCircuit, *ConnectResult, error) {
+func (c *Client) tryRendezvous(ctx context.Context, key serviceKey, s *service, known *ConnectResult) (*BuiltCircuit, error) {
 	builder := newTimedBuilder(ctx, c.builder, &c.builds, key.isolation)
+	latest := func() (*directory.Consensus, error) { // nil at the end of ctx
+		return within(ctx, func() (*directory.Consensus, error) { return c.consensus(), nil }, func(*directory.Consensus) {})
+	}
+	consensus, err := latest()
+	if err != nil {
+		return nil, fmt.Errorf("wait for a new consensus: %w", err)
+	}
 	for {
-		consensus := c.consensus()
-		built, desc, err := c.tryConsensus(consensus, key.pubkey, known, builder)
-		if err == nil || TimePeriodFromConsensus(c.consensus()) == TimePeriodFromConsensus(consensus) {
-			return built, desc, err
+		built, err := c.tryConsensus(consensus, key.pubkey, s, known, builder)
+		if err == nil {
+			return built, nil
+		}
+		previous := consensus
+		if consensus, _ = latest(); consensus == nil || TimePeriodFromConsensus(consensus) == TimePeriodFromConsensus(previous) {
+			return nil, err
 		}
 		// The computer was suspended or offline for so long that the consensus was out of
 		// date. Now there is a new one, with other HSDirs for the service.
 	}
 }
 
-func (c *Client) tryConsensus(consensus *directory.Consensus, pubkey [32]byte, known *ConnectResult, builder *timedBuilder) (*BuiltCircuit, *ConnectResult, error) {
+func (c *Client) tryConsensus(consensus *directory.Consensus, pubkey [32]byte, s *service, known *ConnectResult, builder *timedBuilder) (*BuiltCircuit, error) {
 	blindedKey, err := blindForPeriod(pubkey, consensus)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	// A descriptor is good until the next time period, which has another blinded
@@ -377,7 +443,7 @@ func (c *Client) tryConsensus(consensus *directory.Consensus, pubkey [32]byte, k
 		built, err := meetOnionService(known, attempts, builder, c.logger)
 		if err == nil {
 			built.Circuit.StartReadLoop()
-			return built, known, nil
+			return built, nil
 		}
 		c.logger.Debug("fetching the descriptor again")
 		minRevision = known.Descriptor.RevisionCounter
@@ -387,16 +453,19 @@ func (c *Client) tryConsensus(consensus *directory.Consensus, pubkey [32]byte, k
 	// also the relays: only one service, or a few, use a given introduction point.
 	c.logger.Debug("resolving onion service")
 	builder.prepare()
-	desc, err := resolve(pubkey, blindedKey, consensus, minRevision, builder)
+	desc, err := resolve(pubkey, blindedKey, consensus, minRevision, builder, c.ClientKey)
 	if err != nil {
-		return nil, nil, fmt.Errorf("resolve onion service: %w", err)
+		return nil, fmt.Errorf("resolve onion service: %w", err)
 	}
 	c.logger.Debug("resolved onion service", "intro_points", len(desc.IntroPoints))
+	c.mu.Lock()
+	s.desc = desc // Now, in case nobody waits for the rest: the next attempt can use it
+	c.mu.Unlock()
 	built, err := meetOnionService(desc, attempts, builder, c.logger)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	// Now that all hops, including the service itself, are added.
 	built.Circuit.StartReadLoop()
-	return built, desc, nil
+	return built, nil
 }

@@ -60,43 +60,70 @@ func FuzzHandleConn(f *testing.F) {
 	f.Add([]byte("\x05\x01\x02"))
 
 	f.Fuzz(func(t *testing.T, in []byte) {
-		refused := errors.New("refused")
-		var exitHost, onionHost string
-		s := &Server{
-			Logger: slog.New(slog.DiscardHandler),
-			GetCirc: func(host string) (*circuit.Circuit, error) {
-				exitHost = host
-				return nil, refused
-			},
-			OnionHandler: func(host string, _ uint16) (io.ReadWriteCloser, error) {
-				onionHost = host
-				return nil, refused
-			},
+		if len(in) > 0 && in[0] != 5 {
+			return // see the other targets
 		}
-		s.handleConn(fuzzConn{in: bytes.NewReader(in)})
-		if exitHost == "" && onionHost == "" {
-			return // the request was refused
-		}
-
-		address := in[2+int(in[1])+3:]
-		if address[0] != 3 {
-			return // an IP address
-		}
-		requested := string(address[2 : 2+int(address[1])])
-		if onionHost != "" {
-			if !strings.HasPrefix(strings.ToLower(requested), onionHost) {
-				t.Fatalf("asked for onion service %q, request was for %q", onionHost, requested)
+		checkHandling(t, in, func() string {
+			address := in[2+int(in[1])+3:]
+			if address[0] != 3 {
+				return "" // an IP address
 			}
-			return
-		}
-
-		if containsOnionName(requested) {
-			t.Fatalf("asked an exit for %q, request was for %q", exitHost, requested)
-		}
-		if _, err := netip.ParseAddr(strings.Trim(exitHost, "[]")); err != nil && strings.ContainsFunc(exitHost, notInName) {
-			t.Fatalf("asked an exit for %q, which is no host name", exitHost)
-		}
+			return string(address[2 : 2+int(address[1])])
+		})
 	})
+}
+
+func FuzzHandleSOCKS4(f *testing.F) {
+	f.Add([]byte("\x01\x00\x50\xc0\x00\x02\x01user\x00"))
+	f.Add([]byte("\x01\x00\x50\x00\x00\x00\x01\x00example.com\x00GET /"))
+	f.Add([]byte("\x01\x00\x50\x00\x00\x00\x01user\x00Name.Onion.\x00"))
+	f.Add([]byte("\x01\x00\x50\x00\x00\x00\xff\x00name.onion:99\x00"))
+	f.Add([]byte("\xf0\x00\x00\x00\x00\x00\x01\x00name.onion\x00"))
+
+	f.Fuzz(func(t *testing.T, in []byte) {
+		checkHandling(t, append([]byte{4}, in...), func() string {
+			if !bytes.HasPrefix(in[3:], []byte{0, 0, 0}) {
+				return "" // an IP address
+			}
+			return strings.SplitN(string(in[7:]), "\x00", 3)[1]
+		})
+	})
+}
+
+// checkHandling checks which host the server asks an exit or an onion service for when it
+// receives in. If it does, requested returns the name in the request, if there is one.
+func checkHandling(t *testing.T, in []byte, requested func() string) {
+	refused := errors.New("refused")
+	var exitHost, onionHost string
+	s := &Server{
+		Logger: slog.New(slog.DiscardHandler),
+		GetCirc: func(host string) (*circuit.Circuit, error) {
+			exitHost = host
+			return nil, refused
+		},
+		OnionHandler: func(host string, _ uint16) (io.ReadWriteCloser, error) {
+			onionHost = host
+			return nil, refused
+		},
+	}
+	s.handleConn(fuzzConn{in: bytes.NewReader(in)})
+	if exitHost == "" && onionHost == "" {
+		return // the request was refused
+	}
+
+	name := requested()
+	if onionHost != "" {
+		if !strings.HasPrefix(strings.ToLower(name), onionHost) {
+			t.Fatalf("asked for onion service %q, request was for %q", onionHost, name)
+		}
+		return
+	}
+	if containsOnionName(name) {
+		t.Fatalf("asked an exit for %q, request was for %q", exitHost, name)
+	}
+	if _, err := netip.ParseAddr(strings.Trim(exitHost, "[]")); err != nil && strings.ContainsFunc(exitHost, notInName) {
+		t.Fatalf("asked an exit for %q, which is no host name", exitHost)
+	}
 }
 
 // containsOnionName reports whether host has a .onion name in it for an exit that

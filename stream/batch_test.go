@@ -166,54 +166,69 @@ func TestWriteSendsCellsTogether(t *testing.T) {
 	}
 }
 
-// However many uploads wait for a slow link, somebody else's cell only waits for the
-// write that is in progress, on the same circuit and on another.
+// However many uploads there are, only one of their writes at a time waits for the link.
+// The others hold nothing that a cell of somebody else needs, on their own circuit or on
+// another. So such a cell is next in line.
 func TestUploadsDoNotDelayOthers(t *testing.T) {
-	for name, same := range map[string]bool{"same circuit": true, "another circuit": false} {
-		t.Run(name, func(t *testing.T) {
-			n := newFakeNet(t)
-			var uploads []*stream.Stream
-			for range 2 {
-				c, _ := n.buildCircuit(t, exit+1)
-				c.StartReadLoop()
-				for range 10 {
-					uploads = append(uploads, begin(t, c))
-				}
-			}
-			c, fc := n.buildCircuit(t, exit+1)
-			c.StartReadLoop()
-			if same {
-				c = uploads[0].Circuit
-				fc = n.circs[c.ID]
-			}
-			small := begin(t, c)
+	n := newFakeNet(t)
+	circ := func() *circuit.Circuit {
+		c, _ := n.buildCircuit(t, exit+1)
+		c.StartReadLoop()
+		return c
+	}
+	first := begin(t, circ())
+	busy := circ()
+	var uploads []*stream.Stream
+	for range 10 {
+		uploads = append(uploads, begin(t, busy), begin(t, circ()))
+	}
+	small := map[string]*stream.Stream{
+		"the circuit of other uploads": begin(t, busy),
+		"another circuit":              begin(t, circ()),
+	}
 
-			n.toRelay.mu.Lock()
-			before := 0
-			for _, cells := range n.toRelay.writes {
-				before += cells
+	n.toRelay.mu.Lock() // The link takes nothing until this is unlocked
+	var writing sync.WaitGroup
+	upload := func(s *stream.Stream) {
+		writing.Go(func() {
+			if err := write(s, 40); err != nil {
+				t.Errorf("Write: %v", err)
 			}
-			var writing sync.WaitGroup
-			for _, s := range uploads {
-				writing.Go(func() { _ = write(s, 40) })
-			}
-			time.Sleep(50 * time.Millisecond) // until they all wait
-			writing.Go(func() { _, _ = small.Write([]byte("x")) })
-			time.Sleep(50 * time.Millisecond)
-			n.toRelay.mu.Unlock()
-
-			m := fc.next(t, circuit.RelayData)
-			for m.streamID != small.ID {
-				m = fc.next(t, circuit.RelayData)
-			}
-			// The write of 8 cells that is in progress, and a few more that may get in
-			// first on a slow machine. It would be 160 if all uploads could wait for the link.
-			if ahead := m.place - before - 1; ahead > 40 {
-				t.Errorf("%d cells of the uploads were sent first", ahead)
-			}
-			writing.Wait()
 		})
 	}
+	// arrived waits until this many writes wait for the link.
+	arrived := func(writes int32) bool {
+		for start := time.Now(); n.toRelay.waiting.Load() < writes; time.Sleep(time.Millisecond) {
+			if time.Since(start) > 10*time.Second {
+				return false
+			}
+		}
+		return true
+	}
+	upload(first)
+	if !arrived(1) {
+		t.Error("the first upload does not write")
+	}
+	for _, s := range uploads {
+		upload(s)
+	}
+	time.Sleep(50 * time.Millisecond) // Any time will do, but in less a mistake may not show
+	if got := n.toRelay.waiting.Load(); got != 1 {
+		t.Errorf("%d writes of the uploads wait for the link, want 1", got)
+	}
+	for name, s := range small {
+		others := n.toRelay.waiting.Load()
+		writing.Go(func() {
+			if _, err := s.Write([]byte("x")); err != nil {
+				t.Errorf("Write on %s: %v", name, err)
+			}
+		})
+		if !arrived(others + 1) {
+			t.Errorf("a small write on %s does not get to the link", name)
+		}
+	}
+	n.toRelay.mu.Unlock()
+	writing.Wait()
 }
 
 // A cell of another stream must not overtake cells of its circuit that are encrypted

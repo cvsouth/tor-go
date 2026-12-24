@@ -20,7 +20,11 @@ func TestRefusalsAreLogged(t *testing.T) {
 	}{
 		{"HTTP proxy", "GET http://secret.example/ HTTP/1.1\r\n\r\n", errHTTP},
 		{"HTTPS over an HTTP proxy", "CONNECT secret.example:443 HTTP/1.1\r\n\r\n", errHTTP},
-		{"SOCKS4", "\x04\x01\x00\x50\x00\x00\x00\x01\x00secret.example\x00", errSOCKS4},
+		{"SOCKS4 to a private address", "\x04\x01\x00\x50\xc0\xa8\x00\x01secret\x00", errInternalHost},
+		{"SOCKS4a with a bad name", "\x04\x01\x00\x50\x00\x00\x00\x01\x00secret example\x00", errBadHost},
+		{"SOCKS4, incoming connection", "\x04\x02\x00\x50\xc0\x00\x02\x01secret\x00", errCommand},
+		{"SOCKS4 that ends early", "\x04\x01\x00\x50\xc0\x00\x02\x01secret", ""},
+		{"port 0", request(cmdConnect, name("secret.example"))[:len(request(cmdConnect, name("secret.example")))-1] + "\x00", errNoPort},
 		{"TLS", "\x16\x03\x01secret", errProtocol},
 		{"GSSAPI only", "\x05\x01\x01", errNoMethod},
 		{"later version in the request", hello + "\x06\x01\x00\x01", errProtocol},

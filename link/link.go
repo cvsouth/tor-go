@@ -90,6 +90,9 @@ type Link struct {
 	Writer  *cell.Writer
 	// RelayIdentityEd25519 is the relay's Ed25519 identity key from CERTS validation.
 	RelayIdentityEd25519 []byte
+	// RelayIdentityRSA is the SHA-1 of the relay's RSA identity key. It is zero if the
+	// relay has not proved that it has one.
+	RelayIdentityRSA [20]byte
 	// RelayAddr is the relay's IP:port we connected to.
 	RelayAddr string
 	// CircIDs tracks allocated circuit IDs on this link to prevent collisions.
@@ -295,15 +298,36 @@ func Handshake(addr string, logger *slog.Logger) (*Link, error) {
 // If expectedEd25519 is non-nil, the relay's Ed25519 identity key from the CERTS
 // cell is compared using constant-time comparison; a mismatch returns an error.
 func HandshakeWithPinning(addr string, expectedEd25519 []byte, logger *slog.Logger) (*Link, error) {
-	return handshake(dialTCP, addr, expectedEd25519, logger)
+	if expectedEd25519 == nil {
+		return handshake(dialTCP, addr, nil, logger)
+	}
+	return handshake(dialTCP, addr, func(proved identities) error {
+		return checkPinning(proved.ed25519, expectedEd25519)
+	}, logger)
+}
+
+// HandshakeWithRelay connects to the relay and performs the full link handshake. It
+// returns an error if another relay answers. If the Ed25519 identity is not known (all
+// zero), the RSA identity decides.
+func HandshakeWithRelay(relay Relay, logger *slog.Logger) (*Link, error) {
+	return handshakeWithRelay(dialTCP, relay, logger)
+}
+
+func handshakeWithRelay(dial func(addr string) (net.Conn, error), relay Relay, logger *slog.Logger) (*Link, error) {
+	if !relay.identified() {
+		return nil, relay.check(identities{}) // without telling anybody that we are there
+	}
+	return handshake(dial, relay.Addr, relay.check, logger)
 }
 
 func dialTCP(addr string) (net.Conn, error) {
-	return net.DialTimeout("tcp", addr, 10*time.Second)
+	d := net.Dialer{Timeout: 10 * time.Second, Control: limitUnsent}
+	return d.Dial("tcp", addr)
 }
 
-// handshake is HandshakeWithPinning over a connection that dial opens.
-func handshake(dial func(addr string) (net.Conn, error), addr string, expectedEd25519 []byte, logger *slog.Logger) (*Link, error) {
+// handshake connects with dial and performs the full link handshake. Unless check is nil,
+// it decides whether the relay with the identities that this one proves is the right one.
+func handshake(dial func(addr string) (net.Conn, error), addr string, check func(identities) error, logger *slog.Logger) (*Link, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -349,18 +373,18 @@ func handshake(dial func(addr string) (net.Conn, error), addr string, expectedEd
 		return nil, fmt.Errorf("read CERTS: %w", err)
 	}
 
-	identityKey, err := validateCerts(certsCell.Payload(), peerCertHash[:], logger)
+	proved, err := provedIdentities(certsCell.Payload(), peerCertHash[:], logger)
 	if err != nil {
 		_ = tlsConn.Close()
 		return nil, fmt.Errorf("validate CERTS: %w", err)
 	}
-	logger.Debug("certs validated", "identity", fmt.Sprintf("%x", identityKey[:8]))
+	logger.Debug("certs validated", "identity", fmt.Sprintf("%x", proved.ed25519[:8]))
 
-	if err := checkPinning(identityKey, expectedEd25519); err != nil {
-		_ = tlsConn.Close()
-		return nil, err
-	}
-	if expectedEd25519 != nil {
+	if check != nil {
+		if err := check(proved); err != nil {
+			_ = tlsConn.Close()
+			return nil, err
+		}
 		logger.Debug("identity pinning verified")
 	}
 
@@ -398,7 +422,8 @@ func handshake(dial func(addr string) (net.Conn, error), addr string, expectedEd
 		Version:              negotiated,
 		Reader:               cr,
 		Writer:               cw,
-		RelayIdentityEd25519: identityKey,
+		RelayIdentityEd25519: proved.ed25519,
+		RelayIdentityRSA:     proved.rsa,
 		RelayAddr:            addr,
 		circuits:             make(map[uint32]*CircuitReceiver),
 		done:                 make(chan struct{}),

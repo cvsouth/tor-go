@@ -1,9 +1,9 @@
 package onion
 
 import (
+	"crypto/ecdh"
 	"encoding/base64"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -96,8 +96,13 @@ func ParseLinkSpecifiers(data []byte) (*ParsedLinkSpecs, error) {
 }
 
 // DecryptAndParseDescriptor decrypts both layers of a v3 HS descriptor and
-// returns the list of introduction points.
+// returns the list of introduction points. The error wraps ErrNeedsClientKey if the
+// service has client authorization.
 func DecryptAndParseDescriptor(outer *DescriptorOuter, blindedKey [32]byte, subcredential [32]byte) ([]IntroPoint, error) {
+	return decryptDescriptor(outer, blindedKey, subcredential, func() *ecdh.PrivateKey { return nil })
+}
+
+func decryptDescriptor(outer *DescriptorOuter, blindedKey, subcredential [32]byte, clientKey func() *ecdh.PrivateKey) ([]IntroPoint, error) {
 	// First layer: decrypt superencrypted blob.
 	firstPlaintext, err := DecryptDescriptorLayer(
 		outer.Superencrypted,
@@ -110,27 +115,9 @@ func DecryptAndParseDescriptor(outer *DescriptorOuter, blindedKey [32]byte, subc
 		return nil, fmt.Errorf("decrypt first layer: %w", err)
 	}
 
-	// Parse first layer to extract the "encrypted" blob.
-	encryptedBlob, err := parseFirstLayerPlaintext(string(firstPlaintext))
+	secondPlaintext, err := decryptSecondLayer(outer, string(firstPlaintext), blindedKey, subcredential, clientKey)
 	if err != nil {
-		return nil, fmt.Errorf("parse first layer: %w", err)
-	}
-
-	// Second layer: decrypt encrypted blob (no descriptor_cookie for public services).
-	secondPlaintext, err := DecryptDescriptorLayer(
-		encryptedBlob,
-		blindedKey[:],
-		subcredential[:],
-		outer.RevisionCounter,
-		"hsdir-encrypted-data",
-	)
-	if errors.Is(err, errDescriptorMAC) {
-		// The service has signed this layer, so the client most likely lacks the key that
-		// the service gave to those it lets in. Descriptors hide whether there is one.
-		return nil, fmt.Errorf("the onion service may need client authorization, which is not supported: decrypt second layer: %w", err)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("decrypt second layer: %w", err)
+		return nil, err
 	}
 
 	// Parse introduction points from the second layer plaintext.

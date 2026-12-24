@@ -9,8 +9,8 @@ A complete Tor client implementation written in pure Go.
 
 - Tor v3 client protocol (link handshake, circuit building, stream multiplexing)
 - 3-hop onion-routed circuits with ntor key exchange
-- v3 onion service client (.onion address resolution and connection)
-- SOCKS5 proxy server for applications, which can keep their connections apart from each other
+- v3 onion service client (.onion address resolution and connection), with client authorization
+- Proxy server for applications that speak SOCKS5, SOCKS4 or SOCKS4a, which can keep their connections apart from each other
 - Directory authority consensus fetching with cryptographic signature validation
 - Bandwidth-weighted relay selection (guard, middle, exit)
 - Persistent entry guards, so that few relays ever see the client's address
@@ -69,23 +69,45 @@ chmod +x tor-client-linux-amd64
 
 ## Using the proxy
 
-The client accepts SOCKS5 connections at `127.0.0.1:9050`, or at another loopback address with `-socks-addr`. Everyone who uses the computer can connect there. Only applications that are set to use this proxy go through Tor. Many of those that have no such setting work with `torsocks`.
+The client accepts SOCKS5, SOCKS4 and SOCKS4a connections at `127.0.0.1:9050`, or at another loopback address with `-socks-addr`. Everyone who uses the computer can connect there. Only applications that are set to use this proxy go through Tor. Many of those that have no such setting work with `torsocks`.
 
-- **Names:** Have the application send names to the proxy. With `curl --socks5`, curl looks them up itself, and your DNS server learns which sites you visit. `curl --socks5-hostname` does not do that.
-- **Isolation:** Connections with different SOCKS usernames or passwords never share a circuit. Any values will do, for example `curl --proxy socks5h://alice:1@127.0.0.1:9050`. Connections without them can share one, even those of different people, and then come from the same address. About 10 minutes after the first use of a circuit, new connections move to another one, usually with another exit, even with the same username and password. Connections that are open stay where they are. For onion services, the 10 minutes start again with each new connection.
+- **Names:** Have the application send names to the proxy. With `curl --socks5`, curl looks them up itself, and your DNS server learns which sites you visit. `curl --socks5-hostname` does not do that. SOCKS4 can only carry addresses, and SOCKS4a also names. If an application gives an address that was not looked up through Tor, the client logs a warning.
+- **Isolation:** Connections with different SOCKS usernames or passwords never share a circuit. Any values will do, for example `curl --proxy socks5h://alice:1@127.0.0.1:9050`. With SOCKS4, the user ID does the same. Connections without them can share one, even those of different people, and then come from the same address. About 10 minutes after the first use of a circuit, new connections move to another one, usually with another exit, even with the same username and password. Connections that are open stay where they are. For onion services, the 10 minutes start again with each new connection.
 - **Files:** The entry guards and the list of relays are kept in `~/.daphne/tor-cache`. Do not delete `guards.json` without need: the more guards a client uses, the more likely one of them is hostile.
 - **Debug log:** `-debug-log` writes one to a file. It names your guard and the other relays used, which can show which onion services you visited, so do not publish it.
 
 Where memory is limited, as in a container, allow at least 96 MB. With 64 MB, set the environment variable `GOMEMLIMIT=48MiB`, or the client may be killed when it renews the list of relays.
 
-Tor hides where a connection comes from, not what an application says about you. The relays you use can also tell this client from Tor's own, because it does not speak the newest parts of the protocol. As few people use it, that makes you stand out more. For browsing the web, use [Tor Browser](https://www.torproject.org/download/).
+Tor hides where a connection comes from, not what an application says about you. Your Internet provider, and anyone else who can see your connection to Tor, can tell that you use Tor. They can also tell this client from Tor's own, because its encrypted connections begin differently. So can the relays you use, because it does not speak the newest parts of the protocol. As few people use it, that makes you stand out more. For browsing the web, use [Tor Browser](https://www.torproject.org/download/).
+
+### Onion services with client authorization
+
+Some onion services only let in visitors whose public key they have. To visit one, make a key pair for its address, if its owner does not give you a private key:
+
+```sh
+tor-client -onion-auth-dir ~/.daphne/onion-auth -onion-auth-key <address>.onion
+# descriptor:x25519:...
+```
+
+This prints the public key and keeps the private key in the directory. Send the public key to the owner of the service, who has to add it to the clients that the service lets in. For C Tor, it is the content of a file such as `authorized_clients/alice.auth` in the directory of the service.
+
+If the owner gave you a private key instead, put it into a file in the directory. Its name has to end in `.auth_private`, and its content is one line, with the address without `.onion`:
+
+```
+<56 characters of the address>:descriptor:x25519:<52 characters of the key>
+```
+
+That is the format of C Tor, so a `ClientOnionAuthDir` can be used as it is. Nobody else may have access to the directory (`chmod 700`).
+
+Then start the client with `-onion-auth-dir ~/.daphne/onion-auth`. It finds new files without a restart. If a key is missing or wrong, the log says so, but not for which service. With `-socks-extended-errors`, applications are told too, with the replies 0xF4 (missing) and 0xF5 (wrong) of C Tor's option `ExtendedErrors`.
+
+The keys work for everyone who can connect to the proxy, whatever their SOCKS username. As with C Tor, a website that knows the address of a service can find out whether you are let in, by having your browser load something from there.
 
 ### Not supported
 
-- SOCKS4, HTTP proxy requests and UDP
+- HTTP proxy requests and UDP
 - Bridges and pluggable transports, so the client does not work where access to Tor is blocked
 - Networks without IPv4 (destinations with IPv6 addresses do work)
-- Onion services that ask for client authorization
 - Hosting onion services, and running a relay
 
 ## Using the packages
@@ -97,7 +119,7 @@ go get github.com/cvsouth/tor-go/socks
 The [example in package `socks`](socks/example_test.go) is a complete program that fetches a page through Tor. Start from it: the packages are building blocks, and some protections exist only if a program puts them together as the example does.
 
 - **Entry guards** come from `pathselect.Guards`. `pathselect.SelectPath` draws a new guard for every circuit. Circuits for onion services also need `pathselect.Vanguards`.
-- **The identity of the guard** is checked by `link.Links` and `link.HandshakeWithPinning`, but not by `link.Handshake`.
+- **The identity of the guard** is checked by `link.Links`, `link.HandshakeWithRelay` and `link.HandshakeWithPinning`, but not by `link.Handshake`.
 - **The consensus** has to be checked with `directory.ValidateSignatures` and `directory.ValidateFreshness`.
 - **Isolation** comes from `circpool.Assigner`.
 

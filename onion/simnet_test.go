@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha1"
@@ -82,6 +83,7 @@ type simService struct {
 	descKey     ed25519.PrivateKey // descriptor signing key
 	revision    uint64             // of its descriptor
 	intros      []simIntro
+	clients     []*ecdh.PublicKey // If not empty, it lets in only these
 
 	identity ed25519.PrivateKey
 }
@@ -189,8 +191,8 @@ func (s *simService) signDescriptor(text string) string {
 
 func (s *simService) unsignedDescriptor(t *testing.T, cert simCert) string {
 	t.Helper()
-	middle := "desc-auth-type x25519\nencrypted\n" + s.encryptLayer(t, s.introText(), "hsdir-encrypted-data")
-	return s.outerLayer(t, cert, middle)
+	lines, cookie := s.authLines(t)
+	return s.outerLayer(t, cert, lines+"encrypted\n"+s.encryptLayer(t, s.introText(), "hsdir-encrypted-data", cookie...))
 }
 
 // outerLayer returns an unsigned descriptor with the given text in its middle layer.
@@ -200,9 +202,52 @@ func (s *simService) outerLayer(t testing.TB, cert simCert, middle string) strin
 		fmt.Sprintf("revision-counter %d\nsuperencrypted\n", s.revision) + s.encryptLayer(t, middle, "hsdir-superencrypted-data")
 }
 
-func (s *simService) encryptLayer(t testing.TB, text, purpose string) string {
+// authLines returns what the first layer has about the clients that the service lets in,
+// and the descriptor cookie, which is empty if it lets in all.
+func (s *simService) authLines(t testing.TB) (lines string, cookie []byte) {
 	t.Helper()
-	blob, err := encryptDescriptorLayer([]byte(text), s.blinded[:], s.subcred[:], s.revision, purpose)
+	random := func(size int) []byte {
+		b := make([]byte, size)
+		_, _ = rand.Read(b)
+		return b
+	}
+	b64 := base64.RawStdEncoding.EncodeToString
+	ephemeral := simClientKey(t)
+	lines = "desc-auth-type x25519\ndesc-auth-ephemeral-key " + base64.StdEncoding.EncodeToString(ephemeral.PublicKey().Bytes()) + "\n"
+	if len(s.clients) > 0 {
+		cookie = random(cookieLen)
+	}
+	for i := range 16 { // As in C Tor, there are always so many, some of them random
+		id, iv, encrypted := random(clientIDLen), random(aes.BlockSize), random(cookieLen)
+		if j := i - 5; j >= 0 && j < len(s.clients) {
+			clientID, key, err := cookieKeys(ephemeral, s.clients[j], s.subcred)
+			if err != nil {
+				t.Fatal(err)
+			}
+			block, err := aes.NewCipher(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id = clientID
+			cipher.NewCTR(block, iv).XORKeyStream(encrypted, cookie)
+		}
+		lines += "auth-client " + b64(id) + " " + b64(iv) + " " + b64(encrypted) + "\n"
+	}
+	return lines, cookie
+}
+
+func simClientKey(t testing.TB) *ecdh.PrivateKey {
+	t.Helper()
+	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func (s *simService) encryptLayer(t testing.TB, text, purpose string, cookie ...byte) string {
+	t.Helper()
+	blob, err := encryptDescriptorLayer([]byte(text), slices.Concat(s.blinded[:], cookie), s.subcred[:], s.revision, purpose)
 	if err != nil {
 		t.Fatal(err)
 	}
