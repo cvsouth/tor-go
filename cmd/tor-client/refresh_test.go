@@ -38,15 +38,20 @@ func refuses(cb *circuitBuilder) bool {
 // inRefreshTest runs test with a fake clock and a circuit builder that has the
 // latest consensus and is kept up to date with fetch.
 func inRefreshTest(t *testing.T, fetch func() (*directory.Consensus, error), test func(t *testing.T, cb *circuitBuilder)) {
-	inRefreshTestWithNetwork(t, always, fetch, test)
+	inRefreshTestWithNetwork(t, overIPv4(always), fetch, test)
 }
 
 func always() bool { return true }
 
+// overIPv4 returns a function like routeWatch.look for a client that never uses IPv6.
+func overIPv4(online func() bool) func() (online, overIPv6 bool) {
+	return func() (bool, bool) { return online(), false }
+}
+
 // inRefreshTestWithNetwork is inRefreshTest with a network connection that online
 // reports on.
 func inRefreshTestWithNetwork(
-	t *testing.T, online func() bool,
+	t *testing.T, look func() (online, overIPv6 bool),
 	fetch func() (*directory.Consensus, error), test func(t *testing.T, cb *circuitBuilder),
 ) {
 	synctest.Test(t, func(t *testing.T) {
@@ -55,11 +60,12 @@ func inRefreshTestWithNetwork(
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			refreshConsensus(ctx, cb, fetch, nil, online, newAppRequests())
+			refreshConsensus(ctx, cb, fetch, nil, look, newAppRequests())
 		}()
 		test(t, cb)
 		cancel()
 		<-done
+		time.Sleep(ipv4Patience + time.Second) // until a routeWatch does not wait for IPv4 any more
 	})
 }
 
@@ -261,7 +267,7 @@ func TestRefreshConsensusOnRequest(t *testing.T) {
 			go refreshConsensus(ctx, cb, func() (*directory.Consensus, error) {
 				attempts = append(attempts, time.Now())
 				return nil, tc.err
-			}, nil, always, requests)
+			}, nil, overIPv4(always), requests)
 			for ; ctx.Err() == nil; time.Sleep(tc.every) {
 				_ = requests.wait()
 			}
@@ -318,7 +324,7 @@ func TestRefreshConsensusAfterOutage(t *testing.T) {
 			return latestConsensus(), nil
 		}
 		up = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC).Add(outage) // the clock starts at 0:00
-		inRefreshTestWithNetwork(t, online, fetch, func(t *testing.T, cb *circuitBuilder) {
+		inRefreshTestWithNetwork(t, overIPv4(online), fetch, func(t *testing.T, cb *circuitBuilder) {
 			time.Sleep(28 * time.Hour)
 			if askForCircuits(cb, time.Until(up)-5*time.Second) != 0 {
 				t.Fatal("the consensus is not too old, so this tests nothing")
@@ -358,7 +364,7 @@ func TestRefreshConsensusUnsteadyNetwork(t *testing.T) {
 			time.Sleep(period) // so that the connection has changed when the attempt fails
 			return nil, errors.New("no newer consensus")
 		}
-		inRefreshTestWithNetwork(t, online, fetch, func(_ *testing.T, cb *circuitBuilder) {
+		inRefreshTestWithNetwork(t, overIPv4(online), fetch, func(_ *testing.T, cb *circuitBuilder) {
 			time.Sleep(28 * time.Hour)
 			askForCircuits(cb, 5*24*time.Hour)
 		})
@@ -452,7 +458,7 @@ func TestRefreshConsensusCompletes(t *testing.T) {
 			if completed == 9 {
 				cancel()
 			}
-		}, always, newAppRequests())
+		}, overIPv4(always), newAppRequests())
 		if refreshes != 8 || completed != 9 {
 			t.Errorf("asked for missing microdescriptors %d times in %d refreshes", completed, refreshes)
 		}

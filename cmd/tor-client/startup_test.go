@@ -33,7 +33,7 @@ func attempts(failures int, online func() bool, startRetry func(time.Duration) t
 			return errors.New("no luck")
 		}
 		return nil
-	}, online, newAppRequests(), startRetry)
+	}, overIPv4(online), newAppRequests(), startRetry)
 	return made
 }
 
@@ -136,7 +136,8 @@ func TestStartUpOnRequest(t *testing.T) {
 		{"no network", unreachable, true, time.Second, 20, 21, withoutBridges, 0},
 		{"wrong clock", &clockError{}, false, time.Second, 20, 100, withoutBridges, minRefreshRetry},
 		{"asks all the time, bridges", unreachable, false, time.Second, 2300, 3610, withBridges, 10 * time.Second},
-		{"wrong clock, bridges", &clockError{}, false, time.Second, 20, 100, withBridges, minRefreshRetry},
+		// By chance, one run in 1,100 has more than 100. If requests counted, it would be 540.
+		{"wrong clock, bridges", &clockError{}, false, time.Second, 20, 200, withBridges, minRefreshRetry},
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			start, requests := time.Now(), newAppRequests()
@@ -154,7 +155,7 @@ func TestStartUpOnRequest(t *testing.T) {
 						return nil
 					}
 					return tc.err
-				}, func() bool { return !tc.offline || working() }, requests, tc.startRetry)
+				}, overIPv4(func() bool { return !tc.offline || working() }), requests, tc.startRetry)
 			}()
 			for ; time.Since(start) < works; time.Sleep(tc.every) {
 				go func() { _ = requests.wait() }()

@@ -1098,7 +1098,10 @@ func TestBridgesCannotBeRemembered(t *testing.T) {
 // its bridges, wherever those are, and offline if there is none. It never waits for IPv4.
 func TestBridgesDecideAboutNetwork(t *testing.T) {
 	const noRoute, overIPv4, overIPv6 = "[fe80::1]:9", "127.0.0.1:9", "[::1]:9"
-	hasRoute := func(addr string) bool { return routeFrom(netip.MustParseAddrPort(addr)).IsValid() }
+	hasRoute := func(addr string) bool {
+		from, _ := routeFrom(netip.MustParseAddrPort(addr))
+		return from.IsValid()
+	}
 	hasAny := hasRoute(noRoute) // Windows says so, although it takes a zone to connect there
 	for _, tc := range []struct {
 		lines  []string
