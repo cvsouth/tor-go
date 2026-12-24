@@ -222,7 +222,8 @@ func TestBridgesRememberFailures(t *testing.T) {
 }
 
 // TestBridgesOutage checks that the client goes on trying all bridges while none works, does
-// not try any more often than guards, and that an outage does not count against a bridge.
+// after the first half minute not try any more often than guards, and that an outage does not
+// count against a bridge.
 func TestBridgesOutage(t *testing.T) {
 	inBridgeTest(t, 3, func(t *testing.T, n *bridgeNet) {
 		n.timeout = time.Second
@@ -238,8 +239,10 @@ func TestBridgesOutage(t *testing.T) {
 				t.Errorf("BridgesFail is %v after %d of %d have failed", got, i+1, len(order))
 			}
 		}
-		n.tried = nil
-		for range 60 {
+		for i := range 90 {
+			if i == 30 {
+				n.tried = nil
+			}
 			n.connect()
 			time.Sleep(time.Second)
 		}

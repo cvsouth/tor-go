@@ -961,7 +961,11 @@ func TestUseBridges(t *testing.T) {
 		{nil, []string{a, a + " 4352E58420E68F5E40BADE7FADDFCC63A84E4D2B"}, []string{"bridge 2 " + a}, "bridge 1 and bridge 2" + says},
 		{transports{"x": "/x"}, []string{"x " + a, b}, []string{"bridge 1 " + a, "bridge 2 " + b}, ""},
 		{transports{"x": "/x"}, []string{"y " + a, b}, []string{"bridge 2 " + b}, "bridge 1 is not used"},
-		{transports{"x": "/x"}, []string{"x " + a, a}, []string{"bridge 2 " + a}, "bridge 1 and bridge 2" + says},
+		{transports{"x": "/x"}, []string{"x " + a, a}, []string{"bridge 1 " + a}, "bridge 2 is not used: another line has the same address with"},
+		{transports{"x": "/x"}, []string{a, "x " + a, b}, []string{"bridge 2 " + a, "bridge 3 " + b}, "bridge 1 is not used: another line has the same address with"},
+		{nil, []string{"x " + a, a, b}, []string{"bridge 3 " + b}, "bridge 2 is not used: another line has the same address with"},
+		{transports{"x": "/x", "y": "/x"}, []string{"x " + a, "y " + a}, []string{"bridge 2 " + a}, "bridge 1 and bridge 2" + says},
+		{transports{"x": "/x"}, []string{"X " + a}, []string{"bridge 1 " + a}, ""},
 		{transports{"x": "/x"}, nil, nil, ""},
 	} {
 		var log logBuffer
@@ -986,6 +990,28 @@ func TestUseBridges(t *testing.T) {
 			t.Errorf("%q: the client says %q, want %q", tc.lines, said, tc.says)
 		}
 	}
+}
+
+// TestBridgeIsRetried checks that the only bridge may be tried again when the client makes its
+// next attempt to start. That comes soon at first.
+func TestBridgeIsRetried(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cb := newCircuitBuilder(testLogger())
+		addr := netip.MustParseAddrPort("192.0.2.77:1")
+		cb.bridges, cb.guards.Bridges = bridges{addr: {}}, []netip.AddrPort{addr}
+		var waits []time.Duration
+		for start := time.Now(); len(waits) < 10; time.Sleep(waits[len(waits)-1]) {
+			due := cb.guards.DueBridges()
+			if len(due) != 1 {
+				t.Fatalf("%d bridges are due after waiting for %v, want 1", len(due), waits)
+			}
+			cb.guards.Failed(due[0], time.Now())
+			waits = append(waits, cb.startRetry(time.Since(start)))
+		}
+		if waits[0] != time.Second || !slices.IsSorted(waits) || waits[9] != 10*time.Second {
+			t.Errorf("the client waits for %v, want one second at first and 10 at last", waits)
+		}
+	})
 }
 
 // TestForgottenBridges checks that a client that has used bridges connects to Tor directly
@@ -1158,7 +1184,7 @@ func TestAdviceWithoutBridges(t *testing.T) {
 		_ = b.ln.Close()
 	}
 	c := n.client(t.TempDir(), n.lines()...)
-	if text := notReady(c.start(nil), false, time.Minute); !strings.Contains(text, advice) || !strings.Contains(text, link) {
+	if text := notReady(c.start(nil), false, time.Minute, time.Minute); !strings.Contains(text, advice) || !strings.Contains(text, link) {
 		t.Errorf("no bridge works at the start, but the client says %q", text)
 	}
 

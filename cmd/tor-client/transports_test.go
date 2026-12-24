@@ -79,6 +79,9 @@ func carryToBridge(conn net.Conn) {
 	// The program tells the client which bridge it is, in all ways that it could.
 	fmt.Printf("LOG SEVERITY=notice MESSAGE=\"bridge %v with %s\"\n", net.IP(to[:len(to)-2]), args)
 	fmt.Fprintln(os.Stderr, args)
+	// It also names an address that it got from a name server.
+	fmt.Println(`LOG SEVERITY=warning MESSAGE="dial tcp 203.0.113.9:443: connect: connection refused"`)
+	fmt.Fprintln(os.Stderr, "dial tcp [2001:db8::9]:443: connect: connection refused")
 	for _, arg := range strings.Split(args, ";") {
 		if port, ok := strings.CutPrefix(arg, "port="); ok {
 			bridge, err := net.Dial("tcp", "127.0.0.1:"+port)
@@ -177,6 +180,52 @@ func TestProgramWithTransport(t *testing.T) {
 	})
 }
 
+// TestTemporaryState checks that a client without a home directory removes the directory for
+// the files of its transport programs when it ends.
+func TestTemporaryState(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("cannot send an interrupt to another process")
+	}
+	n := newBridgeNet(t, 1)
+	n.behindTransports("fake")
+	temp, file := t.TempDir(), filepath.Join(t.TempDir(), "bridges")
+	if err := os.WriteFile(file, []byte(n.withTransport[0]), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestProgramWithBridges$")
+	// Without HOME it would find the real home directory, but nothing can be created in a file.
+	cmd.Env = append(os.Environ(), childVariable+"="+file, "HOME="+file, "TMPDIR="+temp)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	timeout := time.AfterFunc(time.Minute, func() { _ = cmd.Process.Kill() })
+	defer timeout.Stop()
+	left := func() []string {
+		dirs, _ := filepath.Glob(filepath.Join(temp, "tor-client-*"))
+		return dirs
+	}
+	for lines := bufio.NewScanner(out); lines.Scan(); {
+		if strings.Contains(lines.Text(), "--socks5-hostname ") {
+			if got := left(); len(got) != 1 {
+				t.Errorf("while the client runs there are %q, want one directory", got)
+			}
+			if err := cmd.Process.Signal(os.Interrupt); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Errorf("the client ended with %v", err)
+	}
+	if got := left(); len(got) > 0 {
+		t.Errorf("the client left %q", got)
+	}
+}
+
 // TestTransportIsNotReplaced checks that a client whose transport program is gone does not
 // connect to the bridge without it.
 func TestTransportIsNotReplaced(t *testing.T) {
@@ -232,6 +281,9 @@ func TestStartPrograms(t *testing.T) {
 		if first == nil || second == nil || (first == second) != tc.same {
 			t.Errorf("%q: programs %p and %p, want the same: %v", tc.lines, first, second, tc.same)
 		}
+		if cb.tempState != "" {
+			t.Errorf("the client would remove %s when it ends", cb.tempState)
+		}
 		first.Close()
 		second.Close()
 	}
@@ -247,15 +299,16 @@ func TestStartPrograms(t *testing.T) {
 	}
 }
 
-// TestTransportPatience checks that only bridges with a transport get more time.
+// TestTransportPatience checks that only bridges get more time whose transport needs it.
 func TestTransportPatience(t *testing.T) {
 	cb := newCircuitBuilder(testLogger())
 	cb.guards.Dir = t.TempDir()
 	defer outgoing.Replace(nil)()
-	if err := cb.useBridges(parseLines(t, []string{"x 192.0.2.71:1", "192.0.2.72:1"}), transports{"x": "/x"}, false); err != nil {
+	if err := cb.useBridges(parseLines(t, []string{"snowflake 192.0.2.71:1", "x 192.0.2.72:1", "obfs4 192.0.2.73:1", "webtunnel 192.0.2.74:1", "192.0.2.75:1"}),
+		transports{"snowflake": "/x", "x": "/x", "obfs4": "/x", "webtunnel": "/x"}, false); err != nil {
 		t.Fatal(err)
 	}
-	for i, want := range []time.Duration{2 * time.Minute, 0} {
+	for i, want := range []time.Duration{2 * time.Minute, 2 * time.Minute, 0, 0, 0} {
 		b := cb.bridges[cb.guards.Bridges[i]]
 		if got := b.linkTo().HandshakeTimeout; got != want {
 			t.Errorf("%s has %v for its handshake, want %v", b.name, got, want)
@@ -327,6 +380,7 @@ func TestTransportFlag(t *testing.T) {
 		{[]string{}, nil, ""},
 		{[]string{"-transport", "obfs4=" + program}, []string{"obfs4"}, ""},
 		{[]string{"-transport", "obfs4,webtunnel=" + program, "-transport", "snowflake=" + program}, []string{"obfs4", "snowflake", "webtunnel"}, ""},
+		{[]string{"-transport", "snowflake, OBFS4 =" + program}, []string{"obfs4", "snowflake"}, ""},
 		{[]string{"-transport", "obfs4"}, nil, "form name=program"},
 		{[]string{"-transport", "=" + program}, nil, "form name=program"},
 		{[]string{"-transport", "obfs4="}, nil, "program for obfs4"},
@@ -417,7 +471,7 @@ func TestTransportsAreSecret(t *testing.T) {
 		c.bridges[lines[0].Addr].program.Close() // so that all is logged
 	})
 	for name, text := range map[string]string{"output": normal, "debug log": debug} {
-		for _, secret := range []string{"192.0.2.71", "SecretOfTheBridge", "hidden0", fmt.Sprintf("%x", lines[0].Identity)} {
+		for _, secret := range []string{"192.0.2.71", "203.0.113.9", "2001:db8::9", "SecretOfTheBridge", "hidden0", fmt.Sprintf("%x", lines[0].Identity)} {
 			if strings.Contains(strings.ToLower(text), strings.ToLower(secret)) {
 				t.Errorf("the %s has %s:\n%s", name, secret, text)
 			}
