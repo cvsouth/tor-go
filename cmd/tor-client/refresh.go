@@ -62,8 +62,8 @@ func (p *refreshPlan) set(next, early time.Time, worthWaiting bool) {
 }
 
 // setFor plans the attempt to replace the consensus, which is in use now. Nobody has to
-// wait for it before it is due: the consensus is good until then, or it has expired
-// already and the directories had nothing newer.
+// wait for it before it is due: the consensus is good until then, or the directories have
+// none that fits the clock any better.
 func (p *refreshPlan) setFor(consensus *directory.Consensus) {
 	next := refreshTime(consensus)
 	p.set(next, next, false)
