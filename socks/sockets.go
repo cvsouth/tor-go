@@ -51,7 +51,7 @@ func checkSockets(unknown waits) (untold waits, gone bool) {
 		case !ok:
 			untold[u] = since
 		case !open:
-			u.leftBehind()
+			u.setGone()
 			gone = true
 		}
 	}
