@@ -188,7 +188,7 @@ func (b *chaosBuilder) stream(a *Assigner, rng *rand.Rand) {
 		}
 		b.assigned(req, circ)
 
-		switch rng.IntN(14) {
+		switch rng.IntN(16) {
 		case 0:
 			a.Refused(req, circ)
 		case 1:
@@ -196,6 +196,10 @@ func (b *chaosBuilder) stream(a *Assigner, rng *rand.Rand) {
 		case 2: // failed for another reason
 		case 12, 13:
 			a.Unresolved(req, circ, rng.IntN(2) == 0)
+		case 14:
+			a.Unanswered(req, circ, start)
+		case 15:
+			a.Answered(req, circ, rng.IntN(2) == 0)
 		case 3:
 			a.Release(req.Host)
 			return

@@ -15,7 +15,8 @@ import (
 
 const (
 	// maxAttempts is how many circuits a connection is tried on if the attempts fail.
-	// Those that get no answer do not count. As in C Tor, only time limits them.
+	// Those that get no answer do not count. As in C Tor, only time limits them, but
+	// after this many circuits they begin again with the first.
 	maxAttempts = 3
 	// requestWindow is how long a request can take in all. C Tor gives up after two
 	// minutes (SocksTimeout). So does the connection with the application, which still
@@ -64,17 +65,19 @@ func (s *Server) openStream(ctx context.Context, req circpool.Request, target st
 // it, tryCircuits tries others, until ctx is done. It returns the SOCKS reply.
 func (s *Server) tryCircuits(ctx context.Context, req circpool.Request, ask func(context.Context, *circuit.Circuit) error) (byte, error) {
 	start := time.Now()
-	unanswered := 0 // attempts that got no answer
+	unanswered := 0                       // attempts that got no answer
+	var silent, failed []*circuit.Circuit // their circuits, and those of other attempts
 	var lastErr error
 	var unresolved []*circuit.Circuit // those whose exits could not resolve the name
 	resolvable := false               // whether another exit could
 	defer func() { s.unresolved(req, unresolved, resolvable) }()
-	for len(req.Avoid)-unanswered < maxAttempts {
+	for len(failed) < maxAttempts {
 		answerTime := s.answerTime(unanswered)
 		wait := circuitWait(start, answerTime, lastErr)
 		if wait <= 0 {
 			break
 		}
+		req.Avoid = slices.Concat(failed, silent)
 		circ, err := s.getCircuit(ctx, req, wait)
 		if ctx.Err() != nil {
 			return replyFailure, errAppGone
@@ -93,20 +96,26 @@ func (s *Server) tryCircuits(ctx context.Context, req circpool.Request, ask func
 			break
 		}
 
+		begun := time.Now()
 		err = askWithin(ctx, answerTime, circ, ask)
+		s.noteAnswer(req, circ, begun, err)
 		if err == nil {
 			resolvable = true
-			s.opened(req, circ)
+			s.opened(req, circ, failed)
 			return replySuccess, nil
 		}
 		if ctx.Err() != nil {
-			return replyFailure, errAppGone // which is not the circuit's fault
+			return replyFailure, errAppGone
 		}
+		lastErr = err
 		if errors.Is(err, context.DeadlineExceeded) {
 			unanswered++
+			if silent = append(silent, circ); len(silent) == maxAttempts {
+				silent = nil
+			}
+			continue
 		}
-		req.Avoid = append(req.Avoid, circ)
-		lastErr = err
+		failed = append(failed, circ)
 		switch reason, _ := endReason(err); reason {
 		case endReasonResolveFailed:
 			unresolved = append(unresolved, circ)
@@ -209,14 +218,29 @@ func (s *Server) shouldRetry(req circpool.Request, circ *circuit.Circuit, err er
 	return false // the destination's own answer, such as "connection refused"
 }
 
-// opened tells the assigner that a stream was opened on circ, after those in
-// req.Avoid had failed. So that was not the destination's fault.
-func (s *Server) opened(req circpool.Request, circ *circuit.Circuit) {
+// noteAnswer tells the assigner whether the exit of circ has answered a request that was
+// sent to it at the given time and ended with err.
+func (s *Server) noteAnswer(req circpool.Request, circ *circuit.Circuit, begun time.Time, err error) {
+	if s.Assigner == nil {
+		return
+	}
+	_, ended := endReason(err)
+	switch {
+	case err == nil || ended:
+		s.Assigner.Answered(req, circ, err == nil)
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		s.Assigner.Unanswered(req, circ, begun)
+	}
+}
+
+// opened tells the assigner that a stream was opened on circ, after others had failed. So
+// that was not the destination's fault.
+func (s *Server) opened(req circpool.Request, circ *circuit.Circuit, failed []*circuit.Circuit) {
 	if s.Assigner != nil {
 		s.Assigner.Opened(circ)
 	}
-	for _, failed := range req.Avoid {
-		s.refused(req, failed)
+	for _, other := range failed {
+		s.refused(req, other)
 	}
 }
 
