@@ -37,11 +37,11 @@ type refreshPlan struct {
 	look      chan struct{} // holds an element if refreshConsensus should look at the clock now
 	forOnions atomic.Bool   // whether an onion service has needed it since the last attempt began
 
-	mu       sync.Mutex
-	next     time.Time     // when the next attempt is due, or the present one was
-	early    time.Time     // the same if a request needs it
-	hopeless bool          // whether the one before found that there is nothing newer
-	ended    chan struct{} // closed when the next or present one has ended
+	mu           sync.Mutex
+	next         time.Time     // when the next attempt is due, or the present one was
+	early        time.Time     // the same if a request needs it
+	worthWaiting bool          // whether a request should wait for it before it is due
+	ended        chan struct{} // closed when the next or present one has ended
 }
 
 // lookNow has refreshConsensus look at the clock, as timers stand still while the computer
@@ -54,18 +54,19 @@ func (p *refreshPlan) lookNow() {
 }
 
 // set plans the next attempt after the present one, if any, has ended.
-func (p *refreshPlan) set(next, early time.Time, hopeless bool) {
+func (p *refreshPlan) set(next, early time.Time, worthWaiting bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	close(p.ended)
-	p.next, p.early, p.hopeless, p.ended = next, early, hopeless, make(chan struct{})
+	p.next, p.early, p.worthWaiting, p.ended = next, early, worthWaiting, make(chan struct{})
 }
 
-// setFor plans the attempt to replace the consensus, which is in use now. If that has
-// expired already, the directories had nothing newer.
+// setFor plans the attempt to replace the consensus, which is in use now. Nobody has to
+// wait for it before it is due: the consensus is good until then, or it has expired
+// already and the directories had nothing newer.
 func (p *refreshPlan) setFor(consensus *directory.Consensus) {
 	next := refreshTime(consensus)
-	p.set(next, next, directory.ValidateFreshness(consensus) != nil)
+	p.set(next, next, false)
 }
 
 // setAfter plans another attempt after one has failed with err. Without a request it is
@@ -75,33 +76,30 @@ func (p *refreshPlan) setAfter(err error, retry time.Duration) {
 	if worthRepeating(err) {
 		early = min(retry, minRefreshRetry)
 	}
-	p.set(now.Add(retry), now.Add(early), !worthRepeating(err))
+	p.set(now.Add(retry), now.Add(early), worthRepeating(err))
 }
 
-// refreshDue returns when the next attempt to replace the circuit builder's consensus is
-// due, or the present one was.
-func (r *appRequests) refreshDue(cb *circuitBuilder) time.Time {
+// nextRefresh returns when the next attempt to replace the circuit builder's consensus is
+// due, or the present one was, and a channel that is closed when that has ended. The
+// channel is nil if there is no point in waiting for that yet.
+func (r *appRequests) nextRefresh(cb *circuitBuilder) (due time.Time, ended <-chan struct{}) {
 	p := &r.refresh
-	p.mu.Lock()
+	p.mu.Lock() // once for both, as the plan can change at any time
 	defer p.mu.Unlock()
+	due = p.next
 	if p.forOnions.Load() || r.asked.Load() && !cb.currentConsensus().ReasonablyLive() {
-		return p.early
+		due = p.early
 	}
-	return p.next
+	if !p.worthWaiting && timeOfDay().Before(due) {
+		return due, nil
+	}
+	return due, p.ended
 }
 
-// refreshEnd returns a channel that is closed when the next or present attempt to replace
-// the circuit builder's consensus has ended. It returns nil if there is no point in
-// waiting for that, as the one before found nothing newer and the next is not due yet.
-func (r *appRequests) refreshEnd(cb *circuitBuilder) <-chan struct{} {
-	notDue := timeOfDay().Before(r.refreshDue(cb))
-	p := &r.refresh
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if notDue && p.hopeless {
-		return nil
-	}
-	return p.ended
+// refreshDue returns only the time that nextRefresh does.
+func (r *appRequests) refreshDue(cb *circuitBuilder) time.Time {
+	due, _ := r.nextRefresh(cb)
+	return due
 }
 
 // freshConsensus returns the circuit builder's consensus. If that is too old to build
@@ -120,7 +118,7 @@ func (r *appRequests) freshConsensus(cb *circuitBuilder, onions bool) *directory
 			r.refresh.forOnions.Store(true)
 		}
 		r.refresh.lookNow()
-		ended := r.refreshEnd(cb)
+		_, ended := r.nextRefresh(cb)
 		if ended == nil {
 			return cb.currentConsensus() // It may just have been replaced
 		}

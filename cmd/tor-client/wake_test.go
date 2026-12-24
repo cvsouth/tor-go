@@ -231,6 +231,30 @@ func TestRequestsWithoutNewerConsensus(t *testing.T) {
 	}
 }
 
+// TestConsensusReplacedMeanwhile verifies that a request does not wait for the attempt of
+// the next hour if the new consensus arrives when it has just seen the old one.
+func TestConsensusReplacedMeanwhile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(72 * time.Hour) // The clock of the bubble starts at 0:00
+		cb := &circuitBuilder{consensus: hourlyConsensus(time.Now().Add(-48 * time.Hour)), logger: testLogger()}
+		requests, start := newAppRequests(), time.Now()
+		saved, arrived := timeOfDay, false
+		defer func() { timeOfDay = saved }()
+		timeOfDay = func() time.Time { // The request asks for the time after it has read the consensus
+			if !arrived {
+				arrived = true
+				cb.setConsensus(latestConsensus())
+				requests.refresh.setFor(cb.currentConsensus())
+			}
+			return saved()
+		}
+		got := requests.freshConsensus(cb, true)
+		if waited := time.Since(start); waited != 0 || got != cb.currentConsensus() {
+			t.Errorf("waited %v, got the new consensus: %v", waited, got == cb.currentConsensus())
+		}
+	})
+}
+
 // TestRequestsWithoutDirectories verifies how often the client tries to reach the
 // directories if that fails, and that requests end in time.
 func TestRequestsWithoutDirectories(t *testing.T) {
