@@ -354,6 +354,7 @@ func TestClientKeyIsNotVisible(t *testing.T) {
 					c.ClientKey = func([32]byte) *ecdh.PrivateKey { return key }
 					c.svc.clients = []*ecdh.PublicKey{simClientKey(c.T).PublicKey()}
 					c.network.hsdir = func(n int) string {
+						time.Sleep(time.Second) // By then the client has begun all circuits that it prepares
 						lines, cookie := c.svc.authLines(c.T)
 						return c.svc.withLines(c.T, tc.lines(descriptor{c.svc, n, lines, cookie}), cookie...)
 					}
