@@ -147,6 +147,7 @@ func httpHost(in []byte) string {
 	address := strings.Split(first, " ")[1]
 	if _, rest, ok := strings.Cut(address, "://"); ok {
 		address = rest[:strings.IndexAny(rest+"/", "/?#")]
+		address = address[strings.LastIndexByte(address, '@')+1:] // without user name and password
 	}
 	if i := strings.LastIndexByte(address, ':'); i > strings.LastIndexByte(address, ']') {
 		address = address[:i]
