@@ -24,17 +24,22 @@ func newSilentNet(t *testing.T) *silentNet {
 	}
 }
 
+// silent reports that a link to the guard has gone silent.
+func (n *silentNet) silent(id [20]byte, opened time.Time) {
+	n.guards.Silent(id, n.relay(id).IPv4AddrPort().String(), opened)
+}
+
 // circuit makes a circuit. It returns the guard, and whether the client uses the circuit.
 func (n *silentNet) circuit() (id [20]byte, used bool) {
 	n.t.Helper()
-	relay, err := n.guards.Select(n.consensus, &exit)
+	hop, err := n.guards.Select(n.consensus, &exit)
 	if errors.Is(err, ErrNoGuard) {
 		return id, false
 	}
 	if err != nil {
 		n.t.Fatal(err)
 	}
-	id = relay.Identity
+	id = hop.Identity
 	if !slices.Contains(n.tried, id) {
 		n.tried = append(n.tried, id)
 	}
@@ -45,11 +50,11 @@ func (n *silentNet) circuit() (id [20]byte, used bool) {
 	for start := time.Now(); n.stalled(id, time.Since(opened)); time.Sleep(100 * time.Millisecond) {
 		if time.Since(start) >= 10*time.Second { // as in package link
 			delete(n.links, id)
-			n.guards.Silent(id, opened)
+			n.silent(id, opened)
 			return id, false
 		}
 	}
-	if !n.guards.Succeeded(id) {
+	if !n.guards.Succeeded(hop) {
 		return id, false
 	}
 	n.used[id]++
@@ -109,7 +114,7 @@ func TestGuardsLeaveSilentGuard(t *testing.T) {
 
 		// It has worked for a while, so another silence is the first one again.
 		n.run(maxSilentDelay + silentAgain)
-		n.guards.Silent(first, n.links[first])
+		n.silent(first, n.links[first])
 		n.mustUse(first)
 	})
 }
@@ -238,11 +243,11 @@ func TestGuardsSilentTogether(t *testing.T) {
 		first, _ := n.circuit()
 		opened := time.Now()
 		time.Sleep(time.Minute)
-		n.guards.Silent(first, opened.Add(-time.Hour))
+		n.silent(first, opened.Add(-time.Hour))
 		time.Sleep(time.Second)
-		n.guards.Silent(first, opened)
+		n.silent(first, opened)
 		n.mustUse(first)
-		n.guards.Silent([20]byte{99}, opened) // Not a guard; must do nothing
+		n.guards.Silent([20]byte{99}, "192.0.2.1:9001", opened) // Not a guard; must do nothing
 	})
 }
 
@@ -252,8 +257,8 @@ func TestGuardsSilentTogether(t *testing.T) {
 func TestGuardsSilentAfterSuspends(t *testing.T) {
 	n := newSilentNet(t)
 	first, _ := n.circuit()
-	n.guards.Silent(first, time.Now())
-	if at := n.guards.find(first).silentAt; at.IsZero() || at != at.Round(0) {
+	n.silent(first, time.Now())
+	if at := n.state(first).silentAt; at.IsZero() || at != at.Round(0) {
 		t.Errorf("silence noted at %v, want a time without a monotonic clock reading", at)
 	}
 }
