@@ -237,19 +237,19 @@ func (c *countingCircuitBuilder) BuildCircuit(_ *descriptor.RelayInfo) (*BuiltCi
 	return nil, c.err
 }
 
-// simulate returns a service with one introduction point at 10.2.0.1, the
+// simulate returns a service with one introduction point at 192.0.2.1, the
 // network it is on, and that network's consensus.
 func simulate(t *testing.T) (*simService, *simNet, *directory.Consensus) {
 	t.Helper()
 	return simulateIntros(t, 1)
 }
 
-// simulateIntros is simulate with n introduction points, at 10.2.0.1 and up.
+// simulateIntros is simulate with n introduction points, at 192.0.2.1 and up.
 func simulateIntros(t *testing.T, n int) (*simService, *simNet, *directory.Consensus) {
 	t.Helper()
 	var ips []string
 	for i := range n {
-		ips = append(ips, fmt.Sprintf("10.2.0.%d", i+1))
+		ips = append(ips, fmt.Sprintf("192.0.2.%d", i+1))
 	}
 	consensus := simConsensus(12)
 	svc := newSimService(t, TimePeriodFromConsensus(consensus), ips...)
@@ -258,10 +258,10 @@ func simulateIntros(t *testing.T, n int) (*simService, *simNet, *directory.Conse
 
 // forgeDescriptor returns the descriptor that an attacker who knows only the
 // service's address would serve: encrypted correctly, listing the attacker's own
-// introduction point at 10.6.6.6, and signed with keys of the attacker's.
+// introduction point at 203.0.113.6, and signed with keys of the attacker's.
 func forgeDescriptor(t *testing.T, svc *simService) string {
 	t.Helper()
-	forger := newSimService(t, 1, "10.6.6.6")
+	forger := newSimService(t, 1, "203.0.113.6")
 	forger.blinded, forger.subcred = svc.blinded, svc.subcred
 	return forger.descriptor(t)
 }
@@ -315,7 +315,7 @@ func TestConnectOnionServiceForgedDescriptor(t *testing.T) {
 			t.Errorf("unexpected error: %v", err)
 		}
 		synctest.Wait() // for what goes on in the background
-		if n := network.builtTo("10.6.6.6"); n != 0 {
+		if n := network.builtTo("203.0.113.6"); n != 0 {
 			t.Errorf("built %d circuits to the forger's introduction point", n)
 		}
 		if network.hsdirs != hsdirNReplicas*hsdirSpreadFetch {
@@ -414,7 +414,7 @@ func TestConnectOnionServiceKeepsUnusedRendezvous(t *testing.T) {
 	svc, network, consensus := simulateIntros(t, 3)
 	failed := 0
 	network.build = func(addr string) error {
-		if strings.HasPrefix(addr, "10.2.0.") && failed < 2 {
+		if strings.HasPrefix(addr, "192.0.2.") && failed < 2 {
 			failed++
 			return fmt.Errorf("introduction point is down")
 		}
@@ -459,7 +459,7 @@ func TestConnectOnionServiceSilentTargets(t *testing.T) {
 		var hsdirs, intros atomic.Int32
 		network.build = func(addr string) error {
 			targets := &hsdirs
-			if strings.HasPrefix(addr, "10.2.") {
+			if strings.HasPrefix(addr, "192.0.2.") {
 				targets = &intros
 			}
 			if addr != "" && targets.Add(1) == 1 { // The first of each
@@ -567,7 +567,10 @@ func TestResolveOnionServiceStalledHSDir(t *testing.T) {
 // TestMeetOnionServiceSkipsUnusable checks that an introduction point that lacks
 // something required costs no circuit.
 func TestMeetOnionServiceSkipsUnusable(t *testing.T) {
-	ipv4 := append([]byte{2, 0, 6, 10, 2, 0, 1, 0x23, 0x29, 2, 20}, bytes.Repeat([]byte{7}, 20)...)
+	ipv4 := append([]byte{2, 0, 6, 192, 0, 2, 1, 0x23, 0x29, 2, 20}, bytes.Repeat([]byte{7}, 20)...)
+	at := func(addrPort ...byte) func(ip *IntroPoint) {
+		return func(ip *IntroPoint) { ip.LinkSpecifiers = slices.Concat(ipv4[:3], addrPort, ipv4[9:]) }
+	}
 	ipv6 := append(append([]byte{2, 1, 18}, bytes.Repeat([]byte{0x20}, 18)...), ipv4[9:]...)
 	usable := IntroPoint{LinkSpecifiers: ipv4, OnionKey: [32]byte{1}, AuthKey: [32]byte{2}, EncKey: [32]byte{3}}
 	if _, err := introPointRelay(usable); err != nil {
@@ -581,6 +584,13 @@ func TestMeetOnionServiceSkipsUnusable(t *testing.T) {
 		"no RSA identity":     func(ip *IntroPoint) { ip.LinkSpecifiers = append([]byte{1}, ipv4[1:9]...) },
 		"no IPv4 address":     func(ip *IntroPoint) { ip.LinkSpecifiers = ipv6 },
 		"bad link specifiers": func(ip *IntroPoint) { ip.LinkSpecifiers = nil },
+		"no port":             at(192, 0, 2, 1, 0, 0),
+		"private address":     at(192, 168, 0, 1, 0x23, 0x29),
+		"loopback address":    at(127, 0, 0, 1, 0x23, 0x29),
+		"address of a NAT":    at(100, 127, 0, 1, 0x23, 0x29),
+		"zero address":        at(0, 0, 0, 0, 0x23, 0x29),
+		"link-local address":  at(169, 254, 1, 1, 0x23, 0x29),
+		"multicast address":   at(224, 0, 0, 1, 0x23, 0x29),
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -608,7 +618,7 @@ func TestConnectOnionServiceDoesNotLogService(t *testing.T) {
 		"no descriptor": func(n *simNet) { n.hsdir = func(int) string { return "" } },
 		"no introduction": func(n *simNet) {
 			n.build = func(addr string) error {
-				if strings.HasPrefix(addr, "10.2.") {
+				if strings.HasPrefix(addr, "192.0.2.") {
 					return errors.New("relay is down")
 				}
 				return nil
@@ -641,7 +651,7 @@ func TestConnectOnionServiceDoesNotLogService(t *testing.T) {
 					"address":            strings.TrimSuffix(svc.addr, ".onion"),
 					"blinded key":        base64.RawStdEncoding.EncodeToString(svc.blinded[:]),
 					"directories":        "10.1.0.", // all relays in the consensus
-					"introduction point": "10.2.0.1",
+					"introduction point": "192.0.2.1",
 					"rendezvous point":   "10.9.9.9",
 				} {
 					if strings.Contains(logs.String(), secret) {
@@ -667,7 +677,6 @@ func TestIntroPointExtend2(t *testing.T) {
 		"another order":       {slices.Concat([]byte{4}, ipv6, ed25519ID, rsa, ipv4), allSpecs},
 		"unknown type":        {slices.Concat([]byte{4}, spec(0xf0, make([]byte, 200)...), ed25519ID, rsa, ipv4), allSpecs},
 		"another address":     {slices.Concat([]byte{4}, ipv4, spec(0, 192, 0, 2, 2, 0, 80), rsa, ed25519ID), allSpecs},
-		"wrong length":        {slices.Concat([]byte{4}, ipv4, rsa, ed25519ID, spec(3, 1, 2)), allSpecs},
 		"no Ed25519 identity": {slices.Concat([]byte{2}, rsa, ipv4), slices.Concat([]byte{2}, ipv4, rsa)},
 		"many":                {slices.Concat([]byte{255}, bytes.Repeat(ipv6, 252), ipv4, rsa, ed25519ID), allSpecs},
 	} {

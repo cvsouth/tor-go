@@ -13,7 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
-	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -553,9 +553,12 @@ func introPointRelay(ip IntroPoint) (*descriptor.RelayInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse link specifiers: %w", err)
 	}
+	addr, _ := netip.ParseAddr(specs.Address)
 	switch {
-	case net.ParseIP(specs.Address).To4() == nil:
+	case !addr.Is4() || specs.ORPort == 0:
 		return nil, fmt.Errorf("no IPv4 address")
+	case isLocal(addr):
+		return nil, fmt.Errorf("the relay has an address of a local network")
 	case specs.Identity == [20]byte{}:
 		return nil, fmt.Errorf("no RSA identity")
 	case ip.OnionKey == [32]byte{}:
@@ -572,6 +575,14 @@ func introPointRelay(ip IntroPoint) (*descriptor.RelayInfo, error) {
 		ORPort:       specs.ORPort,
 		Ed25519ID:    specs.Ed25519ID,
 	}, nil
+}
+
+// isLocal reports whether an IPv4 address is for local networks or multicast. C Tor does
+// not ask relays to connect there (extend_info_addr_is_allowed).
+func isLocal(addr netip.Addr) bool {
+	b := addr.As4()
+	return b[0] == 0 || b[0] == 100 && b[1]&0xc0 == 64 || // "This network" and carrier-grade NAT
+		addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast()
 }
 
 // rendezvous is a circuit whose last hop is waiting for the service to join it.

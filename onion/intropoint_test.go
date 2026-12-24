@@ -1,10 +1,14 @@
 package onion
 
 import (
+	"bytes"
+	"crypto/ed25519"
 	"encoding/base64"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // testLinkSpecs is a link specifier block with an IPv4 address and an RSA identity.
@@ -13,14 +17,24 @@ func testLinkSpecs(lastOctet byte) []byte {
 	return append(block, make([]byte, 20)...)
 }
 
-// testCert is an Ed25519 certificate for a key filled with b. It is not signed.
+// testSigner signs the certificates of the introduction points.
+var testSigner = ed25519.NewKeyFromSeed(make([]byte, 32))
+
+var testSigningKey = [32]byte(testSigner.Public().(ed25519.PublicKey))
+
+// testCert is an Ed25519 certificate for a key filled with b.
 func testCert(certType, b byte) string {
-	cert := make([]byte, 104)
-	cert[0], cert[1], cert[6] = 1, certType, 1
-	for i := 7; i < 39; i++ {
-		cert[i] = b
+	return simPEM(testSimCert(certType, b))
+}
+
+func testSimCert(certType, b byte) simCert {
+	return simCert{
+		certType: certType,
+		expires:  time.Now().Add(time.Hour),
+		key:      bytes.Repeat([]byte{b}, 32),
+		exts:     signedWith(testSigningKey[:]),
+		sign:     func(msg []byte) []byte { return ed25519.Sign(testSigner, msg) },
 	}
-	return "-----BEGIN ED25519 CERT-----\n" + base64.StdEncoding.EncodeToString(cert) + "\n-----END ED25519 CERT-----\n"
 }
 
 // testIntroPoint is a well-formed introduction point at 192.0.2.<lastOctet>.
@@ -42,22 +56,14 @@ func TestParseIntroPoints(t *testing.T) {
 	onionKey[0] = 0xAA
 	encKey := make([]byte, 32)
 	encKey[0] = 0xBB
-	authCert := make([]byte, 104)
-	authCert[7] = 0xCC
 
 	text := "introduction-point " + base64.StdEncoding.EncodeToString(linkSpec) + "\n" +
 		"onion-key ntor " + base64.RawStdEncoding.EncodeToString(onionKey) + "\n" +
-		"auth-key\n" +
-		"-----BEGIN ED25519 CERT-----\n" +
-		base64.StdEncoding.EncodeToString(authCert) + "\n" +
-		"-----END ED25519 CERT-----\n" +
+		"auth-key\n" + testCert(0x09, 0xCC) +
 		"enc-key ntor " + base64.RawStdEncoding.EncodeToString(encKey) + "\n" +
-		"enc-key-cert\n" +
-		"-----BEGIN ED25519 CERT-----\n" +
-		base64.StdEncoding.EncodeToString(authCert) + "\n" +
-		"-----END ED25519 CERT-----\n"
+		"enc-key-cert\n" + testCert(0x0b, 0xDD)
 
-	points, err := parseIntroPoints(text)
+	points, err := parseIntroPoints(text, testSigningKey)
 	if err != nil {
 		t.Fatalf("parseIntroPoints: %v", err)
 	}
@@ -86,7 +92,7 @@ func TestParseIntroPoints(t *testing.T) {
 func TestParseIntroPointsMultiple(t *testing.T) {
 	text := testIntroPoint(1) + testIntroPoint(2) + testIntroPoint(3)
 
-	points, err := parseIntroPoints(text)
+	points, err := parseIntroPoints(text, testSigningKey)
 	if err != nil {
 		t.Fatalf("parseIntroPoints: %v", err)
 	}
@@ -96,7 +102,7 @@ func TestParseIntroPointsMultiple(t *testing.T) {
 }
 
 func TestParseIntroPointsEmpty(t *testing.T) {
-	points, err := parseIntroPoints("")
+	points, err := parseIntroPoints("", testSigningKey)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -118,12 +124,29 @@ func TestParseIntroPointsSkipsMalformed(t *testing.T) {
 		t.Fatalf("no line starts with %q", prefix)
 		return ""
 	}
-	noAddress := base64.StdEncoding.EncodeToString(append([]byte{1, 0x02, 20}, make([]byte, 20)...))
+	// withSpecs changes the link specifiers, and withCert one of the certificates.
+	withSpecs := func(specs ...[]byte) string {
+		return replaceLine("introduction-point ", "introduction-point "+base64.StdEncoding.EncodeToString(slices.Concat(specs...))+"\n")
+	}
+	withCert := func(certType byte, alter func(c *simCert)) string {
+		c := testSimCert(certType, 9)
+		alter(&c)
+		return strings.Replace(good, testCert(certType, 9), simPEM(c), 1)
+	}
+	_, other := simKey(t)
+	unsigned := func(c *simCert) { c.sign = func(msg []byte) []byte { return ed25519.Sign(other, msg) } }
+	expired := func(c *simCert) { c.expires = time.Now().Add(-2 * time.Hour) }
+	otherKey := func(c *simCert) {
+		unsigned(c)
+		c.exts = signedWith(other.Public().(ed25519.PublicKey))
+	}
 
 	tests := map[string]string{
 		"link specifiers not base64":  replaceLine("introduction-point ", "introduction-point !!!\n"),
 		"link specifiers truncated":   replaceLine("introduction-point ", "introduction-point AgAGCgAAASMp\n"),
-		"link specifiers, no address": replaceLine("introduction-point ", "introduction-point "+noAddress+"\n"),
+		"link specifiers, no address": withSpecs([]byte{1, 0x02, 20}, make([]byte, 20)),
+		"link specifiers, bad length": withSpecs([]byte{3}, testLinkSpecs(9)[1:], []byte{3, 2, 0, 0}),
+		"link specifiers, more after": withSpecs(testLinkSpecs(9), []byte{0}),
 		"onion-key not base64":        replaceLine("onion-key ", "onion-key ntor !!!\n"),
 		"onion-key too short":         replaceLine("onion-key ", "onion-key ntor AAAA\n"),
 		"onion-key missing":           replaceLine("onion-key ", ""),
@@ -131,7 +154,18 @@ func TestParseIntroPointsSkipsMalformed(t *testing.T) {
 		"auth-key truncated":          strings.Replace(good, testCert(0x09, 9), "-----BEGIN ED25519 CERT-----\nAQkA\n-----END ED25519 CERT-----\n", 1),
 		"auth-key unterminated":       strings.Replace(good, "-----END ED25519 CERT-----\n", "", 2),
 		"auth-key cert not base64":    strings.Replace(good, testCert(0x09, 9), "-----BEGIN ED25519 CERT-----\n!!!\n-----END ED25519 CERT-----\n", 1),
-		"enc-key-cert missing":        strings.Replace(good, testCert(0x0b, 9), "", 1),
+		"auth-key of another type":    withCert(0x09, func(c *simCert) { c.certType = 0x0b }),
+		"auth-key expired":            withCert(0x09, expired),
+		"auth-key not signed":         withCert(0x09, unsigned),
+		"auth-key signed by another":  withCert(0x09, otherKey),
+		"auth-key twice":              good + "auth-key\n" + testCert(0x09, 9),
+		"enc-key-cert of other type":  withCert(0x0b, func(c *simCert) { c.certType = 0x09 }),
+		"enc-key-cert expired":        withCert(0x0b, expired),
+		"enc-key-cert not signed":     withCert(0x0b, unsigned),
+		"enc-key-cert by another":     withCert(0x0b, otherKey),
+		"enc-key-cert twice":          good + "enc-key-cert\n" + testCert(0x0b, 9),
+		"enc-key-cert missing":        strings.Replace(good, "enc-key-cert\n"+testCert(0x0b, 9), "", 1),
+		"enc-key-cert is empty":       strings.Replace(good, testCert(0x0b, 9), "", 1),
 		"enc-key-cert unterminated":   strings.TrimSuffix(good, "-----END ED25519 CERT-----\n"),
 		"enc-key-cert not base64":     strings.Replace(good, testCert(0x0b, 9), "-----BEGIN ED25519 CERT-----\n!!!\n-----END ED25519 CERT-----\n", 1),
 		"enc-key not base64":          replaceLine("enc-key ", "enc-key ntor !!!\n"),
@@ -140,7 +174,7 @@ func TestParseIntroPointsSkipsMalformed(t *testing.T) {
 	}
 	for name, bad := range tests {
 		t.Run(name, func(t *testing.T) {
-			points, err := parseIntroPoints("create2-formats 2\n" + testIntroPoint(1) + bad + testIntroPoint(2))
+			points, err := parseIntroPoints("create2-formats 2\n"+testIntroPoint(1)+bad+testIntroPoint(2), testSigningKey)
 			if err != nil {
 				t.Fatalf("parseIntroPoints: %v", err)
 			}
@@ -154,7 +188,7 @@ func TestParseIntroPointsSkipsMalformed(t *testing.T) {
 				}
 			}
 
-			if _, err := parseIntroPoints("create2-formats 2\n" + bad); err == nil {
+			if _, err := parseIntroPoints("create2-formats 2\n"+bad, testSigningKey); err == nil {
 				t.Error("expected an error when no introduction point is usable")
 			}
 		})
@@ -175,7 +209,7 @@ func TestDescriptorHostileSize(t *testing.T) {
 	outer := func(text string) { _, _ = parseSignedDescriptor(text) }
 	middle := func(text string) { _, _ = parseFirstLayerPlaintext(text) }
 	authorized := func(text string) { _, _, _ = parseAuthClients(text) }
-	inner := func(text string) { _, _ = parseIntroPoints(text) }
+	inner := func(text string) { _, _ = parseIntroPoints(text, testSigningKey) }
 	tests := []struct {
 		name  string
 		parse func(string)
@@ -213,7 +247,7 @@ func TestParseIntroPointsLimit(t *testing.T) {
 	// Malformed introduction points do not count.
 	text.WriteString("introduction-point !!!\n")
 
-	points, err := parseIntroPoints(text.String())
+	points, err := parseIntroPoints(text.String(), testSigningKey)
 	if err != nil {
 		t.Fatalf("20 intro points: %v", err)
 	}
@@ -222,7 +256,7 @@ func TestParseIntroPointsLimit(t *testing.T) {
 	}
 
 	text.WriteString(testIntroPoint(21))
-	if points, err := parseIntroPoints(text.String()); err == nil {
+	if points, err := parseIntroPoints(text.String(), testSigningKey); err == nil {
 		t.Fatalf("accepted a descriptor with %d intro points", len(points))
 	}
 }

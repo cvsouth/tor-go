@@ -134,7 +134,7 @@ func FuzzParseIntroPoints(f *testing.F) {
 	f.Add("")
 
 	f.Fuzz(func(t *testing.T, text string) {
-		points, err := parseIntroPoints(text)
+		points, err := parseIntroPoints(text, testSigningKey)
 		if err != nil {
 			return
 		}
@@ -147,7 +147,7 @@ func FuzzParseIntroPoints(f *testing.F) {
 
 // FuzzDescriptorLayers encrypts and signs the fuzzed text of the two inner layers.
 func FuzzDescriptorLayers(f *testing.F) {
-	svc := newSimService(f, 1, "10.2.0.1")
+	svc := newSimService(f, 1, "192.0.2.1")
 	inner := svc.introText()
 
 	// Seeds: valid descriptors
@@ -183,7 +183,7 @@ func FuzzDescriptorLayers(f *testing.F) {
 // authorization, which come from the service.
 func FuzzAuthClients(f *testing.F) {
 	key := simClientKey(f)
-	svc := newSimService(f, 1, "10.2.0.1")
+	svc := newSimService(f, 1, "192.0.2.1")
 	svc.clients = []*ecdh.PublicKey{key.PublicKey()}
 	valid, cookie := svc.authLines(f)
 	message := "encrypted\n" + svc.encryptLayer(f, svc.introText(), "hsdir-encrypted-data", cookie...)

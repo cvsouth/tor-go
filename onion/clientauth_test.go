@@ -101,10 +101,13 @@ func TestAuthorizedDescriptorGenuine(t *testing.T) {
 	subcred := Subcredential(service, blinded)
 
 	key := mustClientKey(t, "90F2D60F917F2423F0989CE9979639435A5B01CF7AB3E0A1B900BEB892BAE443")
-	points, err := decryptDescriptor(outer, blinded, subcred, func() *ecdh.PrivateKey { return key })
-	if err != nil || len(points) != 3 {
-		t.Errorf("right key: %d introduction points, %v; want 3", len(points), err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Until(validAt))
+		points, err := decryptDescriptor(outer, blinded, subcred, func() *ecdh.PrivateKey { return key })
+		if err != nil || len(points) != 3 {
+			t.Errorf("right key: %d introduction points, %v; want 3", len(points), err)
+		}
+	})
 	if _, err := decryptDescriptor(outer, blinded, subcred, func() *ecdh.PrivateKey { return simClientKey(t) }); !errors.Is(err, ErrWrongClientKey) {
 		t.Errorf("wrong key: %v", err)
 	}
@@ -199,9 +202,9 @@ func TestClientKeyChanges(t *testing.T) {
 			c.svc.clients = clients
 			c.svc.revision++
 			for i := range c.svc.intros {
-				c.svc.intros[i] = newSimIntro(t, fmt.Sprintf("10.%d.0.%d", c.svc.revision, i+1))
+				c.svc.intros[i] = newSimIntro(t, fmt.Sprintf("192.0.%d.%d", c.svc.revision, i+1))
 			}
-			current := fmt.Sprintf("10.%d.0.", c.svc.revision)
+			current := fmt.Sprintf("192.0.%d.", c.svc.revision)
 			c.network.build = func(addr string) error {
 				if addr == "" || strings.HasPrefix(addr, "10.1.0.") || strings.HasPrefix(addr, current) {
 					return nil

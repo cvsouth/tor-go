@@ -186,7 +186,7 @@ func TestClientOldIntroductionPoints(t *testing.T) {
 					synctest.Wait()
 				}
 
-				c.svc.intros = []simIntro{newSimIntro(t, "10.3.0.1")}
+				c.svc.intros = []simIntro{newSimIntro(t, "203.0.113.1")}
 				c.svc.revision++
 				descriptor := c.svc.descriptor(t)
 				c.network.hsdir = func(int) string { return descriptor }
