@@ -378,16 +378,9 @@ func (r *loopbackRelay) extend(circID uint32, msg []byte) (reply cell.Cell, work
 	return nil, true
 }
 
-// answer replies to a relay cell as the last hop, or returns nil if it needs no
-// reply. For EXTEND2 it also returns the new hop.
-func (r *loopbackRelay) answer(hops []relayHop, c cell.Cell) (cell.Cell, *relayHop, error) {
-	early := c.Command() == cell.CmdRelayEarly
-	if early {
-		hops[0].early++
-	}
-	if hops[0].early > 8 {
-		return nil, nil, fmt.Errorf("too many RELAY_EARLY cells, for which relays close a circuit")
-	}
+// open decrypts a relay cell for the last hop. It returns an error if real relays would
+// not take the cell.
+func open(hops []relayHop, c cell.Cell) ([]byte, error) {
 	msg := slices.Clone(c.Payload())
 	for _, h := range hops {
 		h.kf.XORKeyStream(msg, msg)
@@ -397,8 +390,27 @@ func (r *loopbackRelay) answer(hops []relayHop, c cell.Cell) (cell.Cell, *relayH
 	clear(msg[5:9])
 	_, _ = last.df.Write(msg)
 	if [4]byte(last.df.Sum(nil)) != digest {
-		return nil, nil, fmt.Errorf("relay cell not addressed to the last hop")
+		return nil, fmt.Errorf("relay cell not addressed to the last hop")
 	}
+	if c.Command() == cell.CmdRelayEarly {
+		hops[0].early++
+	} else if msg[0] == circuit.RelayExtend2 {
+		return nil, fmt.Errorf("EXTEND2 is not in a RELAY_EARLY cell, so relays drop it")
+	}
+	if hops[0].early > 8 {
+		return nil, fmt.Errorf("more than 8 RELAY_EARLY cells, for which relays close a circuit")
+	}
+	return msg, nil
+}
+
+// answer replies to a relay cell as the last hop, or returns nil if it needs no
+// reply. For EXTEND2 it also returns the new hop.
+func (r *loopbackRelay) answer(hops []relayHop, c cell.Cell) (cell.Cell, *relayHop, error) {
+	msg, err := open(hops, c)
+	if err != nil {
+		return nil, nil, err
+	}
+	last := &hops[len(hops)-1]
 	data := msg[11 : 11+binary.BigEndian.Uint16(msg[9:11])]
 
 	var newHop *relayHop
@@ -406,9 +418,6 @@ func (r *loopbackRelay) answer(hops []relayHop, c cell.Cell) (cell.Cell, *relayH
 	var replyData []byte
 	switch msg[0] {
 	case circuit.RelayExtend2:
-		if !early {
-			return nil, nil, fmt.Errorf("EXTEND2 is not in a RELAY_EARLY cell, so that relays drop it")
-		}
 		if reply, works := r.extend(c.CircID(), data); !works {
 			return reply, nil, nil
 		}
