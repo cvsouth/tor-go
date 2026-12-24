@@ -120,7 +120,13 @@ func TestLineIsSecret(t *testing.T) {
 			fmt.Fprintf(&out, verb+"\n", value)
 		}
 	}
-	for _, handler := range []slog.Handler{slog.NewJSONHandler(&out, nil), slog.NewTextHandler(&out, nil)} {
+	options := &slog.HandlerOptions{ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+		if a.Key == slog.TimeKey {
+			return slog.Attr{} // Its digits can be those of a secret by chance
+		}
+		return a
+	}}
+	for _, handler := range []slog.Handler{slog.NewJSONHandler(&out, options), slog.NewTextHandler(&out, options)} {
 		slog.New(handler).Info("bridge", "line", b, "pointer", &b, "list", []Line{b}, "struct", struct{ B Line }{b})
 	}
 	for _, secret := range []string{"77", "4d", "9001", "9,1", "2329", fingerprint[:4], "1,35,69", "secret", "736563", "obfs4"} {
