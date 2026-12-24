@@ -12,7 +12,18 @@ import (
 	"time"
 )
 
+// noLookups makes the test fail if a name is looked up with the DNS server of the system.
+func noLookups(t *testing.T) {
+	saved := net.DefaultResolver
+	t.Cleanup(func() { net.DefaultResolver = saved })
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
+		t.Error("a DNS server is asked")
+		return nil, errors.New("refused")
+	}}
+}
+
 func TestListenLoopback(t *testing.T) {
+	noLookups(t)
 	for _, addr := range []string{"127.0.0.1:0", "localhost:0"} {
 		ln, err := listenLoopback(addr)
 		if err != nil {
@@ -21,7 +32,7 @@ func TestListenLoopback(t *testing.T) {
 		}
 		_ = ln.Close()
 	}
-	for _, addr := range []string{"0.0.0.0:0", ":0", "[::]:0", "192.0.2.1:0", "127.0.0.1", "127.0.0.1:port"} {
+	for _, addr := range []string{"0.0.0.0:0", ":0", "[::]:0", "192.0.2.1:0", "127.0.0.1", "127.0.0.1:port", "computer:0", "a.localhost:0"} {
 		if ln, err := listenLoopback(addr); err == nil {
 			_ = ln.Close()
 			t.Errorf("listens at %s", addr)

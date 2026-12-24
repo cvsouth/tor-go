@@ -2,9 +2,9 @@ package socks
 
 import (
 	"encoding/binary"
-	"encoding/hex"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -13,6 +13,8 @@ const (
 	typeA     = 1
 	typePTR   = 12 // the name of an address
 	typeAAAA  = 28
+	typeSVCB  = 64 // for services in general
+	typeHTTPS = 65 // the same for web sites
 	classINET = 1
 )
 
@@ -131,25 +133,29 @@ func encodeName(name string) []byte {
 	return append(b, 0)
 }
 
-// reverseAddr returns the address whose name a question is about. For 192.0.2.1, that is
-// a question about 1.2.0.192.in-addr.arpa.
-func reverseAddr(name string) (addr netip.Addr, ok bool) {
+// reverseNetwork returns the network that a name belongs to under which DNS has the names of
+// addresses: 192.0.2.1/32 for 1.2.0.192.in-addr.arpa, and 192.0.2.0/24 for
+// 2.0.192.in-addr.arpa and for a.2.0.192.in-addr.arpa. whole is whether the name is just that
+// of an address.
+func reverseNetwork(name string) (network netip.Prefix, whole bool) {
 	name = strings.ToLower(name)
-	if digits, ok := strings.CutSuffix(name, ".in-addr.arpa"); ok {
-		parts := strings.Split(digits, ".")
-		slices.Reverse(parts)
-		addr, err := netip.ParseAddr(strings.Join(parts, "."))
-		return addr, err == nil && addr.Is4()
+	b, base, bits := make([]byte, 4), 10, 8 // for each label
+	digits, ok := strings.CutSuffix(name, ".in-addr.arpa")
+	if !ok {
+		b, base, bits = make([]byte, 16), 16, 4
+		if digits, ok = strings.CutSuffix(name, ".ip6.arpa"); !ok {
+			return netip.Prefix{}, false
+		}
 	}
-	digits, ok := strings.CutSuffix(name, ".ip6.arpa")
-	parts := strings.Split(digits, ".")
-	if !ok || slices.ContainsFunc(parts, func(s string) bool { return len(s) != 1 }) {
-		return netip.Addr{}, false
+	labels, known := strings.Split(digits, "."), 0
+	for _, label := range slices.Backward(labels) {
+		n, err := strconv.ParseUint(label, base, bits)
+		if err != nil || label != strconv.FormatUint(n, base) || known == 8*len(b) {
+			break
+		}
+		b[known/8] |= byte(n << (8 - bits - known%8))
+		known += bits
 	}
-	slices.Reverse(parts)
-	b, err := hex.DecodeString(strings.Join(parts, ""))
-	if err != nil || len(b) != 16 {
-		return netip.Addr{}, false
-	}
-	return netip.AddrFrom16([16]byte(b)).Unmap(), true
+	addr, _ := netip.AddrFromSlice(b)
+	return netip.PrefixFrom(addr, known), known == 8*len(b) && known == bits*len(labels)
 }

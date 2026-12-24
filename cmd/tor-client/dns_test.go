@@ -16,6 +16,7 @@ func TestListenDNS(t *testing.T) {
 	if conn, err := listenDNS(""); conn != nil || err != nil {
 		t.Errorf("without an address: %v, %v", conn, err)
 	}
+	noLookups(t)
 	for _, addr := range []string{"127.0.0.1:0", "localhost:0"} {
 		conn, err := listenDNS(addr)
 		if err != nil {
@@ -24,7 +25,7 @@ func TestListenDNS(t *testing.T) {
 		}
 		_ = conn.Close()
 	}
-	for _, addr := range []string{"0.0.0.0:0", ":0", "[::]:0", "192.0.2.1:0", "127.0.0.1", "127.0.0.1:port"} {
+	for _, addr := range []string{"0.0.0.0:0", ":0", "[::]:0", "192.0.2.1:0", "127.0.0.1", "127.0.0.1:port", "computer:0", "a.localhost:0"} {
 		if conn, err := listenDNS(addr); err == nil {
 			_ = conn.Close()
 			t.Errorf("listens at %s", addr)
