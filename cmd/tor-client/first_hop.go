@@ -46,7 +46,7 @@ func (cb *circuitBuilder) createFirstHop(guard *pathselect.FirstHop) (*firstHop,
 		Ed25519ID: guard.Ed25519ID,
 	}, cb.logger)
 	if err != nil {
-		cb.guards.Failed(guard.Identity, began)
+		cb.guards.Failed(guard, began)
 		return nil, fmt.Errorf("guard handshake: %w", err)
 	}
 
@@ -57,7 +57,7 @@ func (cb *circuitBuilder) createFirstHop(guard *pathselect.FirstHop) (*firstHop,
 	c, err := circuit.CreateWithin(timeout, share.Link, relayInfoFromConsensus(guard.Relay), cb.logger)
 	if err != nil {
 		if share.CreateFailed() {
-			cb.guards.Failed(guard.Identity, began)
+			cb.guards.Failed(guard, began)
 		}
 		share.Release()
 		return nil, fmt.Errorf("circuit create: %w", err)

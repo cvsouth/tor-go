@@ -1,6 +1,8 @@
 package stream_test
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -49,4 +51,59 @@ func TestBeginGivesUpOnSilentLink(t *testing.T) {
 		<-done
 		_ = c.Destroy()
 	})
+}
+
+// TestNothingWaitsForBlockedLine checks that a request ends with its context, and that Close
+// returns, although the line to the relay takes no cells. The relay is told as soon as it does.
+func TestNothingWaitsForBlockedLine(t *testing.T) {
+	begin := func(ctx context.Context, c *circuit.Circuit) error {
+		_, err := stream.BeginContext(ctx, c, "example.com:80")
+		return err
+	}
+	resolve := func(ctx context.Context, c *circuit.Circuit) error {
+		_, err := stream.ResolveContext(ctx, c, "example.com")
+		return err
+	}
+	for name, tt := range map[string]struct {
+		cmd     uint8
+		request func(ctx context.Context, c *circuit.Circuit) error
+		sent    bool // whether the line still takes the request
+	}{
+		"BEGIN":             {circuit.RelayBegin, begin, false},
+		"answer to BEGIN":   {circuit.RelayBegin, begin, true},
+		"RESOLVE":           {circuit.RelayResolve, resolve, false},
+		"answer to RESOLVE": {circuit.RelayResolve, resolve, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			n := newFakeNet(t)
+			c, fc := n.buildCircuit(t, 3)
+			c.StartReadLoop()
+			fc.silent.Store(true)
+			line := &n.toRelay.mu
+			if !tt.sent {
+				line.Lock()
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- tt.request(ctx, c) }()
+			var id uint16
+			if tt.sent {
+				id = fc.next(t, tt.cmd).streamID
+				line.Lock()
+			}
+
+			cancel()
+			if err := within(t, name, func() error { return <-done }); !errors.Is(err, context.Canceled) {
+				t.Errorf("error %v, want %v", err, context.Canceled)
+			}
+			line.Unlock()
+			if !tt.sent {
+				id = fc.next(t, tt.cmd).streamID
+			}
+			if end := fc.next(t, circuit.RelayEnd); end.streamID != id {
+				t.Errorf("the relay was told to end stream %d, want %d", end.streamID, id)
+			}
+		})
+	}
 }
