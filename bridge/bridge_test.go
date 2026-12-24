@@ -39,6 +39,9 @@ func TestParse(t *testing.T) {
 		"arguments to be escaped":     {`x 192.0.2.1:9001 a=;\ b=`, "x", "192.0.2.1:9001", "", `a=\;\\;b=`},
 		"longest arguments":           {"x 192.0.2.1:9001 url=" + long, "x", "192.0.2.1:9001", "", "url=" + long},
 		"fingerprint of only zeroes":  {"192.0.2.1:9001 " + strings.Repeat("0", 40), "", "192.0.2.1:9001", "", ""},
+		"quotes from pt_config.json":  {`    "obfs4 192.0.2.1:9001 ` + fingerprint + ` cert=x iat-mode=0",` + "\r", "obfs4", "192.0.2.1:9001", fingerprint, "cert=x;iat-mode=0"},
+		"quotes, last line":           {`'192.0.2.1:9001'`, "", "192.0.2.1:9001", "", ""},
+		"transport in capitals":       {"OBFS4 192.0.2.1:9001", "obfs4", "192.0.2.1:9001", "", ""},
 		"dummy address for snowflake": {"snowflake 0.0.3.0:1 url=https://example.com/", "snowflake", "0.0.3.0:1", "", "url=https://example.com/"},
 	} {
 		b, err := Parse(test.line)

@@ -17,7 +17,7 @@ import (
 // Line is a bridge line. Whoever learns of a bridge can block it, so a Line always prints
 // as "[bridge]", in a log too. Its fields do not.
 type Line struct {
-	Transport string         // Pluggable transport that it needs; empty if none
+	Transport string         // Pluggable transport that it needs, in lower case; empty if none
 	Addr      netip.AddrPort // Some transports do not connect there, but only tell bridges apart by it
 	Identity  [20]byte       // SHA-1 of its RSA identity key, called the fingerprint; zero if not given
 	Args      []string       // What the transport needs to know, each as key=value
@@ -33,16 +33,17 @@ func (Line) MarshalText() ([]byte, error) { return []byte("[bridge]"), nil }
 // password, which have at most 255 bytes each in SOCKS5.
 const maxEncodedArgs = 2 * 255
 
-// Parse reads one line, which may begin with the word Bridge, as in a torrc. What is wrong
-// with it is said without quoting it.
+// Parse reads one line, which may begin with the word Bridge, as in a torrc, or have quotes
+// and a comma around it, as in the pt_config.json of Tor Browser. What is wrong with it is
+// said without quoting it.
 func Parse(line string) (Line, error) {
-	items := strings.Fields(line)
+	items := strings.Fields(strings.Trim(line, "\"', \t\r\n"))
 	for len(items) > 0 && strings.EqualFold(items[0], "Bridge") { // More than one is a slip, as no transport has that name
 		items = items[1:]
 	}
 	var b Line
 	if len(items) > 0 && isTransport(items[0]) {
-		b.Transport, items = items[0], items[1:]
+		b.Transport, items = strings.ToLower(items[0]), items[1:]
 	}
 	if len(items) == 0 {
 		return Line{}, errors.New("no address")

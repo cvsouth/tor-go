@@ -36,6 +36,9 @@ const (
 	// How often to retry the known guards while nothing shows that the network is
 	// up. This is not in the spec. It lets the client recover soon after an outage.
 	outageRetry = 10 * time.Second
+	// The same for a bridge that has just begun to fail; the wait grows to the one above.
+	// Lyrebird fails to connect now and then. C Tor tries again after a second too.
+	bridgeRetry = time.Second
 	// How long the guards ahead must have been failing before the client contacts
 	// a guard it has not used. Doubles for each such guard, and for each guard ahead
 	// after the first three, used or not: otherwise letting every new guard work
@@ -379,6 +382,9 @@ func (s *Guards) isDue(g *guard, lastWorked, now time.Time) bool {
 	}
 	if s.known(g) {
 		delay = min(delay, outageRetry)
+		if len(s.Bridges) > 0 {
+			delay = min(delay, max(bridgeRetry, g.failedAt.Sub(g.failingSince)/2))
+		}
 	}
 	return now.Sub(g.failedAt) >= delay
 }

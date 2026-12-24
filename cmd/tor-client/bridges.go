@@ -240,9 +240,8 @@ func (cb *circuitBuilder) useBridges(lines []bridge.Line, programs transports, n
 	cb.bridges = make(bridges)
 	for i, line := range lines {
 		name := bridgeName(i)
-		if line.Transport != "" && programs[line.Transport] == "" {
-			cb.logger.Warn(name + " is not used: it needs the pluggable transport " + line.Transport +
-				". Set the program for that, for example with -transport " + line.Transport + "=/usr/bin/lyrebird")
+		if reason := whyUnused(line, lines, programs); reason != "" {
+			cb.logger.Warn(name + " is not used: " + reason)
 			continue
 		}
 		// As in C Tor, the last line with an address counts.
@@ -401,7 +400,7 @@ func (b *bridgeHop) linkTo() link.Relay {
 		Identity:    b.line.Identity,
 		AnyIdentity: b.line.Identity == [20]byte{},
 	}
-	if b.program != nil {
+	if b.program != nil && !slices.Contains(promptTransports, b.line.Transport) {
 		relay.HandshakeTimeout = transportPatience
 	}
 	return relay

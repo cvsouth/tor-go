@@ -19,9 +19,12 @@ import (
 	"github.com/cvsouth/tor-go/directory"
 )
 
+// withBridges and withoutBridges are how long startUp waits at least for the next attempt.
+var withBridges, withoutBridges = (&circuitBuilder{bridges: bridges{}}).startRetry, new(circuitBuilder).startRetry
+
 // attempts runs startUp until the given number of attempts has failed and one more
 // succeeds. It returns when each was made, counted from the first.
-func attempts(failures int, online func() bool) []time.Duration {
+func attempts(failures int, online func() bool, startRetry func(time.Duration) time.Duration) []time.Duration {
 	start := time.Now()
 	var made []time.Duration
 	startUp(func() error {
@@ -30,32 +33,37 @@ func attempts(failures int, online func() bool) []time.Duration {
 			return errors.New("no luck")
 		}
 		return nil
-	}, online, newAppRequests())
+	}, online, newAppRequests(), startRetry)
 	return made
 }
 
 // TestStartUpBacksOff verifies that a client that cannot start keeps trying, and
-// that it waits longer and longer, so that it does not flood the authorities.
+// that it waits longer and longer, so that it does not flood the authorities. With bridges
+// it begins with a second or two.
 func TestStartUpBacksOff(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		made := attempts(100, func() bool { return true })
-		if len(made) != 101 {
-			t.Fatalf("%d attempts, want 101", len(made))
+	for name, startRetry := range map[string]func(time.Duration) time.Duration{"bridges": withBridges, "no bridges": withoutBridges} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { testBackOff(t, startRetry) })
+		})
+	}
+}
+
+func testBackOff(t *testing.T, startRetry func(time.Duration) time.Duration) {
+	made := attempts(100, func() bool { return true }, startRetry)
+	if len(made) != 101 {
+		t.Fatalf("%d attempts, want 101", len(made))
+	}
+	var last, longest time.Duration
+	for i := range made[1:] {
+		wait, least := made[i+1]-made[i], startRetry(made[i])
+		if upper := min(max(least+time.Second, last*3), maxRefreshRetry); wait < least || wait > upper {
+			t.Errorf("wait %d is %v, want %v to %v", i, wait, least, upper)
 		}
-		upper := minRefreshRetry + time.Second
-		var last time.Duration
-		for i := range made[1:] {
-			wait := made[i+1] - made[i]
-			if wait < minRefreshRetry || wait > min(upper, maxRefreshRetry) {
-				t.Errorf("wait %d is %v, want %v to %v", i, wait, minRefreshRetry, min(upper, maxRefreshRetry))
-			}
-			upper = max(minRefreshRetry+time.Second, wait*3)
-			last = max(last, wait)
-		}
-		if last < 10*time.Minute {
-			t.Errorf("the longest wait is %v, so the waits do not grow", last)
-		}
-	})
+		last, longest = wait, max(longest, wait)
+	}
+	if longest < 10*time.Minute {
+		t.Errorf("the longest wait is %v, so the waits do not grow", longest)
+	}
 }
 
 // TestStartUpWaitsForNetwork verifies that the client starts soon after the network
@@ -66,7 +74,7 @@ func TestStartUpWaitsForNetwork(t *testing.T) {
 		const up = 5*time.Hour + 7*time.Minute
 		start := time.Now()
 		online := func() bool { return time.Since(start) >= up }
-		made := attempts(20, online)
+		made := attempts(20, online, withoutBridges)
 
 		first := slices.IndexFunc(made, func(at time.Duration) bool { return at >= up })
 		if first < 0 || made[first] > up+changeCheckInterval {
@@ -81,13 +89,27 @@ func TestStartUpWaitsForNetwork(t *testing.T) {
 	})
 }
 
+// TestStartUpAfterInterruption verifies that a client with bridges tries again soon after an
+// interruption of the network connection, although it had failed for long before that.
+func TestStartUpAfterInterruption(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		online := func() bool { return time.Since(start) < time.Hour || time.Since(start) >= 3*time.Hour }
+		made := attempts(100, online, withBridges)
+		first := slices.IndexFunc(made, func(at time.Duration) bool { return at >= 3*time.Hour })
+		if wait := made[first+1] - made[first]; wait > 2*time.Second {
+			t.Errorf("waited %v after the first attempt, want 1 to 2 seconds", wait)
+		}
+	})
+}
+
 // TestStartUpWithCacheButNoNetwork verifies that a client that has all it needs in
 // its cache still waits for a network connection.
 func TestStartUpWithCacheButNoNetwork(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const up = 42 * time.Second
 		start := time.Now()
-		made := attempts(0, func() bool { return time.Since(start) >= up })
+		made := attempts(0, func() bool { return time.Since(start) >= up }, withoutBridges)
 		if took := time.Since(start); took < up || took > up+changeCheckInterval || len(made) != 2 {
 			t.Errorf("started after %v and %d attempts, want 2 attempts and just over %v", took, len(made), up)
 		}
@@ -95,22 +117,26 @@ func TestStartUpWithCacheButNoNetwork(t *testing.T) {
 }
 
 // TestStartUpOnRequest verifies that a client that cannot reach the directories tries
-// again soon if an application asks, but not more than once a minute, and that this
+// again soon if an application asks, but not more often than it may, and that this
 // changes nothing if there is no network or if only the clock is wrong.
 func TestStartUpOnRequest(t *testing.T) {
 	const works = 10 * time.Hour // until the user has logged in to the network
 	unreachable := errors.New("unreachable")
 	for _, tc := range []struct {
-		name     string
-		err      error
-		offline  bool
-		every    time.Duration // between requests
-		min, max int           // attempts until then
+		name       string
+		err        error
+		offline    bool
+		every      time.Duration // between requests
+		min, max   int           // attempts until then
+		startRetry func(time.Duration) time.Duration
+		least      time.Duration // between attempts, after the first half minute
 	}{
-		{"asks all the time", unreachable, false, time.Second, 540, 601},
-		{"asks every 20 minutes", unreachable, false, 20 * time.Minute, 30, 200},
-		{"no network", unreachable, true, time.Second, 20, 21},
-		{"wrong clock", &clockError{}, false, time.Second, 20, 100},
+		{"asks all the time", unreachable, false, time.Second, 540, 601, withoutBridges, minRefreshRetry},
+		{"asks every 20 minutes", unreachable, false, 20 * time.Minute, 30, 200, withoutBridges, minRefreshRetry},
+		{"no network", unreachable, true, time.Second, 20, 21, withoutBridges, 0},
+		{"wrong clock", &clockError{}, false, time.Second, 20, 100, withoutBridges, minRefreshRetry},
+		{"asks all the time, bridges", unreachable, false, time.Second, 2300, 3610, withBridges, 10 * time.Second},
+		{"wrong clock, bridges", &clockError{}, false, time.Second, 20, 100, withBridges, minRefreshRetry},
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			start, requests := time.Now(), newAppRequests()
@@ -120,7 +146,7 @@ func TestStartUpOnRequest(t *testing.T) {
 			go func() {
 				defer close(requests.started)
 				startUp(func() error {
-					if wait := time.Since(last); wait < minRefreshRetry && !tc.offline {
+					if wait := time.Since(last); wait < tc.least && time.Since(start) > 30*time.Second {
 						t.Errorf("%s: two attempts within %v", tc.name, wait)
 					}
 					last = time.Now()
@@ -128,7 +154,7 @@ func TestStartUpOnRequest(t *testing.T) {
 						return nil
 					}
 					return tc.err
-				}, func() bool { return !tc.offline || working() }, requests)
+				}, func() bool { return !tc.offline || working() }, requests, tc.startRetry)
 			}()
 			for ; time.Since(start) < works; time.Sleep(tc.every) {
 				go func() { _ = requests.wait() }()
@@ -137,7 +163,7 @@ func TestStartUpOnRequest(t *testing.T) {
 			if err := requests.wait(); tc.err == unreachable && err != nil {
 				t.Errorf("%s: a request after the login: %v", tc.name, err)
 			}
-			if took := time.Since(asked); tc.err == unreachable && took > minRefreshRetry+changeCheckInterval {
+			if took := time.Since(asked); tc.err == unreachable && took > tc.least+changeCheckInterval {
 				t.Errorf("%s: started %v after the request", tc.name, took)
 			}
 			<-requests.started // which can be later than the end of the request
@@ -191,7 +217,7 @@ func TestStartUpNoticesClock(t *testing.T) {
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			setClockAt(t, time.Now().Add(20*time.Second), tc.set)
-			made := attempts(1, func() bool { return true })
+			made := attempts(1, func() bool { return true }, withoutBridges)
 			if soon := made[1] <= 20*time.Second+changeCheckInterval; soon != tc.notice {
 				t.Errorf("clock set by %v after 20s: tried again after %v", tc.set, made[1])
 			}
@@ -302,12 +328,15 @@ func TestNotReady(t *testing.T) {
 			{"only the network is missing", nil, true, []string{"no network connection", "will start when there is one"}},
 			{"other", other, false, []string{other.Error(), "firewall", "clock says " + clockTime(now)[:10], "Trying again in 1m30s, or sooner if an application"}},
 		} {
-			got := notReady(tc.err, tc.offline, 90*time.Second)
+			got := notReady(tc.err, tc.offline, 90*time.Second, time.Minute)
 			for _, want := range append(tc.want, "Not ready", "Applications have to wait", "Ctrl-C") {
 				if !strings.Contains(got, want) {
 					t.Errorf("%s: %q is missing from:\n%s", tc.name, want, got)
 				}
 			}
+		}
+		if got := notReady(other, false, 61*time.Second, time.Minute); strings.Contains(got, "sooner") || !strings.Contains(got, "Trying again in 1m1s.") {
+			t.Errorf("an application cannot shorten the wait, but the client says:\n%s", got)
 		}
 	})
 }

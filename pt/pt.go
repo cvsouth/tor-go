@@ -50,6 +50,7 @@ type Program struct {
 	name       string // For logs
 	transports []string
 	stateDir   string
+	hide       func(string) string
 	logger     *slog.Logger
 
 	ctx    context.Context // Done when the program is to end for good
@@ -65,10 +66,12 @@ type Program struct {
 	changed chan struct{}             // Closed when ready changes
 }
 
-// Start starts the program at path for the transports. It may keep files in stateDir.
-func Start(path string, transports []string, stateDir string, logger *slog.Logger) *Program {
+// Start starts the program at path for the transports. It may keep files in stateDir. What it
+// writes can name addresses that only it knows, so all of that goes through hide before it is
+// logged or part of an error.
+func Start(path string, transports []string, stateDir string, hide func(string) string, logger *slog.Logger) *Program {
 	p := &Program{
-		path: path, name: filepath.Base(path), transports: transports, stateDir: stateDir, logger: logger,
+		path: path, name: filepath.Base(path), transports: transports, stateDir: stateDir, hide: hide, logger: logger,
 		ended: make(chan struct{}), methods: make(map[string]netip.AddrPort), changed: make(chan struct{}),
 	}
 	p.ctx, p.cancel = context.WithCancel(context.Background())

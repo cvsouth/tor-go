@@ -342,6 +342,24 @@ func TestGuardsAfterOutage(t *testing.T) {
 	}
 }
 
+// TestGuardsAreNotTriedAtOnce checks that guards which have just failed are left alone for
+// longer than bridges, although none works.
+func TestGuardsAreNotTriedAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newGuardNet(t, 50)
+		n.works = func([20]byte) bool { return false }
+		for range primaryGuards {
+			if id, _ := n.connect(&exit); id == ([20]byte{}) {
+				t.Fatal("no guard to try")
+			}
+		}
+		time.Sleep(outageRetry - time.Second)
+		if id, _ := n.connect(&exit); id != ([20]byte{}) {
+			t.Error("the client tries a guard again too early")
+		}
+	})
+}
+
 // TestGuardsFailureLongAfterOutage checks that a guard which failed in an outage, and again
 // much later, is not left alone for long: the first failure says nothing about it.
 func TestGuardsFailureLongAfterOutage(t *testing.T) {
