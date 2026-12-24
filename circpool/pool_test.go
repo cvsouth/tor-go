@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cvsouth/tor-go/cell"
@@ -528,7 +529,7 @@ func TestPoolCloseWhenGuardsStopReading(t *testing.T) {
 	}()
 	select {
 	case <-closed:
-	case <-time.After(5 * destroyTimeout):
+	case <-time.After(10 * time.Second):
 		t.Fatal("Close is stuck on a circuit whose guard does not read")
 	}
 	select {
@@ -536,6 +537,24 @@ func TestPoolCloseWhenGuardsStopReading(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("circuit still open after Close")
 	}
+}
+
+// TestDestroyDoesNotDelayBuilds checks that a new circuit is not built only after the guards
+// have been told that old ones are over. That takes a while if they do not read.
+func TestDestroyDoesNotDelayBuilds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const maxAge = sweepInterval / 2 // so that nothing but Get finds out that they are old
+		p := NewPool(&stalledBuilder{}, PoolConfig{Size: 3, MaxAge: maxAge})
+		defer p.Close()
+		time.Sleep(maxAge)
+		start := time.Now()
+		if _, err := p.Get(); err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(start); took > 0 {
+			t.Errorf("Get took %v", took)
+		}
+	})
 }
 
 // flakyBuilder fails until it is told that the network is back.

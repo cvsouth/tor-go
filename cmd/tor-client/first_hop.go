@@ -24,8 +24,8 @@ type firstHop struct {
 }
 
 // Close ends the circuit and gives up its share of the link, which stays open for
-// other circuits. It does not wait, because telling a guard that has stopped
-// reading can take minutes.
+// other circuits. It does not wait until the guard has been told, which can take a
+// second if the guard has stopped reading.
 func (h *firstHop) Close() error {
 	h.once.Do(func() {
 		go func() {
