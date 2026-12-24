@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/big"
 	"net/netip"
 	"os"
@@ -69,6 +70,10 @@ type Guards struct {
 	Logger   *slog.Logger // slog.Default() if nil
 	OverIPv6 func() bool  // Whether to connect over IPv6, as there is no IPv4; never if nil
 
+	// Bridges has the addresses of the bridges to use instead of guards. The relay that
+	// Select returns has nothing but that address then, and the consensus can be an empty one.
+	Bridges []netip.AddrPort
+
 	mu        sync.Mutex
 	loaded    bool
 	unsaved   bool
@@ -86,6 +91,8 @@ type guard struct {
 	SampledOn     time.Time `json:"sampled_on"`
 	UsedOn        time.Time `json:"used_on,omitzero"`        // First used; zero if never
 	UnlistedSince time.Time `json:"unlisted_since,omitzero"` // Zero if listed
+	// For bridges only: its retryDelay if it is failing while another one works, or else 0
+	LeaveAlone time.Duration `json:"leave_alone,omitzero"`
 
 	relay *directory.Relay // In the current consensus; nil if not listed as a guard
 	contact
@@ -124,6 +131,19 @@ func (id *relayID) UnmarshalText(text []byte) error {
 func (s *Guards) Select(consensus *directory.Consensus, lastHop *directory.Relay) (*FirstHop, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	due, err := s.due(consensus, lastHop)
+	if err != nil {
+		return nil, err
+	}
+	if len(due) == 0 {
+		return nil, ErrNoGuard
+	}
+	return s.firstHop(due[0]), nil
+}
+
+// due returns the guards that the client may connect to now for a circuit to lastHop, in
+// the order in which to try them. Caller must hold s.mu.
+func (s *Guards) due(consensus *directory.Consensus, lastHop *directory.Relay) ([]*guard, error) {
 	now := time.Now()
 	if err := s.update(consensus, now); err != nil {
 		return nil, err
@@ -132,26 +152,13 @@ func (s *Guards) Select(consensus *directory.Consensus, lastHop *directory.Relay
 	s.checkVersion()
 	candidates := s.candidates(lastHop, now)
 	lastWorked := latestSuccess(candidates)
-	var selected *guard
-	for _, g := range candidates {
-		if !s.due(g, lastWorked, now) {
-			continue
-		}
-		if !lastWorked.IsZero() {
-			selected = g
-			break
-		}
+	candidates = slices.DeleteFunc(candidates, func(g *guard) bool { return !s.isDue(g, lastWorked, now) })
+	if lastWorked.IsZero() {
 		// Take turns while nothing works. Always starting with the first guard would
 		// leave no time for the others if connecting to it takes long to fail.
-		if selected == nil || g.failedAt.Before(selected.failedAt) {
-			selected = g
-		}
+		slices.SortStableFunc(candidates, func(a, b *guard) int { return a.failedAt.Compare(b.failedAt) })
 	}
-	if selected == nil {
-		return nil, ErrNoGuard
-	}
-	relay := *selected.relay
-	return &FirstHop{Relay: &relay, Addr: s.address(&relay)}, nil
+	return candidates, nil
 }
 
 // candidates returns the guards that suit a circuit to lastHop and that the client
@@ -254,6 +261,9 @@ func (s *Guards) fail(g *guard, now time.Time, waited time.Duration) {
 	if g.networkWasUp || g.retryDelay == 0 {
 		g.retryDelay = nextDelay(waited, s.known(g))
 	}
+	if len(s.Bridges) > 0 && g.networkWasUp {
+		g.LeaveAlone, s.unsaved = g.retryDelay, true
+	}
 }
 
 // Succeeded reports that the guard created a circuit. If it returns false, close
@@ -269,6 +279,9 @@ func (s *Guards) Succeeded(hop *FirstHop) bool {
 	now := time.Now()
 	g.workedAt = now
 	g.forgetFailures()
+	if g.LeaveAlone > 0 {
+		g.LeaveAlone, s.unsaved = 0, true
+	}
 
 	retry := false
 	for _, ahead := range s.sample[:slices.Index(s.sample, g)] {
@@ -310,12 +323,12 @@ func (s *Guards) find(identity [20]byte) *guard {
 }
 
 // known reports whether the client may contact the guard at any time: it has used
-// it before, or it is one of the first that are listed and can be reached.
+// it before, or it is one of the first that are listed and can be reached, or it is a bridge.
 func (s *Guards) known(g *guard) bool {
 	if !s.reachable(g) {
 		return false
 	}
-	if !g.UsedOn.IsZero() {
+	if !g.UsedOn.IsZero() || len(s.Bridges) > 0 {
 		return true
 	}
 	primary := 0
@@ -348,8 +361,8 @@ func latestSuccess(candidates []*guard) time.Time {
 	return last
 }
 
-// due reports whether it is time to try the guard. If the guard did not fail, it is.
-func (s *Guards) due(g *guard, lastWorked, now time.Time) bool {
+// isDue reports whether it is time to try the guard. If the guard did not fail, it is.
+func (s *Guards) isDue(g *guard, lastWorked, now time.Time) bool {
 	if g.failedAt.IsZero() {
 		return true
 	}
@@ -392,6 +405,9 @@ func (s *Guards) update(consensus *directory.Consensus, now time.Time) error {
 		if r := &consensus.Relays[i]; canBeGuard(r) {
 			listed[r.Identity] = r
 		}
+	}
+	if len(s.Bridges) > 0 {
+		listed = s.listBridges()
 	}
 	for _, g := range s.sample {
 		relay := listed[g.Identity]
@@ -460,6 +476,10 @@ func (s *Guards) dropOld(now time.Time) {
 // fill adds guards to the sample until enough of its guards are listed. Unlike in
 // the spec, guards that fail count as well, so failures never add new guards.
 func (s *Guards) fill(consensus *directory.Consensus, listed map[relayID]*directory.Relay, now time.Time) error {
+	if len(s.Bridges) > 0 {
+		s.fillWithBridges(listed, now)
+		return nil
+	}
 	missing := minSample
 	for _, g := range s.sample {
 		if g.relay != nil {
@@ -533,7 +553,12 @@ type guardState struct {
 
 const guardStateVersion = 1
 
-func (s *Guards) path() string { return filepath.Join(s.Dir, "guards.json") }
+func (s *Guards) path() string {
+	if len(s.Bridges) > 0 {
+		return filepath.Join(s.Dir, "bridges.json")
+	}
+	return filepath.Join(s.Dir, "guards.json")
+}
 
 func (s *Guards) logger() *slog.Logger {
 	if s.Logger == nil {
@@ -558,12 +583,16 @@ func (s *Guards) load() {
 		s.Dir = ""
 		return
 	}
-	if s.sample, err = parseGuardState(data); err != nil {
+	limit := maxSample
+	if len(s.Bridges) > 0 {
+		limit = math.MaxInt // It has as many as the user has set in the last weeks
+	}
+	if s.sample, err = parseGuardState(data, limit); err != nil {
 		s.logger().Warn("entry guard file is damaged, choosing new guards", "file", s.path(), "error", err)
 	}
 }
 
-func parseGuardState(data []byte) ([]*guard, error) {
+func parseGuardState(data []byte, limit int) ([]*guard, error) {
 	var state guardState
 	if err := json.Unmarshal(data, &state); err != nil {
 		return nil, err
@@ -571,7 +600,7 @@ func parseGuardState(data []byte) ([]*guard, error) {
 	if state.Version != guardStateVersion {
 		return nil, fmt.Errorf("unknown version %d", state.Version)
 	}
-	if len(state.Guards) > maxSample {
+	if len(state.Guards) > limit {
 		return nil, fmt.Errorf("it lists %d guards", len(state.Guards))
 	}
 	seen := make(map[relayID]bool)

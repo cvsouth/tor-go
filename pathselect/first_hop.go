@@ -1,6 +1,7 @@
 package pathselect
 
 import (
+	"cmp"
 	"net/netip"
 
 	"github.com/cvsouth/tor-go/directory"
@@ -31,16 +32,24 @@ type FirstHop struct {
 }
 
 // address returns the relay's address for the version of IP in use. It is not valid if there
-// is none, or if the relay is nil.
+// is none, or if the relay is nil. A bridge has one address, whichever version that is for.
 func (s *Guards) address(relay *directory.Relay) netip.AddrPort {
 	switch {
 	case relay == nil:
 		return netip.AddrPort{}
+	case len(s.Bridges) > 0:
+		return cmp.Or(relay.IPv4AddrPort(), relay.IPv6AddrPort())
 	case s.overIPv6:
 		return relay.IPv6AddrPort()
 	default:
 		return relay.IPv4AddrPort()
 	}
+}
+
+// firstHop returns a copy of the guard's relay with the address to connect to.
+func (s *Guards) firstHop(g *guard) *FirstHop {
+	relay := *g.relay
+	return &FirstHop{Relay: &relay, Addr: s.address(&relay)}
 }
 
 // reachable reports whether the guard is listed, with an address for the version of IP in use.
@@ -49,14 +58,21 @@ func (s *Guards) reachable(g *guard) bool { return s.address(g.relay).IsValid() 
 // findAt is find for reports about a connection to addr. It returns nil if that is not of the
 // version of IP in use, as such a report is about the network that the client was on before.
 func (s *Guards) findAt(identity [20]byte, addr netip.AddrPort) *guard {
+	if len(s.Bridges) > 0 {
+		return s.find(bridgeID(addr))
+	}
 	if addr.Addr().Is4() == s.overIPv6 {
 		return nil
 	}
 	return s.find(identity)
 }
 
-// checkVersion finds out which version of IP to use now. Caller must hold s.mu.
+// checkVersion finds out which version of IP to use now, which makes no difference for
+// bridges. Caller must hold s.mu.
 func (s *Guards) checkVersion() {
+	if len(s.Bridges) > 0 {
+		return
+	}
 	overIPv6 := s.OverIPv6 != nil && s.OverIPv6()
 	if overIPv6 == s.overIPv6 {
 		return

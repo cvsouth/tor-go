@@ -79,7 +79,7 @@ Everyone who uses the computer can connect to the proxy. Only applications that 
 
 - **Names:** Have the application send names to the proxy. With `curl --socks5`, curl looks them up itself, and your DNS server learns which sites you visit. `curl --socks5-hostname` does not do that. SOCKS4 can only carry addresses, and SOCKS4a also names. To an HTTP proxy, applications normally send names. If an address arrives with SOCKS that was not looked up through Tor, the client logs a warning.
 - **Isolation:** Connections with different SOCKS usernames or passwords never share a circuit. Any values will do, for example `curl --proxy socks5h://alice:1@127.0.0.1:9050`. With SOCKS4, the user ID does the same, and with an HTTP proxy its username and password, as in `http://alice:1@127.0.0.1:9050`. Connections without them can share one, even those of different people, and then come from the same address. About 10 minutes after the first use of a circuit, new connections move to another one, usually with another exit, even with the same username and password. Connections that are open stay where they are. For onion services, the 10 minutes start again with each new connection.
-- **IPv6:** If this computer has a route to the Internet over IPv4, the client connects to Tor only over that. Without one, it connects over IPv6. So a VPN that takes away the IPv4 route when it goes down has to block IPv6 as well.
+- **IPv6:** If this computer has a route to the Internet over IPv4, the client connects to Tor only over that. Without one, it connects over IPv6. So a VPN that takes away the IPv4 route when it goes down has to block IPv6 as well. With bridges, it uses the address in the bridge line on any network.
 - **Files:** The entry guards and the list of relays are kept in `~/.daphne/tor-cache`. Do not delete `guards.json` without need: the more guards a client uses, the more likely one of them is hostile.
 - **Debug log:** `-debug-log` writes one to a file. It names your guard and the other relays used, which can show which onion services you visited, so do not publish it.
 
@@ -110,10 +110,27 @@ Then start the client with `-onion-auth-dir ~/.daphne/onion-auth`. It finds new 
 
 The keys work for everyone who can connect to the proxy, whatever their SOCKS username. As with C Tor, a website that knows the address of a service can find out whether you are let in, by having your browser load something from there.
 
+### Bridges
+
+Where access to Tor is blocked, the client can connect through a bridge. That is a relay which is in no public list. Ask for some at [bridges.torproject.org](https://bridges.torproject.org/options/en), with "none" as the pluggable transport, and put them into a file, one on each line:
+
+```
+192.0.2.1:443 4352E58420E68F5E40BADE7FADDFCC63A84E4D2B
+```
+
+```sh
+tor-client -bridge-file ~/.daphne/bridges.txt
+```
+
+The client then connects to nothing but these bridges, from its first start on. It uses one of them, and turns to the next one only if that fails. If none works, it says so and keeps trying. Use the option at every start: without it, the client connects to Tor directly.
+
+- **What they hide:** A bridge hides from someone who only compares addresses with the list of relays that you use Tor. It does not hide it from someone who looks at the connection itself, as many networks that block Tor do. Only a pluggable transport such as obfs4 hides that too, and this client cannot use those yet. Until then, use Tor Browser there.
+- **Keep them secret:** Whoever learns of a bridge can block it. The client does not log which ones you have. It remembers in `~/.daphne/tor-cache/bridges.json` which one worked, so do not publish that file either. `guards.json` stays as it is for when you no longer need bridges. A bridge can also be set with `-bridge '<line>'`, but then others who use the computer can see it.
+
 ### Not supported
 
 - UDP
-- Bridges and pluggable transports, so the client does not work where access to Tor is blocked
+- Pluggable transports, so the client only works where Tor is blocked by the addresses of its relays
 - Hosting onion services, and running a relay
 
 ## Using the packages

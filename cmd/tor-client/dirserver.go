@@ -187,7 +187,7 @@ func directoryCachesFor(cb *circuitBuilder, consensus *directory.Consensus, n in
 func consensusServers(cb *circuitBuilder) []dirServer {
 	servers := directoryCaches(cb, maxDirCaches)
 	if current := cb.currentConsensus(); current == nil || directory.ValidateFreshness(current) != nil {
-		servers = append(servers, directoryAuthorities(cb.network.overIPv6(), cb.logger)...)
+		servers = append(servers, cb.directServers()...)
 	}
 	return servers
 }

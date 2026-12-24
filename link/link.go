@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/cvsouth/tor-go/cell"
+	"github.com/cvsouth/tor-go/internal/outgoing"
 )
 
 // circuitQueueLen is how many cells can wait for a circuit to read them. A relay may
@@ -321,8 +322,7 @@ func handshakeWithRelay(dial func(addr string) (net.Conn, error), relay Relay, l
 }
 
 func dialTCP(addr string) (net.Conn, error) {
-	d := net.Dialer{Timeout: 10 * time.Second, Control: limitUnsent}
-	return d.Dial("tcp", addr)
+	return outgoing.TCP(&net.Dialer{Timeout: 10 * time.Second, Control: limitUnsent}, addr)
 }
 
 // handshake connects with dial and performs the full link handshake. Unless check is nil,
@@ -378,7 +378,7 @@ func handshake(dial func(addr string) (net.Conn, error), addr string, check func
 		_ = tlsConn.Close()
 		return nil, fmt.Errorf("validate CERTS: %w", err)
 	}
-	logger.Debug("certs validated", "identity", fmt.Sprintf("%x", proved.ed25519[:8]))
+	logger.Debug("certs validated") // Who it is is not logged: it can be a bridge, which is a secret
 
 	if check != nil {
 		if err := check(proved); err != nil {
@@ -494,7 +494,6 @@ func dialTLS(dial func(addr string) (net.Conn, error), addr string, logger *slog
 	}
 	peerCertDER := state.PeerCertificates[0].Raw
 	peerCertHash := sha256.Sum256(peerCertDER)
-	logger.Debug("peer TLS cert hash", "sha256", fmt.Sprintf("%x", peerCertHash))
 
 	return tlsConn, tcpConn, peerCertHash, nil
 }

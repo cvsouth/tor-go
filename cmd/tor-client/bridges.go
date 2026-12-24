@@ -1,0 +1,325 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	"net"
+	"net/netip"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/cvsouth/tor-go/bridge"
+	"github.com/cvsouth/tor-go/circuit"
+	"github.com/cvsouth/tor-go/directory"
+	"github.com/cvsouth/tor-go/internal/outgoing"
+	"github.com/cvsouth/tor-go/link"
+	"github.com/cvsouth/tor-go/pathselect"
+)
+
+// descriptorAge is how old the descriptor of a bridge gets before the client asks for it
+// again, as it has a key that changes from time to time. It is the same in C Tor.
+const descriptorAge = 3 * time.Hour
+
+// bridges has the bridges that the client uses, by address. It is nil if the user has set
+// none. If there are any, they take the place of the guards and also of the directory
+// authorities, and the client connects to nothing else.
+//
+// It tries them in the order of pathselect.Guards, the next one only if the last one fails.
+// C Tor connects to all of them at the start. That is faster if the first one is dead, but it
+// shows all the bridges that the user has to whoever watches the connection.
+type bridges map[netip.AddrPort]*bridgeHop
+
+// bridgeHop is a bridge and what the client has learned about it.
+type bridgeHop struct {
+	line bridge.Line
+	name string // for messages: whoever learns of a bridge can block it
+
+	mu       sync.Mutex
+	identity [20]byte         // that of the line, or else of the first relay that answered
+	relay    *directory.Relay // what its descriptor says; nil if there is none yet
+	worked   bool             // whether it has created a circuit with the key in relay
+	asked    time.Time        // when the client last asked for the descriptor
+	fetching *descriptorFetch // nil if it is not asking for that now
+}
+
+// descriptorFetch is a request for the descriptor of a bridge.
+type descriptorFetch struct {
+	done  chan struct{} // closed when the others are set
+	relay *directory.Relay
+	err   error
+}
+
+// bridgeFlags defines the flags for bridges. The function that it returns has to be called
+// after flag.Parse, and returns the bridge lines that they give. Its errors do not say what
+// is in the lines, unlike those of package flag, so it finds mistakes only then.
+func bridgeFlags() func() ([]bridge.Line, error) {
+	var sources []func() ([]bridge.Line, error)
+	flag.Func("bridge", "connect to the Tor network only through the bridge that this `line` describes. Can be given several times. Other users of this computer can see it; -bridge-file avoids that",
+		func(text string) error {
+			sources = append(sources, func() ([]bridge.Line, error) {
+				line, err := bridge.Parse(text)
+				if err != nil {
+					return nil, fmt.Errorf("invalid bridge line: %w", err)
+				}
+				return []bridge.Line{line}, nil
+			})
+			return nil
+		})
+	flag.Func("bridge-file", "like -bridge, for the bridge lines in this `file`", func(name string) error {
+		sources = append(sources, func() ([]bridge.Line, error) { return readBridges(name) })
+		return nil
+	})
+	return func() (lines []bridge.Line, err error) {
+		if len(sources) > 0 && flag.NArg() > 0 {
+			return nil, errors.New("unexpected argument. Has the bridge line quotes around it?")
+		}
+		for _, source := range sources {
+			more, err := source()
+			if err != nil {
+				return nil, err
+			}
+			lines = append(lines, more...)
+		}
+		return lines, nil
+	}
+}
+
+func readBridges(name string) ([]bridge.Line, error) {
+	text, err := os.ReadFile(name)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read the bridges: %w", err)
+	}
+	lines, err := bridge.ParseList(string(text))
+	if err == nil && len(lines) == 0 {
+		err = errors.New("there are none in it") // Going on without any would be the opposite of what the user wants
+	}
+	if err != nil {
+		return nil, fmt.Errorf("file with bridges: %w", err)
+	}
+	return lines, nil
+}
+
+func bridgeName(i int) string { return fmt.Sprintf("bridge %d", i+1) }
+
+// hideBridges returns a replacer for logs that puts the names of the bridges in the place of
+// what others could find or recognize them by.
+func hideBridges(lines []bridge.Line) *strings.Replacer {
+	names := make(map[string]string)
+	for i, line := range slices.Backward(lines) { // Bridges with the same IP address get the first name for it
+		fingerprint := fmt.Sprintf("%x", line.Identity)
+		secrets := []string{line.Addr.String(), fingerprint, strings.ToUpper(fingerprint)}
+		if ip := line.Addr.Addr(); !ip.IsLoopback() { // Our proxy has that address too
+			secrets = append(secrets, ip.String())
+		}
+		for _, secret := range secrets {
+			names[secret] = "[" + bridgeName(i) + "]"
+		}
+	}
+	var pairs []string // The longest first, as one can be the beginning of another
+	for _, secret := range slices.SortedFunc(maps.Keys(names), func(a, b string) int { return len(b) - len(a) }) {
+		pairs = append(pairs, secret, names[secret])
+	}
+	return strings.NewReplacer(pairs...)
+}
+
+// useBridges has the client connect to nothing but these bridges, if there are any.
+func (cb *circuitBuilder) useBridges(lines []bridge.Line) error {
+	if len(lines) == 0 {
+		return nil
+	}
+	cb.bridges = make(bridges)
+	for i, line := range lines {
+		name := bridgeName(i)
+		if line.Transport != "" {
+			cb.logger.Warn(name + " needs the pluggable transport " + line.Transport + ". This version of the client cannot use those")
+			continue
+		}
+		// As in C Tor, the last line with an address counts.
+		if other := cb.bridges[line.Addr]; other != nil && other.line.Identity != line.Identity {
+			cb.logger.Warn(other.name + " and " + name + " have the same address, so only the second one is used")
+		}
+		cb.bridges[line.Addr] = &bridgeHop{line: line, name: name, identity: line.Identity}
+		cb.guards.Bridges = append(cb.guards.Bridges, line.Addr)
+	}
+	if len(cb.bridges) == 0 {
+		return errors.New("none of the bridges can be used")
+	}
+	outgoing.Replace(cb.bridges.dial)
+	cb.network.find = func() (ipv4, ipv6 bool) {
+		// A bridge has one address, so there is nothing to gain by waiting for IPv4.
+		return slices.ContainsFunc(cb.guards.Bridges, func(addr netip.AddrPort) bool { return routeFrom(addr).IsValid() }), false
+	}
+	return nil
+}
+
+// dial makes all outgoing connections of the client. It is what makes sure that there are
+// none that go around the bridges, no matter which part of the client asks for one.
+func (bs bridges) dial(d *net.Dialer, addr string) (net.Conn, error) {
+	if to, err := netip.ParseAddrPort(addr); err != nil || bs[to] == nil {
+		slog.Error("the client tried to connect to something else than a bridge, which was prevented. Please report this")
+		return nil, errors.New("not a bridge")
+	}
+	return d.Dial("tcp", addr)
+}
+
+// withAdvice adds to an error what the user can do if the reason is that no bridge works.
+func (cb *circuitBuilder) withAdvice(err error) error {
+	if err == nil || cb.bridges == nil || !cb.guards.BridgesFail() {
+		return err
+	}
+	return fmt.Errorf("none of the bridges works. If this computer is online, they may be blocked or no longer exist: "+
+		"get others from https://bridges.torproject.org (%w)", err)
+}
+
+// selectFirstHop selects the guard for a new circuit or, if the user has set any, a bridge.
+// If the client does not have the descriptor of that yet, it first gets it.
+func (cb *circuitBuilder) selectFirstHop(consensus *directory.Consensus) (*pathselect.FirstHop, error) {
+	hop, err := cb.guards.Select(consensus, nil)
+	if err != nil || cb.bridges == nil {
+		return hop, err
+	}
+	return cb.describe(hop)
+}
+
+// describe completes a bridge from pathselect.Guards, which only knows its address.
+func (cb *circuitBuilder) describe(hop *pathselect.FirstHop) (*pathselect.FirstHop, error) {
+	began := time.Now()
+	relay, err := cb.bridges[hop.Addr].descriptor(func(known *directory.Relay) (*directory.Relay, error) {
+		return cb.fetchDescriptor(hop.Addr, known)
+	})
+	if err != nil {
+		cb.guards.Failed(hop, began)
+		return nil, err
+	}
+	return &pathselect.FirstHop{Relay: relay, Addr: hop.Addr}, nil
+}
+
+// descriptor returns what the descriptor of the bridge says. It gets that with fetch if there
+// is none, and those who ask meanwhile wait for the same. If there is an old one, it returns
+// that, and has a new one fetched for the next time.
+func (b *bridgeHop) descriptor(fetch func(known *directory.Relay) (*directory.Relay, error)) (*directory.Relay, error) {
+	b.mu.Lock()
+	known, f := b.relay, b.fetching
+	if f == nil && (known == nil || timeOfDay().Sub(b.asked) >= descriptorAge) {
+		f = &descriptorFetch{done: make(chan struct{})}
+		b.fetching, b.asked = f, timeOfDay()
+		go func() {
+			defer close(f.done)
+			f.relay, f.err = fetch(known)
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			b.fetching = nil
+			if f.err == nil {
+				b.relay, b.worked = f.relay, false
+			}
+		}()
+	}
+	b.mu.Unlock()
+	if known != nil {
+		return known, nil
+	}
+	<-f.done
+	return f.relay, f.err
+}
+
+// fetchDescriptor asks the bridge at addr for its descriptor. As in C Tor, the circuit for
+// that is created with the key in the last one, and without a key if there is none.
+func (cb *circuitBuilder) fetchDescriptor(addr netip.AddrPort, known *directory.Relay) (*directory.Relay, error) {
+	if known == nil {
+		known = &directory.Relay{}
+	}
+	c, err := cb.createFirstHop(&pathselect.FirstHop{Relay: known, Addr: addr})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = c.Close() }()
+	c.StartReadLoop()
+	l := c.share.Link
+	return directory.FetchBridgeDescriptor(c.Circuit, addr, l.RelayIdentityRSA, [32]byte(l.RelayIdentityEd25519))
+}
+
+// openLink returns a share in the link to the bridge. If its line has no fingerprint, the
+// client accepts whoever answers at first, but nobody else after that, like C Tor.
+func (b *bridgeHop) openLink(links *link.Links, logger *slog.Logger) (*link.Share, error) {
+	// This is always the same, also when the client knows more, so that there is one link.
+	share, err := links.Get(link.Relay{
+		Addr:        b.line.Addr.String(),
+		Identity:    b.line.Identity,
+		AnyIdentity: b.line.Identity == [20]byte{},
+	}, logger)
+	if err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.identity == ([20]byte{}) {
+		b.identity = share.Link.RelayIdentityRSA
+	}
+	if share.Link.RelayIdentityRSA != b.identity {
+		share.CreateFailed()
+		share.Release()
+		return nil, errors.New("another relay than before answers at the address of the bridge")
+	}
+	return share, nil
+}
+
+// created notes that the bridge has created a circuit with the key in relay. b is nil if it
+// is not a bridge.
+func (b *bridgeHop) created(relay *directory.Relay) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.worked = b.worked || b.relay == relay
+}
+
+// refused is called when the bridge did not create a circuit with the key in relay. It
+// reports whether it can be because the bridge has another key now. This is so if the key
+// did work before. The client then gets the descriptor again. b is nil if it is not a bridge.
+func (b *bridgeHop) refused(relay *directory.Relay) bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.relay == relay && !b.worked {
+		return false
+	}
+	if b.relay == relay {
+		b.relay = nil
+	}
+	return true
+}
+
+// directServers returns the servers that the client can ask without a circuit to others:
+// the directory authorities or, as in C Tor, the bridges instead.
+func (cb *circuitBuilder) directServers() []dirServer {
+	if cb.bridges == nil {
+		return directoryAuthorities(cb.network.overIPv6(), cb.logger)
+	}
+	var servers []dirServer
+	for _, hop := range cb.guards.DueBridges() {
+		servers = append(servers, dirServer{name: cb.bridges[hop.Addr].name, connect: func() (*circuit.Circuit, io.Closer, error) {
+			hop, err := cb.describe(hop)
+			if err != nil {
+				return nil, nil, err
+			}
+			c, err := cb.createFirstHop(hop)
+			if err != nil {
+				return nil, nil, err
+			}
+			cb.guards.Succeeded(hop)
+			c.StartReadLoop()
+			return c.Circuit, c, nil
+		}})
+	}
+	return servers
+}
