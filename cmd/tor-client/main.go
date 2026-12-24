@@ -37,9 +37,10 @@ func main() {
 	onionAuthKey := flag.String("onion-auth-key", "", "print your public key for the onion service with this `address`, which its owner needs to let you in, and exit. If there is no key in -onion-auth-dir, one is made")
 	extendedErrors := flag.Bool("socks-extended-errors", false, "tell applications with the SOCKS5 replies 0xF4 and 0xF5 that a key for an onion service is missing or wrong")
 	showVersion := flag.Bool("version", false, "print the version and exit")
+	noBridges := flag.Bool("no-bridges", false, "connect to Tor directly from now on, although this client has used bridges")
 	bridgeLines := bridgeFlags()
 	flag.Parse()
-	bridges, err := bridgeLines()
+	bridges, err := bridgeLines(os.Args[1:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
@@ -81,7 +82,7 @@ func main() {
 	cache := &directory.Cache{Dir: cacheDir(logger)}
 	cb := newCircuitBuilder(logger)
 	cb.guards.Dir, cb.guards.Logger = cache.Dir, logger // before bootstrap, which may build circuits
-	if err := cb.useBridges(bridges); err != nil {
+	if err := cb.useBridges(bridges, *noBridges); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
