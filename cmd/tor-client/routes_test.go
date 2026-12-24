@@ -302,3 +302,109 @@ func TestGuardWithoutIPv4(t *testing.T) {
 		mustUse(guard.IPv4AddrPort())
 	})
 }
+
+// brokenIPv6 returns a function for an attempt to reach a directory that only works over IPv4.
+func brokenIPv6(w *routeWatch) func() error {
+	return func() error {
+		if w.overIPv6() {
+			time.Sleep(19 * time.Second) // as long as it takes to try some directories
+			return errNotConnected
+		}
+		return nil
+	}
+}
+
+// TestStartWhenIPv4ComesUp checks that a client that cannot start over IPv6 does so soon after
+// IPv4 has come up, no matter how long that took.
+func TestStartWhenIPv4ComesUp(t *testing.T) {
+	for _, late := range []time.Duration{40 * time.Second, 5 * time.Minute, time.Hour, 4 * time.Hour} {
+		for range 10 { // The waits are random
+			synctest.Test(t, func(t *testing.T) {
+				w := &routeWatch{}
+				moveTo := moving(w, onlyIPv6)
+				up := time.Now().Add(late)
+				time.AfterFunc(late, func() { moveTo(bothIPs) })
+				w.waitAtStart()
+				startUp(brokenIPv6(w), w.look, newAppRequests(), withoutBridges)
+				if took := time.Since(up); took < 0 || took > 19*time.Second+changeCheckInterval {
+					t.Errorf("IPv4 came up after %v: the client started %v later", late, took)
+				}
+			})
+		}
+	}
+}
+
+// TestRefreshWhenIPv4ComesUp is the same for a client that runs, and cannot replace its
+// consensus over IPv6.
+func TestRefreshWhenIPv4ComesUp(t *testing.T) {
+	for range 10 {
+		w := &routeWatch{}
+		moveTo := moving(w, onlyIPv6)
+		inRefreshTestWithNetwork(t, w.look, fetching(brokenIPv6(w)), func(t *testing.T, cb *circuitBuilder) {
+			time.Sleep(9 * time.Hour) // The consensus was good for 3
+			moveTo(bothIPs)
+			time.Sleep(minRefreshRetry + 20*time.Second)
+			if until := cb.currentConsensus().ValidUntil; until.Before(time.Now()) {
+				t.Errorf("client still has a consensus that expired %v ago", time.Since(until))
+			}
+		})
+	}
+}
+
+// fetching makes a function to get a consensus from one that says whether it works.
+func fetching(attempt func() error) func() (*directory.Consensus, error) {
+	return func() (*directory.Consensus, error) {
+		if err := attempt(); err != nil {
+			return nil, err
+		}
+		return latestConsensus(), nil
+	}
+}
+
+// TestNetworkThatKeepsChanging checks that a client does not ask the directories all the time if
+// its network changes between IPv4 and only IPv6, and it cannot reach any.
+func TestNetworkThatKeepsChanging(t *testing.T) {
+	const lasts = 12 * time.Hour
+	for _, period := range []time.Duration{17 * time.Second, 40 * time.Second, 3 * time.Minute, 20 * time.Minute} {
+		start := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC) // of the clock in each test
+		w := &routeWatch{find: func() network {
+			if time.Since(start)/period%2 == 0 {
+				return onlyIPv6
+			}
+			return bothIPs
+		}}
+		var made []time.Time
+		attempt := func() error {
+			if w.online() { // The others reach nobody
+				made = append(made, time.Now())
+			}
+			return errNotConnected
+		}
+		check := func(what string, within int, after time.Duration) {
+			if len(made) < 20 {
+				t.Errorf("%s, network changes every %v: only %d attempts", what, period, len(made))
+			}
+			for i := within; i < len(made); i++ {
+				if pause := made[i].Sub(made[i-within]); pause < minRefreshRetry && made[i].Sub(made[0]) >= after {
+					t.Fatalf("%s, network changes every %v: %d attempts within %v", what, period, within+1, pause)
+				}
+			}
+			made = nil
+		}
+
+		synctest.Test(t, func(t *testing.T) {
+			startUp(func() error {
+				if err := attempt(); time.Since(start) < lasts {
+					return err
+				}
+				return nil
+			}, w.look, newAppRequests(), withoutBridges)
+			time.Sleep(ipv4Patience + time.Second) // until it does not wait for IPv4 any more
+		})
+		check("start", 2, 0) // One can be due just before the network changes
+
+		w = &routeWatch{find: w.find}
+		inRefreshTestWithNetwork(t, w.look, fetching(attempt), func(*testing.T, *circuitBuilder) { time.Sleep(lasts) })
+		check("refresh", 1, 5*time.Minute) // It begins with shorter waits, on any network
+	}
+}

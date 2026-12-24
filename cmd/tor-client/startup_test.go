@@ -33,7 +33,7 @@ func attempts(failures int, online func() bool, startRetry func(time.Duration) t
 			return errors.New("no luck")
 		}
 		return nil
-	}, online, newAppRequests(), startRetry)
+	}, overIPv4(online), newAppRequests(), startRetry)
 	return made
 }
 
@@ -154,7 +154,7 @@ func TestStartUpOnRequest(t *testing.T) {
 						return nil
 					}
 					return tc.err
-				}, func() bool { return !tc.offline || working() }, requests, tc.startRetry)
+				}, overIPv4(func() bool { return !tc.offline || working() }), requests, tc.startRetry)
 			}()
 			for ; time.Since(start) < works; time.Sleep(tc.every) {
 				go func() { _ = requests.wait() }()

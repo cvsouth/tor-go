@@ -66,7 +66,7 @@ func newSleeper(t *testing.T, sleep time.Duration, set func(*sleeper)) *sleeper 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		refreshConsensus(ctx, s.cb, s.refresh, nil, s.online, s.requests)
+		refreshConsensus(ctx, s.cb, s.refresh, nil, overIPv4(s.online), s.requests)
 	}()
 	t.Cleanup(func() {
 		cancel()

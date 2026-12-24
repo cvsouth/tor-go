@@ -75,6 +75,17 @@ func (w *routeWatch) look() (online, overIPv6 bool) {
 	return now.ipv4 || now.ipv6 && w.onlyIPv6, w.onlyIPv6
 }
 
+// versionChanged returns a function that reports whether the client now connects over another
+// version of IP than when versionChanged was called, according to look. If so, what has failed
+// in between may work now.
+func versionChanged(look func() (online, overIPv6 bool)) func() bool {
+	_, before := look()
+	return func() bool {
+		_, now := look()
+		return now != before
+	}
+}
+
 // waitForIPv4 notes whether there is only IPv6 for ipv4Patience. It looks every second, and
 // starts again if the computer has slept, as that may now be on another network.
 func (w *routeWatch) waitForIPv4() {

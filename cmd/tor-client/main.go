@@ -101,7 +101,7 @@ func main() {
 	requests := newAppRequests()
 	go func() {
 		cb.network.waitAtStart()
-		startUp(func() error { return cb.withAdvice(bootstrap(consensusFromCache(cache), cb, cache)) }, cb.network.online, requests, cb.startRetry)
+		startUp(func() error { return cb.withAdvice(bootstrap(consensusFromCache(cache), cb, cache)) }, cb.network.look, requests, cb.startRetry)
 		close(requests.started)
 		sayReady(ln.Addr())
 		refreshConsensus(context.Background(), cb, func() (*directory.Consensus, error) {
@@ -109,7 +109,7 @@ func main() {
 		}, func(consensus *directory.Consensus) {
 			askForMicrodescriptors(fetchMicrodescs, directoryCachesFor(cb, consensus, 1), consensus, nil, logger)
 			saveMicrodescriptors(consensus, cache, logger)
-		}, cb.network.online, requests)
+		}, cb.network.look, requests)
 	}()
 	pool := circpool.NewPool(&poolBuilder{cb: cb, requests: requests}, circpool.PoolConfig{Size: 3, Logger: logger})
 	assigner := circpool.NewAssigner(pool)
