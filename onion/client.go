@@ -72,7 +72,7 @@ type serviceKey struct {
 
 // service is what a Client knows about a service. Client.mu guards it.
 type service struct {
-	desc    *ConnectResult // The last one fetched; nil if there is none yet
+	desc    *ConnectResult // For the next attempt to begin with; nil if it has to fetch one
 	circuit *sharedCircuit // Takes new streams; nil if there is none
 	lastUse time.Time      // When a stream was last put on circuit
 }
@@ -87,6 +87,7 @@ type sharedCircuit struct {
 
 	// Guarded by Client.mu.
 	streams     int         // Those open and those waiting for the circuit
+	unanswered  time.Time   // When a caller first left without the service's answer; zero after an answer
 	left        time.Time   // When there was last a stream
 	lingerUntil time.Time   // Until then, the service may not have got all data of a stream
 	closing     bool        // settle has closed it, or left that to lingering
@@ -183,14 +184,15 @@ func (c *Client) connectStream(ctx context.Context, address string, port uint16,
 		s, err := within(ctx, func() (*stream.Stream, error) {
 			return beginStream(ctx, circ.built.Circuit, port, retried)
 		}, func(s *stream.Stream) { _ = s.Close() })
+		var end *stream.EndError
+		refused := errors.As(err, &end)
+		silent := c.noteAnswer(circ, err == nil || refused)
 		if err == nil {
 			return &onionStream{Stream: s, release: func(ended bool) { c.release(circ, !ended) }}, nil
 		}
 
-		var end *stream.EndError
-		refused := errors.As(err, &end)
 		timeUp := ctx.Err() != nil // The service may have had no time to answer
-		if !refused && !timeUp {
+		if !refused && !timeUp || silent {
 			c.retire(circ) // The circuit is dead, or the service or link is silent
 		}
 		c.release(circ, false)
@@ -211,6 +213,22 @@ func beginStream(ctx context.Context, circ *circuit.Circuit, port uint16, retrie
 	}
 	// Per rend-spec-v3 the address is left empty: services look only at the port.
 	return stream.BeginContext(ctx, circ, fmt.Sprintf(":%d", port))
+}
+
+// noteAnswer notes whether the service has answered a stream on circ. It returns whether
+// the circuit seems to be dead, because callers have left without an answer for beginTimeout.
+// Each of them alone may have left too soon to tell.
+func (c *Client) noteAnswer(circ *sharedCircuit, answered bool) (silent bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if answered {
+		circ.unanswered = time.Time{}
+		return false
+	}
+	if circ.unanswered.IsZero() {
+		circ.unanswered = time.Now()
+	}
+	return time.Since(circ.unanswered) >= beginTimeout
 }
 
 // circuit returns the circuit to a service for one more stream, which counts as
@@ -236,6 +254,7 @@ func (c *Client) circuit(ctx context.Context, key serviceKey) (*sharedCircuit, e
 		circ = &sharedCircuit{service: s, ready: make(chan struct{}), giveUp: giveUp}
 		s.circuit = circ
 		go c.connect(attempt, key, circ, s.desc)
+		s.desc = nil // It gets one attempt, see keep
 	}
 	circ.streams++
 	s.lastUse = time.Now()
@@ -248,6 +267,17 @@ func (c *Client) circuit(ctx context.Context, key serviceKey) (*sharedCircuit, e
 		c.release(circ, false)
 		return nil, fmt.Errorf("no connection to the onion service yet: %w", ctx.Err())
 	}
+}
+
+// keep has the next attempt to connect to s begin with desc, which was just fetched or has
+// just led to the service. It gets no second attempt, even if the first is given up early:
+// nobody knows then whether its introduction points are slow or gone. Fetching a good
+// descriptor again usually takes a second. But with one whose introduction points are gone,
+// callers with little patience would never get to the service.
+func (c *Client) keep(s *service, desc *ConnectResult) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s.desc = desc
 }
 
 // connect makes circ ready, unless ctx ends first, which circ.giveUp does. known is the
@@ -442,6 +472,7 @@ func (c *Client) tryConsensus(consensus *directory.Consensus, pubkey [32]byte, s
 		attempts /= 2
 		built, err := meetOnionService(known, attempts, builder, c.logger)
 		if err == nil {
+			c.keep(s, known)
 			built.Circuit.StartReadLoop()
 			return built, nil
 		}
@@ -458,9 +489,7 @@ func (c *Client) tryConsensus(consensus *directory.Consensus, pubkey [32]byte, s
 		return nil, fmt.Errorf("resolve onion service: %w", err)
 	}
 	c.logger.Debug("resolved onion service", "intro_points", len(desc.IntroPoints))
-	c.mu.Lock()
-	s.desc = desc // Now, in case nobody waits for the rest: the next attempt can use it
-	c.mu.Unlock()
+	c.keep(s, desc) // Now, in case nobody waits for the rest
 	built, err := meetOnionService(desc, attempts, builder, c.logger)
 	if err != nil {
 		return nil, err
