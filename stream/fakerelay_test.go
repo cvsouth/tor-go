@@ -102,9 +102,16 @@ type fakeNet struct {
 type clientLink struct {
 	w       io.Writer
 	waiting atomic.Int32 // how many writes have not been taken yet
-	mu      sync.Mutex   // a test that holds it stalls the link
+	mu      chanMutex    // a test that holds it stalls the link
 	writes  []int        // how many cells came with each write
 }
+
+// chanMutex is a mutex with which the time in a synctest bubble goes on while somebody
+// waits for it.
+type chanMutex chan struct{}
+
+func (m chanMutex) Lock()   { m <- struct{}{} }
+func (m chanMutex) Unlock() { <-m }
 
 func (l *clientLink) Write(p []byte) (int, error) {
 	l.waiting.Add(1)
@@ -121,7 +128,7 @@ func newFakeNet(t *testing.T) *fakeNet {
 	fromClientR, fromClientW := io.Pipe()
 	n := &fakeNet{
 		t:        t,
-		toRelay:  &clientLink{w: fromClientW},
+		toRelay:  &clientLink{w: fromClientW, mu: make(chanMutex, 1)},
 		toClient: toClientW,
 		key:      make([]byte, 32),
 		circs:    make(map[uint32]*fakeCirc),
