@@ -80,13 +80,13 @@ Everyone who uses the computer can connect to the proxy. Only applications that 
 
 - **Names:** Have the application send names to the proxy. With `curl --socks5`, curl looks them up itself, and your DNS server learns which sites you visit. `curl --socks5-hostname` does not do that. SOCKS4 can only carry addresses, and SOCKS4a also names. To an HTTP proxy, applications normally send names. If an address arrives with SOCKS that was not looked up through Tor, the client logs a warning.
 - **Isolation:** Connections with different SOCKS usernames or passwords never share a circuit. Any values will do, for example `curl --proxy socks5h://alice:1@127.0.0.1:9050`. With SOCKS4, the user ID does the same, and with an HTTP proxy its username and password, as in `http://alice:1@127.0.0.1:9050`. Connections without them can share one, even those of different people, and then come from the same address. About 10 minutes after the first use of a circuit, new connections move to another one, usually with another exit, even with the same username and password. Connections that are open stay where they are. For onion services, the 10 minutes start again with each new connection.
-- **IPv6:** If this computer has a route to the Internet over IPv4, the client connects to Tor only over that. Without one, it connects over IPv6. So a VPN that takes away the IPv4 route when it goes down has to block IPv6 as well. With bridges, it uses the address in the bridge line on any network.
+- **IPv6:** If this computer has a route to the Internet over IPv4, the client connects to Tor only over that. Without one, it connects over IPv6. So a VPN that takes away the IPv4 route when it goes down has to block IPv6 as well. With bridges this makes no difference: the client uses the address in the bridge line, or leaves the connection to the program for the transport.
 - **Files:** The entry guards and the list of relays are kept in `~/.daphne/tor-cache`. Do not delete `guards.json` without need: the more guards a client uses, the more likely one of them is hostile.
 - **Debug log:** `-debug-log` writes one to a file. It names your guard and the other relays used, which can show which onion services you visited, so do not publish it.
 
 Where memory is limited, as in a container, allow at least 96 MB. With 64 MB, set the environment variable `GOMEMLIMIT=48MiB`, or the client may be killed when it renews the list of relays.
 
-Tor hides where a connection comes from, not what an application says about you. Your Internet provider, and anyone else who can see your connection to Tor, can tell that you use Tor. They can also tell this client from Tor's own, because its encrypted connections begin differently. So can the relays you use, because it does not speak the newest parts of the protocol. As few people use it, that makes you stand out more. For browsing the web, use [Tor Browser](https://www.torproject.org/download/).
+Tor hides where a connection comes from, not what an application says about you. Your Internet provider, and anyone else who can see your connection to Tor, can tell that you use Tor. They can also tell this client from Tor's own, because its encrypted connections begin differently. So can the relays you use, because it does not speak the newest parts of the protocol. As few people use it, that makes you stand out more. A [bridge](#bridges) with a pluggable transport hides both from your provider, but not from the relays. For browsing the web, use [Tor Browser](https://www.torproject.org/download/).
 
 ### DNS
 
@@ -127,25 +127,31 @@ The keys work for everyone who can connect to the proxy, whatever their SOCKS us
 
 ### Bridges
 
-Where access to Tor is blocked, the client can connect through a bridge. That is a relay which is in no public list. Ask for some at [bridges.torproject.org](https://bridges.torproject.org/options/en), with "none" as the pluggable transport, and put them into a file, one on each line:
+Where access to Tor is blocked, the client can connect through a bridge, which is a relay that is in no public list. A pluggable transport also disguises the connection, so that it does not look like one to Tor: obfs4 makes it look like random data. Snowflake goes through the browsers of volunteers and looks like a video call. It is slower, but there is no fixed address to block. You need two things:
+
+- **Bridges:** Get obfs4 bridges from [bridges.torproject.org](https://bridges.torproject.org/options/en), from [@GetBridgesBot](https://t.me/GetBridgesBot) on Telegram, or from Tor Browser (Settings → Connection). There are [other ways](https://support.torproject.org/tor-browser/circumvention/getting-bridges/) if these are blocked too. Those for snowflake are the same for everybody. They are in the file `pt_config.json`, next to the program.
+- **The program for the transport:** lyrebird can do obfs4, snowflake and webtunnel. It is part of the [Tor Expert Bundle](https://www.torproject.org/download/tor/) for Linux, macOS and Windows, in `tor/pluggable_transports`. The older obfs4proxy, which Debian and Homebrew have, is enough for obfs4.
+
+Put the bridges into a file, one on each line, and say which program is for which transport:
 
 ```
-192.0.2.1:443 4352E58420E68F5E40BADE7FADDFCC63A84E4D2B
+obfs4 192.0.2.1:443 4352E58420E68F5E40BADE7FADDFCC63A84E4D2B cert=... iat-mode=0
 ```
 
 ```sh
-tor-client -bridge-file ~/.daphne/bridges.txt
+tor-client -bridge-file ~/.daphne/bridges.txt -transport obfs4,snowflake=/usr/bin/lyrebird
 ```
 
-The client then connects to nothing but these bridges, from its first start on. It uses one of them, and turns to the next one only if that fails. If none works, it says so and keeps trying. Use the option at every start. Once the client has used bridges, it does not start without the option, so that it never connects to Tor directly because you forgot it. When you no longer need bridges, start it once with `-no-bridges`.
+The client starts the program and connects to nothing but these bridges, from its first start on. It uses one of them, and turns to the next one only if that fails. If none works, it says so and keeps trying. Use both options at every start. Once the client has used bridges, it does not start without any, so that it never connects to Tor directly because you forgot them. When you no longer need bridges, start it once with `-no-bridges`.
 
-- **What they hide:** A bridge hides from someone who only compares addresses with the list of relays that you use Tor. It does not hide it from someone who looks at the connection itself, as many networks that block Tor do. Only a pluggable transport such as obfs4 hides that too, and this client cannot use those yet. Until then, use Tor Browser there.
-- **Keep them secret:** Whoever learns of a bridge can block it. The client does not log which ones you have. It remembers in `~/.daphne/tor-cache/bridges.json` which one worked, so do not publish that file either. `guards.json` stays as it is for when you no longer need bridges. A bridge can also be set with `-bridge '<line>'`, but then others who use the computer can see it.
+- **What they hide:** With a transport it is hard to see that you use Tor, but not impossible. A bridge without a transport ("none" on the website) works without a program, but it only hides that from someone who compares addresses with the list of relays. The connection itself looks like one to Tor, and many networks that block Tor recognize it. Do not rely on such a bridge there.
+- **What they do not hide:** The bridge knows your address, as a guard does. With snowflake, a volunteer sees it too, but not what you do. For everything after the bridge, nothing changes.
+- **Other connections:** For obfs4, the program only connects to the bridge. For snowflake, it asks servers for volunteers and connects to those, and for webtunnel it connects to the website that the bridge is behind. It looks up their names with the DNS server of the computer, which must not be this client then (`-dns-addr`).
+- **Keep them secret:** Whoever learns of a bridge can block it. The client does not log which ones you have. It remembers in `~/.daphne/tor-cache/bridges.json` which one worked, so do not publish that file either, nor what the programs keep in `pt_state`. `guards.json` stays as it is for when you no longer need bridges. A bridge can also be set with `-bridge '<line>'`, but then others who use the computer can see it.
 
 ### Not supported
 
 - UDP, because Tor only carries TCP connections. So most calls and games do not work through the proxy, and web pages are loaded without HTTP/3. Lookups of names are [the exception](#dns)
-- Pluggable transports, so the client only works where Tor is blocked by the addresses of its relays
 - Hosting onion services, and running a relay
 
 ## Using the packages

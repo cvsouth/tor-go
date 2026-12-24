@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/cvsouth/tor-go/internal/outgoing"
 	"github.com/cvsouth/tor-go/link"
 	"github.com/cvsouth/tor-go/pathselect"
+	"github.com/cvsouth/tor-go/pt"
 )
 
 // descriptorAge is how old the descriptor of a bridge gets before the client asks for it
@@ -38,8 +40,9 @@ type bridges map[netip.AddrPort]*bridgeHop
 
 // bridgeHop is a bridge and what the client has learned about it.
 type bridgeHop struct {
-	line bridge.Line
-	name string // for messages: whoever learns of a bridge can block it
+	line    bridge.Line
+	name    string      // for messages: whoever learns of a bridge can block it
+	program *pt.Program // for its pluggable transport; nil if it needs none
 
 	mu       sync.Mutex
 	identity [20]byte         // that of the line, or else of the first relay that answered
@@ -108,8 +111,8 @@ func bridgeFlags() func(args []string) ([]bridge.Line, error) {
 // The client would then connect without the bridges, and nobody would notice.
 func swallowedFlag() (err error) {
 	flag.Visit(func(f *flag.Flag) {
-		if strings.HasPrefix(f.Value.String(), "-") { // It can be a bridge line, so the error does not have it
-			err = fmt.Errorf("the value of -%s is missing: what follows begins with a dash, like an option. If it is the name of a file, put ./ before it", f.Name)
+		if strings.HasPrefix(f.Value.String(), "-") {
+			err = missingValue(f.Name)
 		}
 	})
 	return err
@@ -120,6 +123,12 @@ func swallowedFlag() (err error) {
 func isBridgeOption(arg string) bool {
 	name := strings.TrimLeft(arg, "-\u2010\u2011\u2012\u2013\u2014\u2015\u2212")
 	return name != arg && strings.HasPrefix(strings.ToLower(name), "bridge")
+}
+
+// missingValue is the error for a flag whose value begins with a dash. That can be a bridge
+// line, so the error does not have it.
+func missingValue(name string) error {
+	return fmt.Errorf("the value of -%s is missing: what follows begins with a dash, like an option. If it is the name of a file, put ./ before it", name)
 }
 
 func readBridges(name string) ([]bridge.Line, error) {
@@ -143,9 +152,9 @@ func bridgeName(i int) string { return fmt.Sprintf("bridge %d", i+1) }
 // what others could find or recognize them by.
 func hideBridges(lines []bridge.Line) *strings.Replacer {
 	names := make(map[string]string)
-	for i, line := range slices.Backward(lines) { // Bridges with the same IP address get the first name for it
+	for i, line := range lines { // What several have in common gets the last name. See useBridges
 		fingerprint := fmt.Sprintf("%x", line.Identity)
-		secrets := []string{line.Addr.String(), fingerprint, strings.ToUpper(fingerprint)}
+		secrets := append(argSecrets(line), line.Addr.String(), fingerprint, strings.ToUpper(fingerprint))
 		if ip := line.Addr.Addr(); !ip.IsLoopback() { // Our proxy has that address too
 			secrets = append(secrets, ip.String())
 		}
@@ -160,30 +169,62 @@ func hideBridges(lines []bridge.Line) *strings.Replacer {
 	return strings.NewReplacer(pairs...)
 }
 
+// argSecrets returns what a bridge could be recognized by in the arguments for its transport,
+// also a host in a URL, as the program may write that somewhere. Short values say little, and
+// other text can have them too.
+func argSecrets(line bridge.Line) (secrets []string) {
+	for _, arg := range line.Args {
+		_, value, _ := strings.Cut(arg, "=")
+		found := []string{value}
+		if u, err := url.Parse(value); err == nil {
+			found = append(found, u.Host, u.Hostname())
+		}
+		if host, _, err := net.SplitHostPort(value); err == nil {
+			found = append(found, host)
+		}
+		for _, secret := range found {
+			if len(secret) >= 7 { // such as 1.2.3.4
+				secrets = append(secrets, secret)
+			}
+		}
+	}
+	return secrets
+}
+
+// useNoBridges is useBridges without any.
+func (cb *circuitBuilder) useNoBridges(programs transports, noBridges bool) error {
+	switch {
+	case noBridges:
+		return cb.guards.ForgetBridges()
+	case len(programs) > 0: // The user wants to hide something, so do not go on without it
+		return errors.New("-transport is of no use without bridges: set them with -bridge-file")
+	case cb.guards.UsedBridges():
+		return errors.New("this client has used bridges, but now none are set. Set them with -bridge-file. " +
+			"If it is to connect to Tor directly from now on, start it once with -no-bridges")
+	}
+	return nil
+}
+
 // useBridges has the client connect to nothing but these bridges. If there are none, the
 // client can connect to Tor directly. But if it has used bridges before, the user has more
 // likely forgotten them, so it only does that if the user says so with noBridges.
-func (cb *circuitBuilder) useBridges(lines []bridge.Line, noBridges bool) error {
-	switch {
-	case noBridges && len(lines) > 0:
-		return errors.New("-no-bridges cannot be used together with bridges")
-	case noBridges:
-		return cb.guards.ForgetBridges()
-	case len(lines) == 0 && cb.guards.UsedBridges():
-		return errors.New("this client has used bridges, but now none are set. Set them with -bridge-file. " +
-			"If it is to connect to Tor directly from now on, start it once with -no-bridges")
-	case len(lines) == 0:
-		return nil
+func (cb *circuitBuilder) useBridges(lines []bridge.Line, programs transports, noBridges bool) error {
+	if noBridges && len(lines)+len(programs) > 0 {
+		return errors.New("-no-bridges cannot be used together with bridges or -transport")
+	}
+	if len(lines) == 0 {
+		return cb.useNoBridges(programs, noBridges)
 	}
 	cb.bridges = make(bridges)
 	for i, line := range lines {
 		name := bridgeName(i)
-		if line.Transport != "" {
-			cb.logger.Warn(name + " needs the pluggable transport " + line.Transport + ". This version of the client cannot use those")
+		if line.Transport != "" && programs[line.Transport] == "" {
+			cb.logger.Warn(name + " is not used: it needs the pluggable transport " + line.Transport +
+				". Set the program for that, for example with -transport " + line.Transport + "=/usr/bin/lyrebird")
 			continue
 		}
 		// As in C Tor, the last line with an address counts.
-		if other := cb.bridges[line.Addr]; other != nil && other.line.Identity != line.Identity {
+		if other := cb.bridges[line.Addr]; other != nil && (other.line.Identity != line.Identity || other.line.Transport != line.Transport) {
 			cb.logger.Warn(other.name + " and " + name + " have the same address, so only the second one is used")
 		}
 		cb.bridges[line.Addr] = &bridgeHop{line: line, name: name, identity: line.Identity}
@@ -194,20 +235,40 @@ func (cb *circuitBuilder) useBridges(lines []bridge.Line, noBridges bool) error 
 	}
 	outgoing.Replace(cb.bridges.dial)
 	cb.network.find = func() (ipv4, ipv6 bool) {
-		// A bridge has one address, so there is nothing to gain by waiting for IPv4.
-		return slices.ContainsFunc(cb.guards.Bridges, func(addr netip.AddrPort) bool { return routeFrom(addr).IsValid() }), false
+		return cb.bridges.haveRoute(routesToInternet), false // There is nothing to gain by waiting for IPv4
 	}
-	return nil
+	return cb.startPrograms(programs)
 }
 
 // dial makes all outgoing connections of the client. It is what makes sure that there are
 // none that go around the bridges, no matter which part of the client asks for one.
 func (bs bridges) dial(d *net.Dialer, addr string) (net.Conn, error) {
-	if to, err := netip.ParseAddrPort(addr); err != nil || bs[to] == nil {
+	to, err := netip.ParseAddrPort(addr)
+	b := bs[to]
+	if err != nil || b == nil {
 		slog.Error("the client tried to connect to something else than a bridge, which was prevented. Please report this")
 		return nil, errors.New("not a bridge")
 	}
+	if b.line.Transport != "" {
+		return b.program.Dial(d, b.line.Transport, b.line.Addr, b.line.EncodedArgs())
+	}
 	return d.Dial("tcp", addr)
+}
+
+// haveRoute reports whether there is a route to any of the bridges, given a function that finds
+// those to the Internet.
+func (bs bridges) haveRoute(toInternet func() (ipv4, ipv6 bool)) bool {
+	for addr, b := range bs {
+		if routeFrom(addr).IsValid() {
+			return true
+		}
+		if b.program != nil { // Its address may only be a placeholder
+			if ipv4, ipv6 := toInternet(); ipv4 || ipv6 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // withAdvice adds to an error what the user can do if the reason is that no bridge works.
@@ -215,8 +276,14 @@ func (cb *circuitBuilder) withAdvice(err error) error {
 	if err == nil || cb.bridges == nil || !cb.guards.BridgesFail() {
 		return err
 	}
-	return fmt.Errorf("none of the bridges works. If this computer is online, they may be blocked or no longer exist: "+
-		"get others from https://bridges.torproject.org (%w)", err)
+	provided := "this computer is online"
+	for _, b := range cb.bridges {
+		if b.program != nil {
+			provided = "this computer is online and the program for the pluggable transport works"
+		}
+	}
+	return fmt.Errorf("none of the bridges works. If %s, they may be blocked or no longer exist: "+
+		"get others from https://bridges.torproject.org (%w)", provided, err)
 }
 
 // selectFirstHop selects the guard for a new circuit or, if the user has set any, a bridge.
@@ -286,15 +353,24 @@ func (cb *circuitBuilder) fetchDescriptor(addr netip.AddrPort, known *directory.
 	return directory.FetchBridgeDescriptor(c.Circuit, addr, l.RelayIdentityRSA, [32]byte(l.RelayIdentityEd25519))
 }
 
-// openLink returns a share in the link to the bridge. If its line has no fingerprint, the
-// client accepts whoever answers at first, but nobody else after that, like C Tor.
-func (b *bridgeHop) openLink(links *link.Links, logger *slog.Logger) (*link.Share, error) {
-	// This is always the same, also when the client knows more, so that there is one link.
-	share, err := links.Get(link.Relay{
+// linkTo returns what the link to the bridge is to lead to. This is always the same, also when
+// the client knows more, so that there is one link.
+func (b *bridgeHop) linkTo() link.Relay {
+	relay := link.Relay{
 		Addr:        b.line.Addr.String(),
 		Identity:    b.line.Identity,
 		AnyIdentity: b.line.Identity == [20]byte{},
-	}, logger)
+	}
+	if b.program != nil {
+		relay.HandshakeTimeout = transportPatience
+	}
+	return relay
+}
+
+// openLink returns a share in the link to the bridge. If its line has no fingerprint, the
+// client accepts whoever answers at first, but nobody else after that, like C Tor.
+func (b *bridgeHop) openLink(links *link.Links, logger *slog.Logger) (*link.Share, error) {
+	share, err := links.Get(b.linkTo(), logger)
 	if err != nil {
 		return nil, err
 	}
