@@ -27,6 +27,11 @@ const (
 	EndReasonMisc = 1
 
 	relayEndReasonDone = 6
+
+	// maxCellsPerWrite is how many cells Write hands to the link at once. They make a TLS
+	// record of about 4 kB, like those of C Tor. Whatever else is to be sent on the link
+	// waits for all of them, so there should not be more.
+	maxCellsPerWrite = 8
 )
 
 // errStreamClosed is what Read and Write return after Close.
@@ -294,7 +299,8 @@ func (s *Stream) receive(ctx context.Context, silent <-chan struct{}) (circuit.R
 }
 
 // Write sends data through the stream as RELAY_DATA cells.
-// Data is split into chunks of up to 498 bytes (MaxRelayDataLen).
+// Data is split into chunks of up to 498 bytes (MaxRelayDataLen). Cells that can be sent
+// right away go to the link together, but Write never waits in order to fill more of them.
 // Respects send-side flow control windows. Blocks when either the stream-level
 // or circuit-level window is exhausted, waiting for SENDMEs from the relay.
 // There is no time limit on that, because the receiver may just be slow. Close
@@ -349,23 +355,47 @@ func (s *Stream) Write(p []byte) (int, error) {
 			// Window was consumed by another writer - retry
 		}
 
-		chunk := p
-		if len(chunk) > circuit.MaxRelayDataLen {
-			chunk = p[:circuit.MaxRelayDataLen]
-		}
-		if err := s.Circuit.SendRelay(circuit.RelayData, s.ID, chunk); err != nil {
-			// Restore both window credits since send failed after both were decremented
-			s.windowMu.Lock()
-			s.streamWindow++
-			s.windowMu.Unlock()
-			s.Circuit.RestoreCircuitWindow()
+		n, err := s.sendData(p)
+		if err != nil {
 			return total, s.writeErr(fmt.Errorf("send RELAY_DATA: %w", err))
 		}
 
-		total += len(chunk)
-		p = p[len(chunk):]
+		total += n
+		p = p[n:]
 	}
 	return total, nil
+}
+
+// sendData sends the beginning of p, and returns how much that was: one cell, which the
+// caller has taken from both windows, and those after it that the windows have room for.
+func (s *Stream) sendData(p []byte) (int, error) {
+	cells := 1
+	for cells < maxCellsPerWrite && cells*circuit.MaxRelayDataLen < len(p) && s.takeFromWindows() {
+		cells++
+	}
+	n := min(cells*circuit.MaxRelayDataLen, len(p))
+	if err := s.Circuit.SendData(s.ID, p[:n]); err != nil {
+		// Restore the credits of both windows since they were decremented
+		s.windowMu.Lock()
+		s.streamWindow += cells
+		s.windowMu.Unlock()
+		for range cells {
+			s.Circuit.RestoreCircuitWindow()
+		}
+		return 0, err
+	}
+	return n, nil
+}
+
+// takeFromWindows takes one cell from both windows, if there is room in both.
+func (s *Stream) takeFromWindows() bool {
+	s.windowMu.Lock()
+	defer s.windowMu.Unlock()
+	if s.streamWindow <= 0 || !s.Circuit.TryDecrementCircuitWindow() {
+		return false
+	}
+	s.streamWindow--
+	return true
 }
 
 // ended returns an error if the relay has ended the stream or the circuit is gone, so
@@ -387,10 +417,11 @@ func (s *Stream) ended() error {
 // writeErr returns the reason why nothing can be written to the stream any more, or
 // err if there is none.
 func (s *Stream) writeErr(err error) error {
-	if s.closed.Load() {
+	ended := s.ended()
+	if s.closed.Load() { // Asked last, as Close sets it before it ends the stream
 		return errStreamClosed
 	}
-	if ended := s.ended(); ended != nil {
+	if ended != nil {
 		return ended
 	}
 	return err
@@ -424,6 +455,8 @@ func (s *Stream) waitStreamWindow() error {
 
 // Read receives data from the stream.
 // It reads RELAY_DATA cells from the per-stream channel and buffers their contents.
+// It waits for data only if there is none. Otherwise it returns what has arrived, as far
+// as p has room, but not always all of it.
 //
 // Read returns io.EOF only if the relay reported that the destination closed the
 // stream normally. If the stream or its circuit ended in any other way, it returns
@@ -454,22 +487,33 @@ func (s *Stream) Read(p []byte) (int, error) {
 	}
 
 	// Return buffered data first
-	if len(s.buf) > 0 {
-		n := copy(p, s.buf)
-		s.buf = s.buf[n:]
-		return n, nil
-	}
+	n := copy(p, s.buf)
+	s.buf = s.buf[n:]
 
-	for {
+	// An empty DATA cell carries nothing to return, so go on to the next cell then.
+	for n == 0 || n < len(p) && s.canReadAhead() {
 		rc, err := s.nextCell(context.Background(), nil)
+		if err == nil {
+			var copied int
+			copied, err = s.handleRelayCell(p[n:], rc)
+			n += copied
+		}
+		if err != nil && n > 0 {
+			s.endErr = err // For the next call, as the data comes first
+			break
+		}
 		if err != nil {
 			return 0, err
 		}
-		// An empty DATA cell carries nothing to return, so go on to the next cell.
-		if n, err := s.handleRelayCell(p, rc); n > 0 || err != nil {
-			return n, err
-		}
 	}
+	return n, nil
+}
+
+// canReadAhead reports whether Read can take another cell when it has data to return
+// already. That is not so if a SENDME is due for the cell. It would tell the relay that
+// the caller is done with the data before it, and to send more.
+func (s *Stream) canReadAhead() bool {
+	return len(s.recv.Cells) > 0 && s.streamDataReceived != streamSendMeWindow-1
 }
 
 // handleRelayCell processes a single relay cell received during Read.

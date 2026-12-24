@@ -62,6 +62,7 @@ type relayMsg struct {
 	streamID uint16
 	data     []byte
 	digest   []byte // the hop's running forward digest after this message
+	place    int    // how many cells arrived on the link up to this one
 }
 
 // sendMe returns the body of the circuit SENDME that acknowledges m.
@@ -83,6 +84,8 @@ type fakeCirc struct {
 type fakeNet struct {
 	t        *testing.T
 	link     *link.Link
+	received int // cells from the client
+	toRelay  *clientLink
 	toClient *io.PipeWriter
 	writeMu  sync.Mutex
 	key, pub []byte // onion key shared by all the fake relays
@@ -94,12 +97,27 @@ type fakeNet struct {
 	sendExtended func(fc *fakeCirc, hop int, reply []byte)
 }
 
+// clientLink is what the client writes its cells to.
+type clientLink struct {
+	w      io.Writer
+	mu     sync.Mutex // a test that holds it stalls the link
+	writes []int      // how many cells came with each write
+}
+
+func (l *clientLink) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.writes = append(l.writes, len(p)/cell.FixedCellLen)
+	return l.w.Write(p)
+}
+
 func newFakeNet(t *testing.T) *fakeNet {
 	t.Helper()
 	toClientR, toClientW := io.Pipe()
 	fromClientR, fromClientW := io.Pipe()
 	n := &fakeNet{
 		t:        t,
+		toRelay:  &clientLink{w: fromClientW},
 		toClient: toClientW,
 		key:      make([]byte, 32),
 		circs:    make(map[uint32]*fakeCirc),
@@ -107,7 +125,7 @@ func newFakeNet(t *testing.T) *fakeNet {
 	}
 	_, _ = rand.Read(n.key)
 	n.pub = x25519(n.key, curve25519.Basepoint)
-	n.link = link.NewTestLink(cell.NewReader(bufio.NewReader(toClientR)), cell.NewWriter(fromClientW))
+	n.link = link.NewTestLink(cell.NewReader(bufio.NewReader(toClientR)), cell.NewWriter(n.toRelay))
 	n.link.StartReadLoop()
 
 	// Reading and handling are separate, so that a handler that is blocked on the
@@ -157,6 +175,7 @@ func (n *fakeNet) relayInfo(tag byte) *descriptor.RelayInfo {
 }
 
 func (n *fakeNet) handle(c cell.Cell) {
+	n.received++
 	if c.Command() == cell.CmdCreate2 {
 		reply, hop := n.ntorServer(c.Payload()[4:88])
 		fc := &fakeCirc{
@@ -188,6 +207,7 @@ func (n *fakeNet) handle(c cell.Cell) {
 		fc.destroyed <- struct{}{}
 	default:
 		if m, ok := fc.decrypt(c); ok {
+			m.place = n.received
 			fc.handle(m)
 		} else {
 			n.t.Errorf("no hop recognized the client's cell")
