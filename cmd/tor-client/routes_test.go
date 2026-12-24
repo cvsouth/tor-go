@@ -223,6 +223,7 @@ func TestRoutesTo(t *testing.T) {
 // TestNetworkFromRoutes checks what the client makes of the routes of several computers.
 func TestNetworkFromRoutes(t *testing.T) {
 	const none, forbids, home, tunnel, own6 = "none", "forbids", "192.168.1.2", "10.8.0.2", "2001:db8:5::2"
+	const linkLocal, linkLocal6 = "169.254.7.7", "fe80::7%eth0"
 	authority, other, authority6 := netip.MustParseAddrPort("198.51.100.1:443"), netip.MustParseAddrPort("198.51.100.2:443"), netip.MustParseAddrPort("[2001:db8:7::1]:443")
 	for _, tc := range []struct {
 		name                       string
@@ -240,6 +241,12 @@ func TestNetworkFromRoutes(t *testing.T) {
 		{"blocks an authority", home, forbids, forbids, own6, bothIPs},
 		{"blocks an authority and addresses for documentation", forbids, forbids, home, own6, bothIPs},
 		{"no network", none, none, none, none, noNetwork},
+		{"link-local route to one address", linkLocal, tunnel, tunnel, own6, bothIPs},
+		{"link-local route to two addresses", linkLocal, linkLocal, tunnel, own6, bothIPs},
+		{"link-local route to the last address", tunnel, tunnel, linkLocal, own6, bothIPs},
+		{"link-local route to one address, VPN is down", linkLocal, forbids, forbids, own6, forbidsIPv4},
+		{"link-local route to one address, no IPv4", linkLocal, none, none, own6, onlyIPv6},
+		{"only link-local routes", linkLocal, linkLocal, linkLocal, linkLocal6, onlyIPv4},
 	} {
 		routes := map[netip.AddrPort]string{exampleIPv4: tc.example4, authority: tc.authority, other: tc.other, exampleIPv6: tc.own6, authority6: tc.own6}
 		got := routesTo([]netip.AddrPort{exampleIPv4, exampleIPv6, authority, authority6, other}, func(addr netip.AddrPort) (netip.Addr, bool) {

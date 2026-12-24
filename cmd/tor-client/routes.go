@@ -139,11 +139,13 @@ func routesTo(addrs []netip.AddrPort, routeFrom func(netip.AddrPort) (netip.Addr
 		if addr.Addr().Is4() {
 			best = &from4
 		}
-		if best.IsValid() {
+		if best.IsValid() && !best.IsLinkLocalUnicast() {
 			continue
 		}
 		from, forbids := routeFrom(addr)
-		*best = from
+		if from.IsValid() { // Link-local if none is better: the local network can set such a route for a few addresses
+			*best = from
+		}
 		if forbids && addr.Addr().Is4() && addr != exampleIPv4 { // Some block what nobody should use
 			forbidden = true
 		}
