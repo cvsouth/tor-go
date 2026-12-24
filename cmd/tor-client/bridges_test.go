@@ -889,10 +889,15 @@ func TestBridgeFlags(t *testing.T) {
 		{[]string{"-bridge-file", "/nonexistent/file"}, []string{"cannot read the bridges"}, false},
 		{[]string{"-bridge-file", file("# none yet\n")}, []string{"file with bridges: ", "none"}, false},
 		{[]string{"-bridge-file", file("192.0.2.77:1\n192.0.2.77:x\n")}, []string{"file with bridges: ", "line 2"}, false},
+		{[]string{"-debug-log", "log", "-bridge=192.0.2.77:443"}, []string{"192.0.2.77:443"}, true},
+		{[]string{"-debug-log", "-bridge=192.0.2.77:443 " + fingerprint}, []string{"value of -debug-log is missing"}, false},
+		{[]string{"-debug-log", "-bridge-file=" + file("192.0.2.77:443\n")}, []string{"value of -debug-log is missing"}, false},
+		{[]string{"-debug-log", "--", "-bridge=192.0.2.77:443"}, []string{"value of -debug-log is missing"}, false},
 	} {
 		var usage bytes.Buffer
 		flag.CommandLine = flag.NewFlagSet("tor-client", flag.ContinueOnError)
 		flag.CommandLine.SetOutput(&usage)
+		flag.String("debug-log", "", "")
 		read := bridgeFlags()
 		if err := flag.CommandLine.Parse(tc.args); err != nil {
 			t.Errorf("%q: %v", tc.args, err)

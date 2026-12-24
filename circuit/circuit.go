@@ -277,22 +277,56 @@ func request(l *link.Link, write func() error) error {
 	l.ExpectAnswer()
 	done := make(chan error, 1)
 	go func() { done <- write() }()
+	for {
+		select {
+		case err := <-done:
+			return err
+		case <-l.Silent():
+			return errSilent
+		case <-time.After(time.Second):
+			// The link takes any cell that arrives for the answer, also one that was on its
+			// way when the connection died.
+			l.ExpectAnswer()
+		}
+	}
+}
+
+// notifyTimeout is how long notify waits.
+const notifyTimeout = time.Second
+
+// notify sends a cell that is not answered, by calling write. If the connection takes no
+// cells, nobody should have to wait for that, so then this returns before the cell has been
+// sent. It is sent as soon as the connection takes cells again.
+func notify(l *link.Link, write func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- write() }()
 	select {
 	case err := <-done:
 		return err
 	case <-l.Silent():
-		return errSilent
+	case <-time.After(notifyTimeout):
 	}
+	return nil
 }
 
-// SendRelay encrypts and sends a relay cell through the circuit.
+// SendRelay encrypts and sends a relay cell through the circuit. While the connection to
+// the guard is blocked, DATA waits, however long that lasts. A cell that has to be answered
+// fails once the link is silent. END and a stream's SENDME are sent later, and SendRelay
+// returns without waiting for that.
 func (c *Circuit) SendRelay(relayCmd uint8, streamID uint16, data []byte) error {
+	if relayCmd != RelayData {
+		data = slices.Clone(data) // The caller can use it again before the cell has been sent
+	}
+	send := func() error { return c.sendRelay(relayCmd, streamID, data) }
 	switch relayCmd {
 	case RelayBegin, RelayBeginDir, RelayResolve, RelayEstablishRendezvous, RelayIntroduce1:
-		return request(c.Link, func() error { return c.sendRelay(relayCmd, streamID, data) })
-	default:
-		return c.sendRelay(relayCmd, streamID, data)
+		return request(c.Link, send)
+	case RelayEnd, RelaySendMe:
+		if streamID != 0 { // The relay checks that the circuit's SENDMEs arrive in order
+			return notify(c.Link, send)
+		}
 	}
+	return send()
 }
 
 // sendRelay does the encrypting and writing. They are atomic to prevent interleaving of
@@ -1089,6 +1123,7 @@ func (c *Circuit) SendRelayEarly(payload []byte) error {
 
 // Destroy tears down the circuit: signals circuit death, closes all streams, sends
 // a DESTROY cell and releases the circuit ID. Idempotent - second call returns nil.
+// If the connection to the guard is blocked, DESTROY is sent later.
 func (c *Circuit) Destroy() error {
 	err := c.teardown(true)
 	if c.Link != nil {
@@ -1109,12 +1144,15 @@ func (c *Circuit) teardown(notifyRelay bool) error {
 	if c.Link == nil || !c.tornDown.CompareAndSwap(false, true) {
 		return nil
 	}
-	defer c.releaseID()
 	c.Link.UnregisterCircuit(c.ID)
 	if !notifyRelay {
+		c.releaseID()
 		return nil
 	}
-	return sendDestroy(c.Link, c.ID)
+	return notify(c.Link, func() error {
+		defer c.releaseID()
+		return sendDestroy(c.Link, c.ID)
+	})
 }
 
 // releaseID is called once by the first teardown and once by Destroy. The second

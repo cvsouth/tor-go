@@ -288,10 +288,15 @@ func TestDestroyWithStalledLink(t *testing.T) {
 		t.Error("second Destroy waits for the stuck write")
 	}
 
-	close(w.unblock)
-	if err := <-first; err != nil {
-		t.Errorf("Destroy: %v", err)
+	select {
+	case err := <-first:
+		if err != nil {
+			t.Errorf("Destroy: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("Destroy waits for the stuck write")
 	}
+	close(w.unblock)
 }
 
 func TestReadCellBeforeReturnsQueuedCellsAfterClose(t *testing.T) {
@@ -422,6 +427,14 @@ func TestCircuitIDHeldWhileDestroyIsSent(t *testing.T) {
 	<-sent
 	if !l.ClaimCircID(circID) {
 		t.Fatal("circuit ID was not released after DESTROY was sent")
+	}
+
+	circ = NewTestCircuit(circID, nil)
+	circ.Link = l
+	_ = circ.teardown(false) // As after a DESTROY from the relay
+	_ = circ.Destroy()
+	if !l.ClaimCircID(circID) {
+		t.Fatal("circuit ID was not released although there was no DESTROY to send")
 	}
 }
 

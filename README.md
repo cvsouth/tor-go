@@ -11,6 +11,7 @@ A complete Tor client implementation written in pure Go.
 - 3-hop onion-routed circuits with ntor key exchange
 - v3 onion service client (.onion address resolution and connection), with client authorization
 - Proxy server for applications that use SOCKS5, SOCKS4, SOCKS4a or an HTTP proxy, which can keep their connections apart from each other
+- DNS server that looks names up through Tor, for applications that look them up themselves
 - Directory authority consensus fetching with cryptographic signature validation
 - Bandwidth-weighted relay selection (guard, middle, exit)
 - Persistent entry guards, so that few relays ever see the client's address
@@ -87,6 +88,20 @@ Where memory is limited, as in a container, allow at least 96 MB. With 64 MB, se
 
 Tor hides where a connection comes from, not what an application says about you. Your Internet provider, and anyone else who can see your connection to Tor, can tell that you use Tor. They can also tell this client from Tor's own, because its encrypted connections begin differently. So can the relays you use, because it does not speak the newest parts of the protocol. As few people use it, that makes you stand out more. For browsing the web, use [Tor Browser](https://www.torproject.org/download/).
 
+### DNS
+
+Tor has no UDP, but its exit relays look up names. With `-dns-addr 127.0.0.1:9053`, the client also answers DNS questions at this loopback address, like the `DNSPort` of C Tor:
+
+```sh
+dig @127.0.0.1 -p 9053 www.torproject.org
+```
+
+This is for applications that cannot send names to the proxy, and for the lookups of the whole computer. For those, use `-dns-addr 127.0.0.1:53`, which usually only root can, and make `127.0.0.1` the only DNS server that the computer uses. If there is another one, applications ask it about every name that Tor could not look up.
+
+- **Only the lookups go through Tor.** The connections that applications make afterwards do not, unless they use the proxy.
+- **Send names to the proxy where you can.** Then each is looked up where the connection goes out. The names that arrive as DNS questions usually all go to the same exit relay for about 10 minutes, which sees them together. They never share a circuit with connections.
+- **Exit relays only find addresses of names (A and AAAA) and names of addresses (PTR).** Other questions, such as those for mail servers, get the answer that they are not supported. A `.onion` name has no address, so the answer is that it does not exist.
+
 ### Onion services with client authorization
 
 Some onion services only let in visitors whose public key they have. To visit one, make a key pair for its address, if its owner does not give you a private key:
@@ -129,7 +144,7 @@ The client then connects to nothing but these bridges, from its first start on. 
 
 ### Not supported
 
-- UDP
+- UDP, because Tor only carries TCP connections. So most calls and games do not work through the proxy, and web pages are loaded without HTTP/3. Lookups of names are [the exception](#dns)
 - Pluggable transports, so the client only works where Tor is blocked by the addresses of its relays
 - Hosting onion services, and running a relay
 
