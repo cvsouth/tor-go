@@ -245,10 +245,12 @@ func (c *Client) circuit(ctx context.Context, key serviceKey) (*sharedCircuit, e
 		s = &service{}
 		c.services[key] = s
 	}
-	if s.circuit != nil && s.circuit.built != nil && time.Since(s.lastUse) >= c.reuse {
-		s.circuit = nil // Too old for more streams. Those it has go on.
-	}
 	circ := s.circuit
+	if circ != nil && circ.built != nil && (time.Since(s.lastUse) >= c.reuse || !circ.built.Circuit.AcceptsStreams()) {
+		s.circuit = nil // It gets no more streams. Those it has go on.
+		c.settle(circ)
+		circ = nil
+	}
 	if circ == nil {
 		attempt, giveUp := context.WithCancel(context.Background())
 		circ = &sharedCircuit{service: s, ready: make(chan struct{}), giveUp: giveUp}

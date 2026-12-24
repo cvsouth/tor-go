@@ -12,6 +12,7 @@ import (
 
 	"github.com/cvsouth/tor-go/bridge"
 	"github.com/cvsouth/tor-go/cell"
+	"github.com/cvsouth/tor-go/circuit"
 	"github.com/cvsouth/tor-go/directory"
 	"github.com/cvsouth/tor-go/pathselect"
 	"github.com/cvsouth/tor-go/pt"
@@ -53,6 +54,79 @@ func TestDeadEndBridge(t *testing.T) {
 	if got := asked.Load(); got != before || second.conns.Load() == 0 {
 		t.Errorf("the client went on to extend circuits from the first bridge %d times", got-before)
 	}
+}
+
+// TestCircuitsOverDeadEnd checks that circuits from before a bridge became a dead end get no
+// new streams once another bridge works. Until then they are the only ones there are.
+func TestCircuitsOverDeadEnd(t *testing.T) {
+	n := newBridgeNet(t, 2)
+	c := n.client(t.TempDir(), n.lines()...)
+	first, second := n.bridges[0], n.bridges[1]
+	if c.guards.DueBridges()[0].Addr != first.line().Addr {
+		first, second = second, first
+	}
+	var firstEnds, secondEnds atomic.Bool
+	answer := func(deadEnd *atomic.Bool) func(uint32, [20]byte) extendAnswer {
+		return func(uint32, [20]byte) extendAnswer {
+			if deadEnd.Load() {
+				return extendRefused
+			}
+			return extendWorks
+		}
+	}
+	first.onExtend, second.onExtend = answer(&firstEnds), answer(&secondEnds)
+	if err := c.start(nil); err != nil {
+		t.Fatal(err)
+	}
+	build := func() (circuits []*circuit.Circuit) {
+		t.Helper()
+		ordinary, closer, err := (&poolBuilder{cb: c.circuitBuilder}).Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = closer.Close() })
+		forOnions, err := c.BuildCircuit(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = forOnions.LinkCloser.Close() })
+		return []*circuit.Circuit{ordinary, forOnions.Circuit}
+	}
+	check := func(when string, circuits []*circuit.Circuit, want bool) {
+		t.Helper()
+		for i, circ := range circuits {
+			if got := circ.AcceptsStreams(); got != want {
+				t.Errorf("%s: circuit %d takes streams: %v, want %v", when, i+1, got, want)
+			}
+		}
+	}
+	useUntil := func(done func(err error) bool) {
+		t.Helper()
+		for tries := 1; !done(c.use()); tries++ {
+			if tries == 100 {
+				t.Fatal("nothing changes")
+			}
+		}
+	}
+
+	over1 := build()
+	check("the first bridge works", over1, true)
+	firstEnds.Store(true)
+	secondEnds.Store(true)
+	useUntil(func(error) bool { return c.guards.BridgesFail() })
+	check("no bridge works", over1, true)
+	secondEnds.Store(false)
+	for deadline := time.Now().Add(time.Minute); c.use() != nil; time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the client does not return to the second bridge")
+		}
+	}
+	over2 := build()
+	check("the second bridge works, first one", over1, false)
+	check("the second bridge works, second one", over2, true)
+	secondEnds.Store(true)
+	useUntil(func(error) bool { return c.guards.BridgesFail() })
+	check("no bridge works any more", over2, true)
 }
 
 // TestWhatMakesDeadEnd checks for what a bridge counts as a dead end, and what the client says

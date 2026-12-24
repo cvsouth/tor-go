@@ -171,6 +171,18 @@ func (s *Guards) Extending(hop *FirstHop) {
 	}
 }
 
+// Superseded reports whether the bridge is a dead end and another one that is not has
+// extended a circuit since this one last did. The client then has better circuits than those
+// over this bridge, which may no longer get through either, without any sign of it.
+func (s *Guards) Superseded(hop *FirstHop) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g := s.findBridge(hop)
+	return g != nil && g.DeadEnd && slices.ContainsFunc(s.sample, func(other *guard) bool {
+		return !other.DeadEnd && other.deadEnd.extendedAt.After(g.deadEnd.extendedAt)
+	})
+}
+
 // avoidDeadEnd has the client prefer other bridges, for longer than the given time, for which
 // it has done so before. Caller must hold s.mu.
 func (s *Guards) avoidDeadEnd(g *guard, waited time.Duration) {
