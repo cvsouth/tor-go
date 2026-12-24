@@ -454,7 +454,11 @@ func TestBridgesDeadEndReturns(t *testing.T) {
 		if waited := time.Since(start); waited < 15*time.Second {
 			t.Errorf("the client returned to the first bridge after %v, want it to wait", waited)
 		}
-		n.extend() // This saves it
+		hop, _ := n.guards.Select(validConsensus(), nil) // This saves it
+		n.guards.Extending(hop)
+		if got, _ := n.connect(); got != order[0] {
+			t.Errorf("while a circuit is extended the client uses %v, want %v, which works again", got, order[0])
+		}
 		n.restart(testBridges(2)...)
 		if got, _ := n.extend(); got != order[0] || n.guards.DeadEnds() {
 			t.Errorf("after a restart the client uses %v, want %v, which works again", got, order[0])
@@ -468,6 +472,7 @@ func TestBridgesDoNotFlap(t *testing.T) {
 	for name, works := range map[string]func(minute int) bool{ // from the first bridge
 		"never works": func(int) bool { return false },
 		"sometimes":   func(minute int) bool { return minute%10 == 0 },
+		"mostly":      func(minute int) bool { return minute%10 < 7 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			inBridgeTest(t, 2, func(t *testing.T, n *bridgeNet) {
