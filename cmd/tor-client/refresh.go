@@ -39,7 +39,8 @@ type refreshPlan struct {
 
 	mu           sync.Mutex
 	next         time.Time     // when the next attempt is due, or the present one was
-	early        time.Time     // the same if a request needs it
+	early        time.Time     // the same if a request needs it or moved returns true
+	moved        func() bool   // whether the last attempt was made over another version of IP; can be nil
 	worthWaiting bool          // whether a request should wait for it before it is due
 	ended        chan struct{} // closed when the next or present one has ended
 }
@@ -69,13 +70,16 @@ func (p *refreshPlan) setFor(consensus *directory.Consensus) {
 	p.set(next, next, false)
 }
 
-// setAfter plans another attempt after one has failed with err. Without a request it is
-// made after the time retry.
-func (p *refreshPlan) setAfter(err error, retry time.Duration) {
+// setAfter plans another attempt after one has failed with err. It is made after the time
+// retry, or earlier because of a request or if moved returns true.
+func (p *refreshPlan) setAfter(err error, retry time.Duration, moved func() bool) {
 	now, early := timeOfDay(), retry
 	if worthRepeating(err) {
 		early = min(retry, minRefreshRetry)
 	}
+	p.mu.Lock()
+	p.moved = moved
+	p.mu.Unlock()
 	p.set(now.Add(retry), now.Add(early), worthRepeating(err))
 }
 
@@ -87,7 +91,7 @@ func (r *appRequests) nextRefresh(cb *circuitBuilder) (due time.Time, ended <-ch
 	p.mu.Lock() // once for both, as the plan can change at any time
 	defer p.mu.Unlock()
 	due = p.next
-	if p.forOnions.Load() || r.asked.Load() && !cb.currentConsensus().ReasonablyLive() {
+	if p.forOnions.Load() || r.asked.Load() && !cb.currentConsensus().ReasonablyLive() || p.moved != nil && p.moved() {
 		due = p.early
 	}
 	if !p.worthWaiting && timeOfDay().Before(due) {
@@ -136,22 +140,25 @@ func (r *appRequests) freshConsensus(cb *circuitBuilder, onions bool) *directory
 // builder keeps the consensus it has. If a few microdescriptors are missing from
 // the one in use, it asks for them again with fetchMissing.
 //
-// While there is no network connection, as reported by online, it calls fetch only once
-// every maxRefreshRetry, in case online is wrong. That way the wait after a failed
+// While there is no network connection, as reported by look, it calls fetch only once
+// every maxRefreshRetry, in case look is wrong. That way the wait after a failed
 // attempt does not grow, and the client gets a new consensus soon after the network is
 // back. The attempts that can reach a directory are as far apart as without an outage.
 //
-// A request that needs a newer consensus ends the wait after a failed attempt.
+// A request that needs a newer consensus ends the wait after a failed attempt, and so does
+// a change between IPv4 and IPv6. But see setAfter for how long it is at least.
 func refreshConsensus(
 	ctx context.Context, cb *circuitBuilder,
 	fetch func() (*directory.Consensus, error), fetchMissing func(*directory.Consensus),
-	online func() bool, requests *appRequests,
+	look func() (online, overIPv6 bool), requests *appRequests,
 ) {
+	online := func() bool { online, _ := look(); return online }
 	plan := &requests.refresh
 	due := func() time.Time { return requests.refreshDue(cb) }
 	plan.setFor(cb.currentConsensus())
 	completeConsensus(ctx, cb, requests, fetchMissing)
 	var retry time.Duration
+	moved := versionChanged(look)
 	for watch := watchClock(); waitUntil(ctx, due, plan.look); watch = watchClock() {
 		connected := waitForNetwork(ctx, online)
 		if ctx.Err() != nil {
@@ -165,6 +172,10 @@ func refreshConsensus(
 		if watch.jump() >= clockJump {
 			retry = 0 // What failed before the computer was suspended may work now
 		}
+		if moved() {
+			retry = min(retry, minRefreshRetry) // The same, but this can happen all the time
+		}
+		moved = versionChanged(look)
 		requests.asked.Store(false)
 		plan.forOnions.Store(false)
 		consensus, err := fetch()
@@ -172,13 +183,13 @@ func refreshConsensus(
 			err = errNothingNewer
 		}
 		if err != nil && !connected {
-			plan.setAfter(err, minRefreshRetry)
+			plan.setAfter(err, minRefreshRetry, moved)
 			cb.logger.Warn("cannot refresh the consensus without a network connection", "current_valid_until", current.ValidUntil)
 			continue
 		}
 		if err != nil {
 			retry = retryAfter(err, retry)
-			plan.setAfter(err, retry)
+			plan.setAfter(err, retry, moved)
 			cb.logger.Warn("consensus refresh failed", "error", err,
 				"current_valid_until", current.ValidUntil, "retry_in", retry.Round(time.Second))
 			continue

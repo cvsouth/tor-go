@@ -255,8 +255,8 @@ func (cb *circuitBuilder) useBridges(lines []bridge.Line, programs transports, n
 		return errors.New("none of the bridges can be used")
 	}
 	outgoing.Replace(cb.bridges.dial)
-	cb.network.find = func() (ipv4, ipv6 bool) {
-		return cb.bridges.haveRoute(routesToInternet), false // There is nothing to gain by waiting for IPv4
+	cb.network.find = func() network {
+		return network{ipv4: cb.bridges.haveRoute(routesToInternet)} // There is nothing to gain by waiting for IPv4
 	}
 	if err := cb.startPrograms(programs); err != nil {
 		return err
@@ -285,13 +285,13 @@ func (bs bridges) dial(d *net.Dialer, addr string) (net.Conn, error) {
 
 // haveRoute reports whether there is a route to any of the bridges, given a function that finds
 // those to the Internet.
-func (bs bridges) haveRoute(toInternet func() (ipv4, ipv6 bool)) bool {
+func (bs bridges) haveRoute(toInternet func() network) bool {
 	for addr, b := range bs {
-		if routeFrom(addr).IsValid() {
+		if from, _ := routeFrom(addr); from.IsValid() {
 			return true
 		}
 		if b.program != nil { // Its address may only be a placeholder
-			if ipv4, ipv6 := toInternet(); ipv4 || ipv6 {
+			if now := toInternet(); now.ipv4 || now.ipv6 {
 				return true
 			}
 		}
@@ -299,9 +299,13 @@ func (bs bridges) haveRoute(toInternet func() (ipv4, ipv6 bool)) bool {
 	return false
 }
 
-// withAdvice adds to an error what the user can do if the reason is that no bridge works.
+// withAdvice adds to an error what the user can do if the reason is that no bridge works, or
+// that IPv4 does not work and the client does not use IPv6.
 func (cb *circuitBuilder) withAdvice(err error) error {
-	if err == nil || cb.bridges == nil || !cb.guards.BridgesFail() {
+	if cb.bridges == nil {
+		return cb.network.withAdvice(err)
+	}
+	if err == nil || !cb.guards.BridgesFail() {
 		return err
 	}
 	if cb.guards.DeadEnds() {

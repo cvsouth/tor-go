@@ -79,15 +79,20 @@ func worthRepeating(err error) bool {
 }
 
 // startUp calls try until it succeeds and there is a network connection, as reported
-// by online. With a good cache, try can succeed without one. The wait between
+// by look. With a good cache, try can succeed without one. The wait between
 // attempts is random and grows. It ends early if the clock is set, the computer wakes
 // up, a missing network connection comes up, or an application has a request and the
-// time that startRetry returns has passed.
-func startUp(try func() error, online func() bool, requests *appRequests, startRetry func(failing time.Duration) time.Duration) {
+// time that startRetry returns has passed. It also ends and begins to grow anew if the
+// client can connect over IPv4 again or has to use IPv6, but at most once every
+// minRefreshRetry, as a network can change all the time.
+func startUp(try func() error, look func() (online, overIPv6 bool), requests *appRequests, startRetry func(failing time.Duration) time.Duration) {
+	online := func() bool { online, _ := look(); return online }
 	var retry time.Duration
 	var failing time.Time // since when, not counting attempts without a network connection
+	var moved time.Time   // when it last changed between IPv4 and IPv6
 	for {
 		requests.asked.Store(false)
+		changed := versionChanged(look)
 		err := try()
 		offline := !online()
 		if err == nil && !offline {
@@ -105,10 +110,16 @@ func startUp(try func() error, online func() bool, requests *appRequests, startR
 			if !worthRepeating(err) {
 				retry = max(retry, minRefreshRetry)
 			}
-			wait, change = retry, requests.callForRetry(err, least)
+			asked, worth := requests.callForRetry(err, least), worthRepeating(err)
+			wait, change = retry, func() bool {
+				return asked() || worth && time.Since(moved) >= minRefreshRetry && changed()
+			}
 		}
 		fmt.Print(hideRelays(notReady(err, offline, wait, least)))
 		waitForChange(context.Background(), wait, change)
+		if changed() {
+			retry, failing, moved = 0, time.Time{}, time.Now()
+		}
 	}
 }
 
