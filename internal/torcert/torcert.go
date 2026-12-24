@@ -43,6 +43,7 @@ func Parse(data []byte) (*Cert, error) {
 	// Parse extensions
 	nExt := data[39]
 	pos := 40
+	hasSigningKey := false
 	for i := uint8(0); i < nExt; i++ {
 		if pos+4 > len(data)-64 { // must leave room for signature
 			return nil, fmt.Errorf("extension overflows cert at pos %d", pos)
@@ -55,13 +56,20 @@ func Parse(data []byte) (*Cert, error) {
 			return nil, fmt.Errorf("extension data overflows")
 		}
 		extData := data[pos : pos+extLen]
-		if extType == 0x04 && len(extData) == 32 {
+		if extType == 0x04 {
+			if extLen != len(tc.SigningKey) || hasSigningKey {
+				return nil, fmt.Errorf("a second signing key, or one of %d bytes", extLen)
+			}
 			copy(tc.SigningKey[:], extData)
+			hasSigningKey = true
 		} else if extFlags&0x01 != 0 {
 			// AFFECTS_VALIDATION is set on an unrecognized extension - must reject per cert-spec
 			return nil, fmt.Errorf("unrecognized critical extension type 0x%02x", extType)
 		}
 		pos += extLen
+	}
+	if pos != len(data)-64 {
+		return nil, fmt.Errorf("%d bytes too many", len(data)-64-pos)
 	}
 
 	// Signature is the last 64 bytes

@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
+	"slices"
 	"testing"
 	"time"
 )
@@ -169,5 +170,39 @@ func TestParseAllowsUnrecognizedNonCriticalExtension(t *testing.T) {
 	}
 	if err := tc.Verify(nil); err != nil {
 		t.Fatalf("verify failed: %v", err)
+	}
+}
+
+// TestParseRejectsMalformed checks that certificates which C Tor's tor_cert_parse refuses are
+// refused here too, although their signature is right.
+func TestParseRejectsMalformed(t *testing.T) {
+	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	valid := buildCert(0x04, 0x01, [32]byte{1}, key)
+	valid = valid[:len(valid)-64]
+	header, extension := valid[:39], valid[40:]
+	build := func(extensions int, body ...[]byte) []byte {
+		cert := append(slices.Clone(header), byte(extensions))
+		cert = append(cert, slices.Concat(body...)...)
+		return append(cert, ed25519.Sign(key, cert)...)
+	}
+	short := slices.Concat([]byte{0, 31}, extension[2:35])
+	long := slices.Concat([]byte{0, 33}, extension[2:], []byte{0})
+
+	for _, tt := range []struct {
+		name  string
+		cert  []byte
+		valid bool
+	}{
+		{"valid", build(1, extension), true},
+		{"without a signing key", build(0), true},
+		{"bytes before the signature", build(1, extension, []byte{0}), false},
+		{"an extension that is not counted", build(0, extension), false},
+		{"two signing keys", build(2, extension, extension), false},
+		{"short signing key", build(1, short), false},
+		{"long signing key", build(1, long), false},
+	} {
+		if _, err := Parse(tt.cert); (err == nil) != tt.valid {
+			t.Errorf("%s: %v", tt.name, err)
+		}
 	}
 }
