@@ -57,9 +57,9 @@ type descriptorFetch struct {
 }
 
 // bridgeFlags defines the flags for bridges. The function that it returns has to be called
-// after flag.Parse, and returns the bridge lines that they give. Its errors do not say what
+// after flag.Parse, with the same arguments, and returns the bridge lines that they give. Its errors do not say what
 // is in the lines, unlike those of package flag, so it finds mistakes only then.
-func bridgeFlags() func() ([]bridge.Line, error) {
+func bridgeFlags() func(args []string) ([]bridge.Line, error) {
 	var sources []func() ([]bridge.Line, error)
 	flag.Func("bridge", "connect to the Tor network only through the bridge that this `line` describes. Can be given several times. Other users of this computer can see it; -bridge-file avoids that",
 		func(text string) error {
@@ -76,9 +76,18 @@ func bridgeFlags() func() ([]bridge.Line, error) {
 		sources = append(sources, func() ([]bridge.Line, error) { return readBridges(name) })
 		return nil
 	})
-	return func() (lines []bridge.Line, err error) {
+	return func(args []string) (lines []bridge.Line, err error) {
 		if err := swallowedFlag(); err != nil {
 			return nil, err
+		}
+		options := 0
+		for _, arg := range args {
+			if isBridgeOption(arg) {
+				options++
+			}
+		}
+		if options != len(sources) { // Package flag has taken one for something else
+			return nil, errors.New("an option for bridges was not understood. Is the value of the option before it missing? Does it begin with an ordinary dash?")
 		}
 		if len(sources) > 0 && flag.NArg() > 0 {
 			return nil, errors.New("unexpected argument. Has the bridge line quotes around it?")
@@ -104,6 +113,13 @@ func swallowedFlag() (err error) {
 		}
 	})
 	return err
+}
+
+// isBridgeOption reports whether an argument looks like a flag for bridges, also with a dash
+// that a text editor or messenger has made longer.
+func isBridgeOption(arg string) bool {
+	name := strings.TrimLeft(arg, "-\u2010\u2011\u2012\u2013\u2014\u2015\u2212")
+	return name != arg && strings.HasPrefix(strings.ToLower(name), "bridge")
 }
 
 func readBridges(name string) ([]bridge.Line, error) {
@@ -144,9 +160,19 @@ func hideBridges(lines []bridge.Line) *strings.Replacer {
 	return strings.NewReplacer(pairs...)
 }
 
-// useBridges has the client connect to nothing but these bridges, if there are any.
-func (cb *circuitBuilder) useBridges(lines []bridge.Line) error {
-	if len(lines) == 0 {
+// useBridges has the client connect to nothing but these bridges. If there are none, the
+// client can connect to Tor directly. But if it has used bridges before, the user has more
+// likely forgotten them, so it only does that if the user says so with noBridges.
+func (cb *circuitBuilder) useBridges(lines []bridge.Line, noBridges bool) error {
+	switch {
+	case noBridges && len(lines) > 0:
+		return errors.New("-no-bridges cannot be used together with bridges")
+	case noBridges:
+		return cb.guards.ForgetBridges()
+	case len(lines) == 0 && cb.guards.UsedBridges():
+		return errors.New("this client has used bridges, but now none are set. Set them with -bridge-file. " +
+			"If it is to connect to Tor directly from now on, start it once with -no-bridges")
+	case len(lines) == 0:
 		return nil
 	}
 	cb.bridges = make(bridges)
