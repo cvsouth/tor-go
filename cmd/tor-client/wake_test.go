@@ -308,8 +308,8 @@ func TestSleepWithoutNetwork(t *testing.T) {
 		if !s.connect(false) || s.awake() > 2*changeCheckInterval+fetchTime {
 			t.Errorf("the request took %v", s.awake())
 		}
-		if at := s.attempts(); len(at) != 1 {
-			t.Errorf("attempts after %v, want 1", at)
+		if at := s.attempts(); len(at) != 1 || at[0] <= changeCheckInterval {
+			t.Errorf("attempts after %v, want 1 when there is a network", at)
 		}
 	})
 }
