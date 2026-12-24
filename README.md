@@ -78,7 +78,7 @@ The client accepts SOCKS5, SOCKS4 and SOCKS4a connections at `127.0.0.1:9050`, o
 
 Where memory is limited, as in a container, allow at least 96 MB. With 64 MB, set the environment variable `GOMEMLIMIT=48MiB`, or the client may be killed when it renews the list of relays.
 
-Tor hides where a connection comes from, not what an application says about you. The relays you use can also tell this client from Tor's own, because it does not speak the newest parts of the protocol. As few people use it, that makes you stand out more. For browsing the web, use [Tor Browser](https://www.torproject.org/download/).
+Tor hides where a connection comes from, not what an application says about you. Your Internet provider, and anyone else who can see your connection to Tor, can tell that you use Tor. They can also tell this client from Tor's own, because its encrypted connections begin differently. So can the relays you use, because it does not speak the newest parts of the protocol. As few people use it, that makes you stand out more. For browsing the web, use [Tor Browser](https://www.torproject.org/download/).
 
 ### Onion services with client authorization
 
