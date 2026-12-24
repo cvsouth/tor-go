@@ -59,28 +59,25 @@ var (
 
 // harmless has the uses of these names, by file, that are no way around TCP.
 var harmless = map[string][]string{
-	"link/link.go":              {"net.Dialer"},         // for TCP
-	"link/links.go":             {"ls.Dial"},            // the one that a program can set
-	"link/unsent_linux.go":      {"syscall.SendmsgN"},   // writes to the connection that it gets
-	"directory/begindir.go":     {"net.Dialer"},         // for TCP
-	"cmd/tor-client/main.go":    {"net.ResolveTCPAddr"}, // for the address of the proxy
-	"cmd/tor-client/startup.go": {"net.Dial"},           // UDP, to look for a route: that sends nothing
+	"cmd/tor-client/bridges.go": {"net.Dialer", "d.Dial"}, // what TCP does with bridges
+	"link/link.go":              {"net.Dialer"},           // for TCP
+	"link/links.go":             {"ls.Dial"},              // the one that a program can set
+	"link/unsent_linux.go":      {"syscall.SendmsgN"},     // writes to the connection that it gets
+	"directory/begindir.go":     {"net.Dialer"},           // for TCP
+	"cmd/tor-client/main.go":    {"net.ResolveTCPAddr"},   // for the address of the proxy
+	"cmd/tor-client/startup.go": {"net.Dial"},             // UDP, to look for a route: that sends nothing
 }
 
 // TestNobodyElseConnects looks through the source code for other ways to connect.
 func TestNobodyElseConnects(t *testing.T) {
 	root, files := filepath.Join("..", ".."), 0
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
+		switch name := filepath.Base(path); {
+		case err != nil:
 			return err
-		}
-		if d.IsDir() {
-			if name := d.Name(); path != root && (name[0] == '.' || name[0] == '_' || name == "testdata" || name == "outgoing") {
-				return fs.SkipDir // as go build does, except for this package
-			}
-			return nil
-		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+		case d.IsDir() && path != root && (strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || name == "testdata" || name == "outgoing"):
+			return fs.SkipDir // as go build does, except for this package
+		case d.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go"):
 			return nil
 		}
 		files++
@@ -88,17 +85,7 @@ func TestNobodyElseConnects(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		fset := token.NewFileSet()
-		file, err := parser.ParseFile(fset, path, nil, 0)
-		if err != nil {
-			return err
-		}
-		for name, pos := range namesIn(file) {
-			if waysOut.MatchString(name) && !noWayOut.MatchString(name) && !slices.Contains(harmless[filepath.ToSlash(rel)], name) {
-				t.Errorf("%v: %s could go around package outgoing", fset.Position(pos), name)
-			}
-		}
-		return nil
+		return checkFile(t, path, harmless[filepath.ToSlash(rel)])
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -106,6 +93,21 @@ func TestNobodyElseConnects(t *testing.T) {
 	if files < 50 {
 		t.Errorf("looked at %d files only", files)
 	}
+}
+
+// checkFile reports the ways to connect in a file, except for those that are allowed there.
+func checkFile(t *testing.T, path string, allowed []string) error {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		return err
+	}
+	for name, pos := range namesIn(file) {
+		if waysOut.MatchString(name) && !noWayOut.MatchString(name) && !slices.Contains(allowed, name) {
+			t.Errorf("%v: %s could go around package outgoing", fset.Position(pos), name)
+		}
+	}
+	return nil
 }
 
 // namesIn returns what the file imports, and all names of the form x.Name, with one place
