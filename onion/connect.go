@@ -270,6 +270,15 @@ type Extender interface {
 	ExtendCircuit(built *BuiltCircuit, target *descriptor.RelayInfo) (*BuiltCircuit, error)
 }
 
+// A ContextBuilder is a CircuitBuilder that can be told when a circuit is no longer needed.
+// A Client then uses this method for all circuits.
+type ContextBuilder interface {
+	// BuildCircuitContext is like BuildCircuit, or like ExtendCircuit if begun is not nil,
+	// which it only is for an Extender. When ctx is done, it should begin no more circuits
+	// and return once the one in progress has ended. The Client closes that if it was built.
+	BuildCircuitContext(ctx context.Context, begun *BuiltCircuit, target *descriptor.RelayInfo) (*BuiltCircuit, error)
+}
+
 // ErrNoEntry means that a CircuitBuilder did not get past the first relay, for example
 // because the computer is offline. A Client then builds the circuit again until that
 // works or the time for the connection is up, and does not blame the target.
@@ -350,7 +359,7 @@ func (b *timedBuilder) finish(begun *BuiltCircuit, target *descriptor.RelayInfo)
 		if err != nil {
 			return nil, fmt.Errorf("build circuit: %w", err)
 		}
-		built, err := b.build(begun, target)
+		built, err := b.build(turn, begun, target)
 		b.queue.done(turn, err)
 		if !errors.Is(err, ErrNoEntry) {
 			return built, err
@@ -359,7 +368,7 @@ func (b *timedBuilder) finish(begun *BuiltCircuit, target *descriptor.RelayInfo)
 	}
 }
 
-func (b *timedBuilder) build(begun *BuiltCircuit, target *descriptor.RelayInfo) (*BuiltCircuit, error) {
+func (b *timedBuilder) build(turn *buildTurn, begun *BuiltCircuit, target *descriptor.RelayInfo) (*BuiltCircuit, error) {
 	ctx := b.ctx
 	if target != nil {
 		var cancel context.CancelFunc
@@ -367,6 +376,10 @@ func (b *timedBuilder) build(begun *BuiltCircuit, target *descriptor.RelayInfo) 
 		defer cancel()
 	}
 	built, err := within(ctx, func() (*BuiltCircuit, error) {
+		defer close(turn.ended)
+		if builder, ok := b.builder.(ContextBuilder); ok {
+			return builder.BuildCircuitContext(ctx, begun, target)
+		}
 		if begun != nil {
 			return b.builder.(Extender).ExtendCircuit(begun, target)
 		}

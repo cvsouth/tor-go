@@ -30,7 +30,7 @@ import (
 )
 
 func main() {
-	socksAddr := flag.String("socks-addr", "127.0.0.1:9050", "accept SOCKS5 connections at this loopback `address`")
+	socksAddr := flag.String("socks-addr", "127.0.0.1:9050", "accept SOCKS connections at this loopback `address`")
 	debugLog := flag.String("debug-log", "", "write a debug log to `file`. It names your guard and the other relays used, which can show which onion services you visited")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
@@ -506,8 +506,8 @@ func runSOCKSProxy(
 	srv := &socks.Server{
 		Logger:   logger,
 		Assigner: assigner,
-		OnionDialer: func(req circpool.Request) (io.ReadWriteCloser, error) {
-			return onions.Connect(req.Host, req.Port, req.Isolation)
+		OnionDialContext: func(ctx context.Context, req circpool.Request) (io.ReadWriteCloser, error) {
+			return onions.ConnectContext(ctx, req.Host, req.Port, req.Isolation)
 		},
 		WaitReady: requests.wait,
 	}
@@ -644,17 +644,17 @@ const defaultSlowAttempt = 3 * time.Second
 // vanguards-lite has for clients: guard, second-layer relay, rendezvous point; or
 // guard, second-layer relay, middle, target.
 func (cb *circuitBuilder) BuildCircuit(target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
-	return cb.buildOnionCircuit(nil, target)
+	return cb.BuildCircuitContext(context.Background(), nil, target)
 }
 
 // ExtendCircuit implements onion.Extender.
 func (cb *circuitBuilder) ExtendCircuit(built *onion.BuiltCircuit, target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
-	return cb.buildOnionCircuit(built, target)
+	return cb.BuildCircuitContext(context.Background(), built, target)
 }
 
-// buildOnionCircuit makes the first attempt to reach target with ready, a circuit
-// without a target, if that is not nil.
-func (cb *circuitBuilder) buildOnionCircuit(ready *onion.BuiltCircuit, target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
+// BuildCircuitContext implements onion.ContextBuilder. It makes the first attempt to reach
+// target with ready, a circuit without a target, if that is not nil.
+func (cb *circuitBuilder) BuildCircuitContext(ctx context.Context, ready *onion.BuiltCircuit, target *descriptor.RelayInfo) (*onion.BuiltCircuit, error) {
 	begun := make(chan *onion.BuiltCircuit, 1)
 	if ready != nil {
 		begun <- ready
@@ -670,17 +670,17 @@ func (cb *circuitBuilder) buildOnionCircuit(ready *onion.BuiltCircuit, target *d
 		return nil, fmt.Errorf("%w: %w", onion.ErrNoEntry, checkClock(c))
 	}
 	if target == nil {
-		return cb.build(circuitAttempts{left: buildAttempts}, func() (*unfinishedCircuit, error) {
+		return cb.build(circuitAttempts{left: buildAttempts}.until(ctx), func() (*unfinishedCircuit, error) {
 			return cb.beginOnionCircuit(nil)
 		})
 	}
 	// The part that the target has no influence on is built first, with attempts of its
 	// own.
-	return cb.build(toTarget, func() (*unfinishedCircuit, error) {
+	return cb.build(toTarget.until(ctx), func() (*unfinishedCircuit, error) {
 		built, ok := <-begun
 		if !ok {
 			var err error
-			built, err = cb.build(toMiddle, func() (*unfinishedCircuit, error) {
+			built, err = cb.build(toMiddle.until(ctx), func() (*unfinishedCircuit, error) {
 				return cb.beginOnionCircuit(&target.NodeID)
 			})
 			if err != nil {
@@ -759,6 +759,8 @@ func (cb *circuitBuilder) build(attempts circuitAttempts, begin func() (*unfinis
 			go cb.attempt(begin, created, results, done)
 		}
 		select {
+		case <-attempts.stop:
+			attempts.left, attempts.stop = 0, nil
 		case <-slow.C:
 			attempts.slow()
 		case <-created:
@@ -831,10 +833,17 @@ type circuitAttempts struct {
 	running int
 	left    int // circuits that may still be begun; one more may come if it is 0
 
-	slowGuard     time.Duration // give up if a guard takes longer to fail; never if 0
+	stop          <-chan struct{} // no more may be begun after it is closed; nil if it never is
+	slowGuard     time.Duration   // give up if a guard takes longer to fail; never if 0
 	beginFailures int
 	failures      int // of circuits that were begun
 	lastFailure   time.Time
+}
+
+// until returns a with stop set, so that no attempts are begun when ctx is done.
+func (a circuitAttempts) until(ctx context.Context) circuitAttempts {
+	a.stop = ctx.Done()
+	return a
 }
 
 // start reports whether to make another attempt now.

@@ -59,27 +59,8 @@ func (c *Circuit) Extend(relayInfo *descriptor.RelayInfo, logger *slog.Logger) e
 	// Build EXTEND2 payload
 	extend2Payload := buildExtend2Payload(relayInfo, c.ExtendByEd25519ID, clientData)
 
-	c.Link.ExpectAnswer()
 	c.Link.StartPadding()
-
-	// Encrypt and send as RELAY_EARLY atomically under the mutex
-	// to prevent another goroutine from interleaving between encrypt and write.
-	c.wmu.Lock()
-	relayCell, err := c.encryptRelayLocked(RelayExtend2, 0, extend2Payload)
-	if err != nil {
-		c.wmu.Unlock()
-		return fmt.Errorf("encrypt EXTEND2: %w", err)
-	}
-	if c.RelayEarlySent >= MaxRelayEarly {
-		c.wmu.Unlock()
-		return fmt.Errorf("RELAY_EARLY budget exhausted (%d/%d)", c.RelayEarlySent, MaxRelayEarly)
-	}
-	c.RelayEarlySent++
-	earlyCell := cell.NewFixedCell(c.ID, cell.CmdRelayEarly)
-	copy(earlyCell.Payload(), relayCell.Payload())
-	err = c.Link.Writer.WriteCell(earlyCell)
-	c.wmu.Unlock()
-	if err != nil {
+	if err := request(c.Link, func() error { return c.sendExtend2(extend2Payload) }); err != nil {
 		return fmt.Errorf("send EXTEND2: %w", err)
 	}
 
@@ -116,6 +97,24 @@ func (c *Circuit) Extend(relayInfo *descriptor.RelayInfo, logger *slog.Logger) e
 
 	logger.Debug("circuit extended", "hops", len(c.Hops))
 	return nil
+}
+
+// sendExtend2 sends EXTEND2 as RELAY_EARLY. Encrypting and writing are atomic, to prevent
+// another goroutine from interleaving between them.
+func (c *Circuit) sendExtend2(payload []byte) error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	relayCell, err := c.encryptRelayLocked(RelayExtend2, 0, payload)
+	if err != nil {
+		return fmt.Errorf("encrypt: %w", err)
+	}
+	if c.RelayEarlySent >= MaxRelayEarly {
+		return fmt.Errorf("RELAY_EARLY budget exhausted (%d/%d)", c.RelayEarlySent, MaxRelayEarly)
+	}
+	c.RelayEarlySent++
+	earlyCell := cell.NewFixedCell(c.ID, cell.CmdRelayEarly)
+	copy(earlyCell.Payload(), relayCell.Payload())
+	return c.Link.Writer.WriteCell(earlyCell)
 }
 
 // receiveExtended2 waits for an EXTENDED2 relay cell and returns the 64-byte

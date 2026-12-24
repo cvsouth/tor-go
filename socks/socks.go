@@ -1,9 +1,9 @@
-// Package socks implements a SOCKS5 proxy that sends connections through Tor. The
-// example is a complete program that uses one.
+// Package socks implements a proxy that sends connections through Tor. It speaks SOCKS5,
+// SOCKS4 and SOCKS4a. The example is a complete program that uses one.
 //
 // The commands are CONNECT and RESOLVE, Tor's extension that looks up a name. There is
-// no authentication: with an Assigner, usernames and passwords choose which connections
-// may share a circuit.
+// no authentication: with an Assigner, usernames and passwords, or the user IDs of SOCKS4,
+// choose which connections may share a circuit.
 package socks
 
 import (
@@ -72,7 +72,7 @@ const maxEarlyData = 16 << 10
 // for bidirectional data relay.
 type OnionHandler func(onionAddr string, port uint16) (io.ReadWriteCloser, error)
 
-// Server is a SOCKS5 proxy server that routes traffic through Tor circuits.
+// Server is a SOCKS proxy server that routes traffic through Tor circuits.
 type Server struct {
 	Addr string
 
@@ -82,7 +82,8 @@ type Server struct {
 	Assigner *circpool.Assigner
 
 	// GetCirc is called to get a circuit for each connection if there is no
-	// Assigner. SOCKS credentials are not supported then.
+	// Assigner. SOCKS credentials are not supported then, and SOCKS4 user IDs have no
+	// effect.
 	GetCirc func(target string) (*circuit.Circuit, error)
 
 	OnionHandler OnionHandler // Optional handler for .onion addresses
@@ -90,6 +91,11 @@ type Server struct {
 	// OnionDialer, if set, is used instead of OnionHandler. It can keep connections
 	// apart by the request's Isolation, which stays empty without an Assigner.
 	OnionDialer func(req circpool.Request) (io.ReadWriteCloser, error)
+
+	// OnionDialContext, if set, is used instead of OnionDialer. ctx is done when the
+	// application has closed its connection, and the function should return then: until it
+	// does, the connection counts as one of those that the server handles at once.
+	OnionDialContext func(ctx context.Context, req circpool.Request) (io.ReadWriteCloser, error)
 
 	// WaitReady, if set, is called for each request before the server acts on it. It can
 	// hold the request while Tor cannot be used yet. If it returns an error, the
@@ -99,6 +105,7 @@ type Server struct {
 	Logger *slog.Logger
 
 	refusals warnlimit.Limit
+	lookedUp lookedUp
 
 	mu     sync.Mutex             // guards open and closed
 	open   map[io.Closer]struct{} // the listeners and connections, which Close closes
@@ -250,20 +257,14 @@ func (s *Server) waitForSlot(slots chan<- struct{}) bool {
 	}
 }
 
-func (s *Server) handleConn(conn net.Conn) {
+func (s *Server) handleConn(rawConn net.Conn) {
+	conn := newAppConn(rawConn)
 	defer func() { _ = conn.Close() }()
 
 	// Set initial deadline for handshake + connect
 	_ = conn.SetDeadline(time.Now().Add(requestTimeout))
 
-	// SOCKS5 version handshake
-	isolation, err := s.doHandshake(conn)
-	if err != nil {
-		s.logNoRequest("handshake failed", err)
-		return
-	}
-
-	cmd, target, err := s.readRequest(conn)
+	cmd, target, isolation, err := s.receive(conn)
 	if err != nil {
 		s.logNoRequest("request failed", err)
 		return
@@ -283,7 +284,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		return
 	}
 
-	s.Logger.Debug("SOCKS5 CONNECT")
+	s.Logger.Debug("CONNECT")
 
 	// A .onion address must never reach an exit relay, which would learn the name.
 	req := circpool.Request{Host: host, Port: port, Isolation: isolation}
@@ -487,7 +488,7 @@ func (s *Server) readRequest(conn net.Conn) (cmd byte, target string, err error)
 		sendReply(conn, replyBadCommand)
 		return 0, "", fmt.Errorf("command %d: %w", cmd, errCommand)
 	}
-	host, err = checkHost(host)
+	host, err = s.checkTarget(cmd, host, hdr[3] == addrName)
 	if err != nil {
 		sendReply(conn, replyFailure) // as C Tor answers
 		return 0, "", err
@@ -497,20 +498,30 @@ func (s *Server) readRequest(conn net.Conn) (cmd byte, target string, err error)
 }
 
 func (s *Server) handleOnion(conn net.Conn, req circpool.Request) {
-	s.Logger.Debug("SOCKS5 .onion CONNECT")
+	s.Logger.Debug(".onion CONNECT")
 
-	dial := s.OnionDialer
-	if dial == nil && s.OnionHandler != nil {
-		dial = func(req circpool.Request) (io.ReadWriteCloser, error) { return s.OnionHandler(req.Host, req.Port) }
-	}
-	if dial == nil {
+	dial := s.OnionDialContext
+	switch {
+	case dial != nil:
+	case s.OnionDialer != nil:
+		dial = func(_ context.Context, req circpool.Request) (io.ReadWriteCloser, error) { return s.OnionDialer(req) }
+	case s.OnionHandler != nil:
+		dial = func(_ context.Context, req circpool.Request) (io.ReadWriteCloser, error) {
+			return s.OnionHandler(req.Host, req.Port)
+		}
+	default:
 		s.Logger.Error("no handler for .onion addresses")
 		sendReply(conn, replyHostUnreachable)
 		return
 	}
-	rwc, err := dial(req)
+	gone, stopWatching := watch(conn)
+	rwc, err := dial(gone, req)
+	early := stopWatching()
 	if err != nil {
-		s.Logger.Error("onion connect failed", "error", err)
+		if gone.Err() != nil {
+			err = errAppGone
+		}
+		s.logFailure("onion connect failed", err)
 		sendReply(conn, failureReply(err))
 		return
 	}
@@ -520,6 +531,9 @@ func (s *Server) handleOnion(conn net.Conn, req circpool.Request) {
 	// Clear deadline for data relay phase
 	_ = conn.SetDeadline(time.Time{})
 
+	if len(early) > 0 {
+		_, _ = rwc.Write(early) // relay finds out if this fails
+	}
 	s.logEnd(relay(conn, rwc))
 }
 
@@ -534,8 +548,4 @@ func splitHostPort(target string) (string, uint16) {
 	return host, port
 }
 
-func sendReply(conn net.Conn, rep byte) {
-	// VER(1) REP(1) RSV(1) ATYP(1) BND.ADDR(4) BND.PORT(2)
-	reply := []byte{0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
-	_, _ = conn.Write(reply)
-}
+func sendReply(conn net.Conn, rep byte) { answer(conn, rep, netip.Addr{}) }

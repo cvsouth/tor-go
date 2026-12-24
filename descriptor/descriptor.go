@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/netip"
 	"strconv"
@@ -30,7 +31,8 @@ type RelayInfo struct {
 
 // ParseDescriptor parses a relay server descriptor text, verifies the RSA
 // signature and fingerprint cross-check, and extracts RelayInfo. Fields are
-// read only from the bytes the signature covers; other text is ignored.
+// read only from the bytes the signature covers; other text is ignored. Errors do not say
+// which relay it is, because the address of a bridge is secret.
 func ParseDescriptor(text string) (*RelayInfo, error) {
 	signedContent, rest, err := extractSignedContent(text)
 	if err != nil {
@@ -207,12 +209,12 @@ func parseSignaturePEM(text string) ([]byte, error) {
 func parseRouterLine(info *RelayInfo, line string) error {
 	parts := strings.Fields(line)
 	if len(parts) < 4 {
-		return fmt.Errorf("malformed router line: %s", line)
+		return errors.New("malformed router line")
 	}
 	info.Address = parts[2]
 	port, err := strconv.ParseUint(parts[3], 10, 16)
 	if err != nil {
-		return fmt.Errorf("parse OR port: %w", err)
+		return errors.New("router line: malformed OR port")
 	}
 	info.ORPort = uint16(port)
 	return nil
@@ -252,7 +254,7 @@ func verifyDescriptorFingerprint(derBytes []byte, fingerprint string) error {
 	fpHash := sha1.Sum(derBytes)
 	computedFP := strings.ToUpper(hex.EncodeToString(fpHash[:]))
 	if computedFP != fingerprint {
-		return fmt.Errorf("fingerprint mismatch: computed %s from signing-key, descriptor says %s", computedFP, fingerprint)
+		return errors.New("fingerprint mismatch: it is not that of the signing-key")
 	}
 	return nil
 }

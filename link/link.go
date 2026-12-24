@@ -299,7 +299,8 @@ func HandshakeWithPinning(addr string, expectedEd25519 []byte, logger *slog.Logg
 }
 
 func dialTCP(addr string) (net.Conn, error) {
-	return net.DialTimeout("tcp", addr, 10*time.Second)
+	d := net.Dialer{Timeout: 10 * time.Second, Control: limitUnsent}
+	return d.Dial("tcp", addr)
 }
 
 // handshake is HandshakeWithPinning over a connection that dial opens.
