@@ -1,6 +1,7 @@
 package link
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net"
@@ -50,10 +51,13 @@ type deadlineConn struct {
 }
 
 // startHandshake sets the deadlines for the handshake. It takes the time that it took to
-// connect.
-func (c *deadlineConn) startHandshake(connecting time.Duration) {
+// connect, and Relay.HandshakeTimeout.
+func (c *deadlineConn) startHandshake(connecting, limit time.Duration) {
 	c.answer = answerTimeout + connecting
-	c.handshakeEnd = time.Now().Add(handshakeTimeout)
+	if limit > 0 {
+		c.answer = limit
+	}
+	c.handshakeEnd = time.Now().Add(cmp.Or(limit, handshakeTimeout))
 	_ = c.SetDeadline(c.handshakeEnd)
 }
 

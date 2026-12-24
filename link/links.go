@@ -26,6 +26,9 @@ type Relay struct {
 	// AnyIdentity accepts whoever answers at Addr if neither of them is known, for a bridge
 	// that the user knows only the address of. The link says who it was.
 	AnyIdentity bool
+	// HandshakeTimeout is how long the handshake may take when there is a connection; 30
+	// seconds if zero. A pluggable transport can say much too early that there is one.
+	HandshakeTimeout time.Duration
 }
 
 // Links lets the circuits to a relay share one link, as tor-spec asks for in

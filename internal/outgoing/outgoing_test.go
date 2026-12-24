@@ -59,13 +59,14 @@ var (
 
 // harmless has the uses of these names, by file, that are no way around TCP.
 var harmless = map[string][]string{
-	"cmd/tor-client/bridges.go": {"net.Dialer", "d.Dial"}, // what TCP does with bridges
-	"link/link.go":              {"net.Dialer"},           // for TCP
-	"link/links.go":             {"ls.Dial"},              // the one that a program can set
-	"link/unsent_linux.go":      {"syscall.SendmsgN"},     // writes to the connection that it gets
-	"directory/begindir.go":     {"net.Dialer"},           // for TCP
-	"cmd/tor-client/main.go":    {"net.ResolveTCPAddr"},   // for the address of the proxy
-	"cmd/tor-client/startup.go": {"net.Dial"},             // UDP, to look for a route: that sends nothing
+	"cmd/tor-client/bridges.go": {"net.Dialer", "d.Dial", "program.Dial"}, // what TCP does with bridges
+	"pt/dial.go":                {"net.Dialer", "d.Dial"},                 // to a program on this computer, see addMethod
+	"link/link.go":              {"net.Dialer"},                           // for TCP
+	"link/links.go":             {"ls.Dial"},                              // the one that a program can set
+	"link/unsent_linux.go":      {"syscall.SendmsgN"},                     // writes to the connection that it gets
+	"directory/begindir.go":     {"net.Dialer"},                           // for TCP
+	"cmd/tor-client/main.go":    {"net.ResolveTCPAddr"},                   // for the address of the proxy
+	"cmd/tor-client/startup.go": {"net.Dial"},                             // UDP, to look for a route: that sends nothing
 
 	"cmd/tor-client/dns.go": {"net.ResolveUDPAddr", "net.ListenUDP"}, // for DNS questions from this computer
 	"socks/dns.go":          {"conn.WriteToUDPAddrPort"},             // the answers, only to this computer
@@ -114,7 +115,7 @@ func checkFile(t *testing.T, path string, allowed []string) error {
 }
 
 // namesIn returns what the file imports, and all names of the form x.Name, with one place
-// of each. x is empty if it is not just a name itself.
+// of each. x is empty if it is not a name.
 func namesIn(file *ast.File) map[string]token.Pos {
 	names := make(map[string]token.Pos)
 	for _, i := range file.Imports {
@@ -124,8 +125,11 @@ func namesIn(file *ast.File) map[string]token.Pos {
 	ast.Inspect(file, func(n ast.Node) bool {
 		if s, ok := n.(*ast.SelectorExpr); ok {
 			x := ""
-			if ident, ok := s.X.(*ast.Ident); ok {
-				x = ident.Name
+			switch before := s.X.(type) {
+			case *ast.Ident:
+				x = before.Name
+			case *ast.SelectorExpr:
+				x = before.Sel.Name
 			}
 			names[x+"."+s.Sel.Name] = s.Pos()
 		}
