@@ -297,6 +297,34 @@ func TestConnectOnionService(t *testing.T) {
 	}
 }
 
+// TestConnectOnionServiceConsensusParams connects in a network whose consensus sets the
+// length of the time periods, and how many HSDirs a client asks.
+func TestConnectOnionServiceConsensusParams(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(7 * time.Hour) // The shared random value has changed at 0:00, the time period at 6:00
+		svc, network, consensus := simulate(t)
+		consensus.Params = map[string]int64{"hsdir_interval": 360, "hsdir_n_replicas": 1, "hsdir_spread_fetch": 2}
+		consensus.SharedRandCurrentValue = bytes.Repeat([]byte{1}, 32)
+		svc.enterPeriod(t, TimePeriod(time.Now(), 360), 360)
+		conn, err := ConnectOnionService(svc.addr, 80, consensus, network, simLogger)
+		if err != nil {
+			t.Fatalf("ConnectOnionService: %v", err)
+		}
+		_ = conn.Close()
+		time.Sleep(circuitLinger) // until the circuit is closed too
+
+		network.hsdir, network.hsdirs, network.built = func(int) string { return "" }, 0, nil
+		if _, err := ConnectOnionService(svc.addr, 80, consensus, network, simLogger); err == nil {
+			t.Fatal("connected without a descriptor")
+		}
+		want, err := SelectHSDirs(consensus, svc.blinded, TimePeriod(time.Now(), 360), 360, consensus.SharedRandCurrentValue)
+		if err != nil || network.hsdirs != 2 || len(want) != 2 || network.builtTo(want[0].Address) != 1 || network.builtTo(want[1].Address) != 1 {
+			t.Errorf("asked %d HSDirs, with circuits to %q; want one each to %v, %v", network.hsdirs, network.built, want, err)
+		}
+		synctest.Wait()
+	})
+}
+
 // TestConnectOnionServiceForgedDescriptor checks that HSDirs cannot impersonate
 // a service: a client that is only offered forgeries must not go near the
 // introduction point they name.

@@ -101,7 +101,7 @@ func TestClientOutdatedConsensus(t *testing.T) {
 	testClient(t, 3, func(c *clientTest) {
 		next := *c.consensus
 		next.ValidAfter = next.ValidAfter.Add(2 * defaultTimePeriodLength * time.Minute)
-		c.svc.enterPeriod(t, TimePeriodFromConsensus(&next))
+		c.svc.enterPeriod(t, TimePeriodFromConsensus(&next), defaultTimePeriodLength)
 		var consensus atomic.Pointer[directory.Consensus]
 		consensus.Store(c.consensus)
 		c.Client.consensus = consensus.Load

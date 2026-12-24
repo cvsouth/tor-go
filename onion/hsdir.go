@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"math/big"
 	"sort"
+	"time"
 
 	"github.com/cvsouth/tor-go/directory"
 )
 
+// Which HSDirs a client asks, if the consensus does not say so: hsdirSpreadFetch after each
+// of hsdirNReplicas places on the ring.
 const (
 	hsdirNReplicas   = 2
 	hsdirSpreadFetch = 3
@@ -53,7 +56,9 @@ func SelectHSDirs(consensus *directory.Consensus, blindedKey [32]byte, periodNum
 	selected := make(map[*directory.Relay]bool)
 	var result []*directory.Relay
 
-	for replica := int64(1); replica <= hsdirNReplicas; replica++ {
+	replicas := consensusParam(consensus, "hsdir_n_replicas", hsdirNReplicas, 1, 16)
+	spread := consensusParam(consensus, "hsdir_spread_fetch", hsdirSpreadFetch, 1, 128)
+	for replica := int64(1); replica <= replicas; replica++ {
 		svcIdx := serviceIndex(blindedKey, replica, periodLength, periodNum)
 
 		// Find the first relay in the ring whose index >= svcIdx.
@@ -61,8 +66,8 @@ func SelectHSDirs(consensus *directory.Consensus, blindedKey [32]byte, periodNum
 			return bytes.Compare(ring[i].Index[:], svcIdx[:]) >= 0
 		})
 
-		count := 0
-		for offset := 0; offset < len(ring) && count < hsdirSpreadFetch; offset++ {
+		count := int64(0)
+		for offset := 0; offset < len(ring) && count < spread; offset++ {
 			r := ring[(start+offset)%len(ring)].Relay
 			if selected[r] {
 				continue
@@ -133,17 +138,20 @@ func relayIndex(nodeIdentity, srv []byte, periodNum, periodLength int64) [32]byt
 // Between a new SRV and a new TP, use previous SRV. If the consensus lacks that
 // value, use the disaster value for the time period.
 func GetSRVForClient(consensus *directory.Consensus) ([]byte, error) {
-	// SRV changes at 00:00 UTC, TP changes at 12:00 UTC.
-	// If valid-after hour < 12: we're between SRV and TP → use previous SRV
-	// If valid-after hour >= 12: we're between TP and SRV → use current SRV
-	srv := consensus.SharedRandPreviousValue
-	if consensus.ValidAfter.Hour() >= 12 {
-		srv = consensus.SharedRandCurrentValue
+	period, length := TimePeriodFromConsensus(consensus), timePeriodLength(consensus)
+	srv := consensus.SharedRandCurrentValue
+	if TimePeriod(srvStart(consensus.ValidAfter), length) == period {
+		srv = consensus.SharedRandPreviousValue // There was no new TP since
 	}
 	if len(srv) == 0 {
-		srv = disasterSRV(TimePeriodFromConsensus(consensus), defaultTimePeriodLength)
+		srv = disasterSRV(period, length)
 	}
 	return srv, nil
+}
+
+// srvStart returns when the newest shared random value at that time became the current one.
+func srvStart(at time.Time) time.Time {
+	return at.Truncate(24 * time.Hour) // 00:00 UTC
 }
 
 // disasterSRV computes the value that clients and services use when the

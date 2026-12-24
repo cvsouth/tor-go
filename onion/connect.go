@@ -103,7 +103,7 @@ func ResolveOnionService(address string, consensus *directory.Consensus, builder
 // blindForPeriod returns the service's blinded key for the time period that the
 // consensus is in.
 func blindForPeriod(pubkey [32]byte, consensus *directory.Consensus) ([32]byte, error) {
-	blindedKey, err := BlindPublicKey(pubkey, TimePeriodFromConsensus(consensus), defaultTimePeriodLength)
+	blindedKey, err := BlindPublicKey(pubkey, TimePeriodFromConsensus(consensus), timePeriodLength(consensus))
 	if err != nil {
 		return blindedKey, fmt.Errorf("blind public key: %w", err)
 	}
@@ -119,7 +119,7 @@ func resolve(pubkey, blindedKey [32]byte, consensus *directory.Consensus, minRev
 		return nil, fmt.Errorf("get SRV: %w", err)
 	}
 
-	hsdirs, err := SelectHSDirs(consensus, blindedKey, TimePeriodFromConsensus(consensus), defaultTimePeriodLength, srv)
+	hsdirs, err := SelectHSDirs(consensus, blindedKey, TimePeriodFromConsensus(consensus), timePeriodLength(consensus), srv)
 	if err != nil {
 		return nil, fmt.Errorf("select HSDirs: %w", err)
 	}
@@ -253,17 +253,17 @@ func IsOnionAddress(target string) bool {
 // TimePeriodFromConsensus computes the time period number using the
 // consensus valid-after time (not the system clock), per rend-spec-v3.
 func TimePeriodFromConsensus(consensus *directory.Consensus) int64 {
-	return TimePeriod(consensus.ValidAfter, defaultTimePeriodLength)
+	return TimePeriod(consensus.ValidAfter, timePeriodLength(consensus))
 }
 
 // PeriodOver reports whether services no longer publish descriptors for the time period
-// of the consensus. They stop half a time period after its end (rend-spec-v3, WHEN-HSDESC).
+// of the consensus. They stop when there is a new shared random value after its end
+// (rend-spec-v3, WHEN-HSDESC).
 func PeriodOver(consensus *directory.Consensus, now time.Time) bool {
-	const half = defaultTimePeriodLength / 2 * time.Minute
-	return TimePeriodFromConsensus(consensus) < TimePeriod(now.Add(-half), defaultTimePeriodLength)
+	return TimePeriodFromConsensus(consensus) < TimePeriod(srvStart(now), timePeriodLength(consensus))
 }
 
-// CurrentTimePeriod computes the time period from the current time.
+// CurrentTimePeriod computes the time period from the current time and the default length.
 // Prefer TimePeriodFromConsensus when a consensus is available.
 func CurrentTimePeriod() int64 {
 	return TimePeriod(time.Now(), defaultTimePeriodLength)
