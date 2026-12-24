@@ -25,7 +25,10 @@ const (
 
 // Extend extends the circuit through an additional relay using EXTEND2/EXTENDED2.
 // Set ExtendByEd25519ID first.
-// The EXTEND2 is sent as a RELAY_EARLY cell (encrypted to the last hop).
+// The EXTEND2 is sent as a RELAY_EARLY cell (encrypted to the last hop). Relays accept only
+// MaxRelayEarly of these, and the first cells of a circuit use them up. So extend a circuit
+// before you send anything else. Without one left, Extend fails and leaves the circuit as
+// it was.
 // Extend must NOT be called after StartReadLoop - the read loop owns cell reading.
 func (c *Circuit) Extend(relayInfo *descriptor.RelayInfo, logger *slog.Logger) error {
 	if logger == nil {

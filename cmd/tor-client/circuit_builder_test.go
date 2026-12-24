@@ -381,6 +381,13 @@ func (r *loopbackRelay) extend(circID uint32, msg []byte) (reply cell.Cell, work
 // answer replies to a relay cell as the last hop, or returns nil if it needs no
 // reply. For EXTEND2 it also returns the new hop.
 func (r *loopbackRelay) answer(hops []relayHop, c cell.Cell) (cell.Cell, *relayHop, error) {
+	early := c.Command() == cell.CmdRelayEarly
+	if early {
+		hops[0].early++
+	}
+	if hops[0].early > 8 {
+		return nil, nil, fmt.Errorf("too many RELAY_EARLY cells, for which relays close a circuit")
+	}
 	msg := slices.Clone(c.Payload())
 	for _, h := range hops {
 		h.kf.XORKeyStream(msg, msg)
@@ -399,6 +406,9 @@ func (r *loopbackRelay) answer(hops []relayHop, c cell.Cell) (cell.Cell, *relayH
 	var replyData []byte
 	switch msg[0] {
 	case circuit.RelayExtend2:
+		if !early {
+			return nil, nil, fmt.Errorf("EXTEND2 is not in a RELAY_EARLY cell, so that relays drop it")
+		}
 		if reply, works := r.extend(c.CircID(), data); !works {
 			return reply, nil, nil
 		}
@@ -449,6 +459,7 @@ type relayHop struct {
 	kf, kb cipher.Stream
 	df, db hash.Hash
 
+	early   int    // how many RELAY_EARLY cells the circuit has had; only the first hop counts
 	usedDir bool   // has had a directory request
 	request string // the directory request as far as received
 }
