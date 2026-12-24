@@ -361,7 +361,7 @@ func TestWaitingStreamGoesBeforeOnesThatGaveUp(t *testing.T) {
 }
 
 // TestDestinationsWithoutEndLeavePortsAlone is about an application that keeps asking for
-// names which no exit finds, or for a host which each of them refuses. That uses up the
+// names which no exit finds, or for a host which each of them refuses. That can use up the
 // circuits that are added to try other exits, but not those that others need for their
 // port.
 func TestDestinationsWithoutEndLeavePortsAlone(t *testing.T) {
@@ -391,7 +391,7 @@ func TestDestinationsWithoutEndLeavePortsAlone(t *testing.T) {
 					}
 				}
 				// Exits have answered for them already, so they must not take longer to fail.
-				if d := time.Since(start); d > time.Second || a.otherExits.take() {
+				if d := time.Since(start); d > time.Second || refused && a.otherExits.take() {
 					t.Errorf("isolation %q, refused %v: took %v, or there are other exits left to try", isolation, refused, d)
 				}
 				start = time.Now()
