@@ -248,6 +248,9 @@ func TestLinkChecksIdentity(t *testing.T) {
 		"relay only proves an Ed25519 identity": {onlyEd25519, Relay{Identity: rsaKnown}, true, false},
 		"which is known":                        {onlyEd25519, Relay{Identity: rsaKnown, Ed25519ID: [32]byte(onlyEd25519.identity)}, true, true},
 		"client does not know who the relay is": {relay, Relay{}, false, false},
+		"which does not matter":                 {relay, Relay{AnyIdentity: true}, true, true},
+		"but the relay has to have an identity": {onlyEd25519, Relay{AnyIdentity: true}, true, false},
+		"and the right one if it is known":      {relay, Relay{Identity: other, AnyIdentity: true}, true, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			connected, netinfo := false, make(chan cell.Cell, 1)

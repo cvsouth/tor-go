@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cvsouth/tor-go/circuit"
+	"github.com/cvsouth/tor-go/internal/outgoing"
 	"github.com/cvsouth/tor-go/stream"
 )
 
@@ -108,7 +109,7 @@ func (s statusError) Error() string { return fmt.Sprintf("HTTP %d", int(s)) }
 // port at addr. It does not use net/http, whose requests name Go as the client.
 func fetchDirect(addr, urlPath string, maxResponseBytes int) ([]byte, error) {
 	deadline := time.Now().Add(directTimeout)
-	conn, err := (&net.Dialer{Deadline: deadline}).Dial("tcp", addr)
+	conn, err := outgoing.TCP(&net.Dialer{Deadline: deadline}, addr)
 	if err != nil {
 		return nil, err
 	}

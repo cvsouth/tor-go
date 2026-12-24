@@ -22,8 +22,10 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -132,21 +134,28 @@ func TestPoolBuilderChoosesExitByPort(t *testing.T) {
 // loopbackRelay is a relay on 127.0.0.1. It speaks the link protocol and plays
 // every hop of the circuits built through it: it never contacts another relay.
 type loopbackRelay struct {
-	ln        *net.TCPListener
-	tlsCert   tls.Certificate
-	certsCell cell.Cell
-	identity  [20]byte
-	edID      ed25519.PublicKey
-	ntorPriv  []byte
-	ntorPub   []byte
+	ln         *net.TCPListener
+	tlsCert    tls.Certificate
+	certsCell  cell.Cell
+	identity   [20]byte
+	edID       ed25519.PublicKey
+	keyMu      sync.Mutex // for changeOnionKey
+	ntorPriv   []byte
+	ntorPub    []byte
+	rsaKey     *rsa.PrivateKey
+	edKey      ed25519.PrivateKey
+	networkKey []byte         // the onion key of all hops but the first, if it is not nil
+	publicAddr netip.AddrPort // its address in the bridge line, if it is another one
 
-	// serveDir answers a directory request. If it is nil, the relay echoes data.
+	// serveDir answers a directory request. Other data is echoed.
 	serveDir func(path string) string
 	// manyRequests makes it take more than one directory request on a circuit, as
 	// authorities do and directory caches do not.
 	manyRequests bool
 
 	conns atomic.Int32 // connections accepted so far
+	// down makes it close each connection as soon as the client uses it.
+	down atomic.Bool
 	// onCell, if set, is called for each cell before it is handled, with the number
 	// of its connection. It can block, and returns whether to ignore the cell.
 	onCell func(conn int32, c cell.Cell) bool
@@ -155,6 +164,9 @@ type loopbackRelay struct {
 	hold func(c cell.Cell) bool
 	// onExtend, if set, is called when a circuit is to be extended to a relay.
 	onExtend func(circID uint32, relay [20]byte) extendAnswer
+	// onRequest, if set, is called for each directory request, with the number of hops that
+	// its circuit has.
+	onRequest func(hops int, request string)
 	// onExtend2, if set, is called with each EXTEND2 message.
 	onExtend2 func(msg []byte)
 	// padding, if set, is how often it sends PADDING, also when it ignores all cells.
@@ -195,11 +207,12 @@ func newLoopbackRelay(t *testing.T) *loopbackRelay {
 	must(err)
 	rsaDER, err := x509.CreateCertificate(rand.Reader, template, template, &rsaKey.PublicKey, rsaKey)
 	must(err)
-	r.identity = sha1.Sum(x509.MarshalPKCS1PublicKey(&rsaKey.PublicKey))
+	r.identity, r.rsaKey = sha1.Sum(x509.MarshalPKCS1PublicKey(&rsaKey.PublicKey)), rsaKey
 
 	var edKey, signingKey ed25519.PrivateKey
 	r.edID, edKey, err = ed25519.GenerateKey(rand.Reader)
 	must(err)
+	r.edKey = edKey
 	signingPub, signingKey, err := ed25519.GenerateKey(rand.Reader)
 	must(err)
 
@@ -271,14 +284,8 @@ func (r *loopbackRelay) circuitBuilder() *circuitBuilder {
 	return cb
 }
 
-// serve handles one connection until the client closes it.
-func (r *loopbackRelay) serve(tcp net.Conn) error {
-	connNum := r.conns.Add(1)
-	conn := tls.Server(tcp, &tls.Config{Certificates: []tls.Certificate{r.tlsCert}, MinVersion: tls.VersionTLS12})
-	in, out := cell.NewReader(bufio.NewReader(conn)), cell.NewWriter(conn)
-	if _, err := in.ReadVersionsCell(); err != nil {
-		return err
-	}
+// handshake sends what a relay sends in the link handshake.
+func (r *loopbackRelay) handshake(out *cell.Writer) error {
 	netinfo := cell.NewFixedCell(0, cell.CmdNetInfo)
 	copy(netinfo.Payload()[4:], []byte{4, 4, 127, 0, 0, 1, 1, 4, 4, 127, 0, 0, 1})
 	authChallenge := make([]byte, 36)
@@ -291,25 +298,43 @@ func (r *loopbackRelay) serve(tcp net.Conn) error {
 			return err
 		}
 	}
+	return nil
+}
 
+// serve handles one connection until the client closes it.
+func (r *loopbackRelay) serve(tcp net.Conn) error {
+	connNum := r.conns.Add(1)
+	if r.down.Load() {
+		return nil
+	}
+	conn := tls.Server(tcp, &tls.Config{Certificates: []tls.Certificate{r.tlsCert}, MinVersion: tls.VersionTLS12})
+	in, out := cell.NewReader(bufio.NewReader(conn)), cell.NewWriter(conn)
+	if _, err := in.ReadVersionsCell(); err != nil {
+		return err
+	}
+	if r.handshake(out) != nil {
+		return nil // the client closed the link, as it does if this is not the relay that it wants
+	}
 	go r.sendPadding(out)
 
 	var held []cell.Cell
 	circuits := make(map[uint32][]relayHop)
 	for {
 		c, err := r.nextCell(connNum, in, &held)
-		if err != nil {
-			return nil // the client closed the link
+		if err != nil || r.down.Load() {
+			return nil // the client closed the link, or the relay does
 		}
 		id := c.CircID()
 		switch c.Command() {
 		case cell.CmdNetInfo, cell.CmdPadding:
-		case cell.CmdCreateFast: // the machine is so slow that the client tests the link
-			_ = out.WriteCell(cell.NewFixedCell(id, cell.CmdCreatedFast))
+		case cell.CmdCreateFast: // to get the descriptor of a bridge, or to test the link
+			created := cell.NewFixedCell(id, cell.CmdCreatedFast)
+			circuits[id] = append(circuits[id], fastReply(c.Payload()[:20], created.Payload()))
+			_ = out.WriteCell(created)
 		case cell.CmdDestroy:
 			delete(circuits, id)
 		case cell.CmdCreate2:
-			reply, hop := r.ntorReply(c.Payload()[4:88])
+			reply, hop := ntorReply(r.onionKey(), c.Payload()[4:88])
 			created := cell.NewFixedCell(id, cell.CmdCreated2)
 			copy(created.Payload(), reply)
 			circuits[id] = append(circuits[id], hop)
@@ -364,15 +389,15 @@ func (r *loopbackRelay) nextCell(connNum int32, in *cell.Reader, held *[]cell.Ce
 }
 
 // sendReply sends what answer returned.
-func sendReply(out *cell.Writer, reply cell.Cell) {
-	if reply != nil {
-		_ = out.WriteCell(reply)
+func sendReply(out *cell.Writer, reply []cell.Cell) {
+	for _, c := range reply {
+		_ = out.WriteCell(c)
 	}
 }
 
 // extend reports whether a circuit can be extended as an EXTEND2 message asks for. If
 // not, it returns the answer, or nil if there is none.
-func (r *loopbackRelay) extend(circID uint32, msg []byte) (reply cell.Cell, works bool) {
+func (r *loopbackRelay) extend(circID uint32, msg []byte) (reply []cell.Cell, works bool) {
 	if r.onExtend2 != nil {
 		r.onExtend2(msg)
 	}
@@ -382,7 +407,7 @@ func (r *loopbackRelay) extend(circID uint32, msg []byte) (reply cell.Cell, work
 	// NSPEC(1) | IPv4 specifier(8) | type and length(2) of the RSA identity
 	switch r.onExtend(circID, [20]byte(msg[11:31])) {
 	case extendRefused:
-		return cell.NewFixedCell(circID, cell.CmdDestroy), false
+		return []cell.Cell{cell.NewFixedCell(circID, cell.CmdDestroy)}, false
 	case extendIgnored:
 		return nil, false
 	}
@@ -416,7 +441,7 @@ func open(hops []relayHop, c cell.Cell) ([]byte, error) {
 
 // answer replies to a relay cell as the last hop, or returns nil if it needs no
 // reply. For EXTEND2 it also returns the new hop.
-func (r *loopbackRelay) answer(hops []relayHop, c cell.Cell) (cell.Cell, *relayHop, error) {
+func (r *loopbackRelay) answer(hops []relayHop, c cell.Cell) ([]cell.Cell, *relayHop, error) {
 	msg, err := open(hops, c)
 	if err != nil {
 		return nil, nil, err
@@ -432,7 +457,11 @@ func (r *loopbackRelay) answer(hops []relayHop, c cell.Cell) (cell.Cell, *relayH
 		if reply, works := r.extend(c.CircID(), data); !works {
 			return reply, nil, nil
 		}
-		reply, hop := r.ntorReply(data[len(data)-84:])
+		key := r.networkKey
+		if key == nil {
+			key = r.onionKey()
+		}
+		reply, hop := ntorReply(key, data[len(data)-84:])
 		replyCmd, replyData, newHop = circuit.RelayExtended2, reply, &hop
 	case circuit.RelayEstablishRendezvous:
 		replyCmd = circuit.RelayRendezvousEstablished
@@ -446,14 +475,10 @@ func (r *loopbackRelay) answer(hops []relayHop, c cell.Cell) (cell.Cell, *relayH
 		last.usedDir = true
 	case circuit.RelayData:
 		replyCmd, replyData = circuit.RelayData, data
-		if r.serveDir != nil {
-			last.request += string(data)
-			if !strings.HasSuffix(last.request, "\r\n\r\n") {
+		if r.serveDir != nil && last.usedDir {
+			if replyData = r.answerRequest(hops, data); replyData == nil {
 				return nil, nil, nil
 			}
-			body := r.serveDir(strings.Fields(last.request)[1])
-			last.request = ""
-			replyData = fmt.Appendf(nil, "HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
 		}
 	case circuit.RelayEnd:
 		return nil, nil, nil
@@ -461,18 +486,45 @@ func (r *loopbackRelay) answer(hops []relayHop, c cell.Cell) (cell.Cell, *relayH
 		return nil, nil, fmt.Errorf("unexpected relay command %d", msg[0])
 	}
 
-	reply := cell.NewFixedCell(c.CircID(), cell.CmdRelay)
-	p := reply.Payload()
-	p[0] = replyCmd
-	copy(p[3:5], msg[3:5]) // stream ID
-	binary.BigEndian.PutUint16(p[9:11], uint16(len(replyData)))
-	copy(p[11:], replyData)
-	_, _ = last.db.Write(p)
-	copy(p[5:9], last.db.Sum(nil))
-	for i := len(hops) - 1; i >= 0; i-- {
-		hops[i].kb.XORKeyStream(p, p)
+	return seal(hops, c.CircID(), replyCmd, msg[3:5], replyData), newHop, nil
+}
+
+// answerRequest answers a directory request, of which data is another part. It returns nil if
+// more is to come.
+func (r *loopbackRelay) answerRequest(hops []relayHop, data []byte) []byte {
+	last := &hops[len(hops)-1]
+	last.request += string(data)
+	if !strings.HasSuffix(last.request, "\r\n\r\n") {
+		return nil
 	}
-	return reply, newHop, nil
+	if r.onRequest != nil {
+		r.onRequest(len(hops), last.request)
+	}
+	body := r.serveDir(strings.Fields(last.request)[1])
+	last.request = ""
+	return fmt.Appendf(nil, "HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+}
+
+// seal returns relay cells from the last hop with the data, at least one.
+func seal(hops []relayHop, circID uint32, cmd uint8, streamID, data []byte) (cells []cell.Cell) {
+	last := &hops[len(hops)-1]
+	for first := true; first || len(data) > 0; first = false {
+		n := min(len(data), circuit.MaxRelayDataLen)
+		one := cell.NewFixedCell(circID, cell.CmdRelay)
+		p := one.Payload()
+		p[0] = cmd
+		copy(p[3:5], streamID)
+		binary.BigEndian.PutUint16(p[9:11], uint16(n))
+		copy(p[11:], data[:n])
+		data = data[n:]
+		_, _ = last.db.Write(p)
+		copy(p[5:9], last.db.Sum(nil))
+		for i := len(hops) - 1; i >= 0; i-- {
+			hops[i].kb.XORKeyStream(p, p)
+		}
+		cells = append(cells, one)
+	}
+	return cells
 }
 
 type relayHop struct {
@@ -484,16 +536,32 @@ type relayHop struct {
 	request string // the directory request as far as received
 }
 
-// ntorReply does the relay's side of the ntor handshake (tor-spec) with the
-// client's NODEID | KEYID | X. It returns HLEN | Y | AUTH and the hop's state.
-func (r *loopbackRelay) ntorReply(client []byte) ([]byte, relayHop) {
+// onionKey returns the private onion key of the relay.
+func (r *loopbackRelay) onionKey() []byte {
+	r.keyMu.Lock()
+	defer r.keyMu.Unlock()
+	return r.ntorPriv
+}
+
+// changeOnionKey gives the relay another onion key. It forgets the old one.
+func (r *loopbackRelay) changeOnionKey() {
+	r.keyMu.Lock()
+	defer r.keyMu.Unlock()
+	r.ntorPriv = make([]byte, 32)
+	_, _ = rand.Read(r.ntorPriv)
+	r.ntorPub, _ = curve25519.X25519(r.ntorPriv, curve25519.Basepoint)
+}
+
+// ntorReply does the relay's side of the ntor handshake (tor-spec) with its onion key and
+// the client's NODEID | KEYID | X. It returns HLEN | Y | AUTH and the hop's state.
+func ntorReply(onionKey, client []byte) ([]byte, relayHop) {
 	const protoID = "ntor-curve25519-sha256-1"
 	nodeID, keyID, clientPK := client[:20], client[20:52], client[52:84]
 	y := make([]byte, 32)
 	_, _ = rand.Read(y)
 	pk, _ := curve25519.X25519(y, curve25519.Basepoint)
 	xy, _ := curve25519.X25519(y, clientPK)
-	xb, _ := curve25519.X25519(r.ntorPriv, clientPK)
+	xb, _ := curve25519.X25519(onionKey, clientPK)
 
 	mac := func(tweak string, msg []byte) []byte {
 		h := hmac.New(sha256.New, []byte(protoID+tweak))
@@ -507,6 +575,11 @@ func (r *loopbackRelay) ntorReply(client []byte) ([]byte, relayHop) {
 		panic(err)
 	}
 
+	return slices.Concat([]byte{0, 64}, pk, auth), newRelayHop(keys)
+}
+
+// newRelayHop returns the state for the keys Df, Db, Kf and Kb.
+func newRelayHop(keys []byte) relayHop {
 	stream := func(key []byte) cipher.Stream {
 		block, err := aes.NewCipher(key)
 		if err != nil {
@@ -519,6 +592,18 @@ func (r *loopbackRelay) ntorReply(client []byte) ([]byte, relayHop) {
 		_, _ = h.Write(seed)
 		return h
 	}
-	hop := relayHop{kf: stream(keys[40:56]), kb: stream(keys[56:72]), df: digest(keys[:20]), db: digest(keys[20:40])}
-	return slices.Concat([]byte{0, 64}, pk, auth), hop
+	return relayHop{kf: stream(keys[40:56]), kb: stream(keys[56:72]), df: digest(keys[:20]), db: digest(keys[20:40])}
+}
+
+// fastReply does the relay's side of CREATE_FAST with the client's X. It writes the
+// payload of the CREATED_FAST cell and returns the hop's state.
+func fastReply(x, created []byte) relayHop {
+	_, _ = rand.Read(created[:20])
+	var keys []byte
+	for i := range byte(5) {
+		block := sha1.Sum(slices.Concat(x, created[:20], []byte{i}))
+		keys = append(keys, block[:]...)
+	}
+	copy(created[20:40], keys)
+	return newRelayHop(keys[20:])
 }

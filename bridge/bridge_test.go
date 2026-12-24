@@ -143,6 +143,7 @@ func FuzzParse(f *testing.F) {
 	f.Add("obfs4 192.0.2.1:9001 " + fingerprint + ` cert=x a=;\`)
 	f.Add("[2001:db8::1]:9001 " + fingerprint)
 	f.Add("Bridge 2001:db8::1")
+	f.Add("Bridge Bridge 8::")
 	f.Add("snowflake 192.0.2.3:80 url=https://example.com/ ice=stun:example.com:3478")
 	f.Fuzz(func(t *testing.T, line string) {
 		b, err := Parse(line)

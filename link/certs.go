@@ -93,8 +93,7 @@ func validateCerts(payload []byte, peerCertHash []byte, logger *slog.Logger) ([]
 	identityKey := cert4.SigningKey // The key that signed cert4 IS the identity key
 	signingKey := cert4.CertifiedKey
 
-	logger.Debug("cert4 valid", "identity_key", fmt.Sprintf("%x", identityKey[:8]),
-		"signing_key", fmt.Sprintf("%x", signingKey[:8]))
+	logger.Debug("cert4 valid")
 
 	// Validate CertType 5: signing key certifies TLS cert hash
 	// cert5 may not have extension 0x04, so provide signing key explicitly
