@@ -432,6 +432,78 @@ func TestPortWithFailingExitsDoesNotHoldUpTheWeb(t *testing.T) {
 	})
 }
 
+// openBuilder is an exitBuilder whose exits for other ports allow the web too.
+type openBuilder struct{ *exitBuilder }
+
+func (b openBuilder) BuildExit(port uint16) (*circuit.Circuit, io.Closer, func(uint16) bool, error) {
+	circ, link, _, err := b.exitBuilder.BuildExit(port)
+	return circ, link, func(p uint16) bool { return p == port || p == 80 || p == 443 }, err
+}
+
+// TestCircuitForPortIsNotForTheWeb is about a circuit that was built for a port and that the
+// call for it has not waited for. Nobody else must get it, or a web page could choose the exit
+// of others with a port that hardly any other exit allows.
+func TestCircuitForPortIsNotForTheWeb(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		builder := openBuilder{&exitBuilder{delays: map[uint16]time.Duration{0: 5 * time.Second, 22: time.Second}}}
+		p := NewPool(builder, PoolConfig{Size: 1})
+		defer p.Close()
+		if _, err := getWithin(p, time.Second/2, true, 22); err == nil {
+			t.Fatal("got a circuit before it was built")
+		}
+		for i, wait := range []time.Duration{5 * time.Second, 0, 0} {
+			start := time.Now()
+			entry, err := getWithin(p, 10*time.Second, true, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if entry.port != 0 {
+				t.Errorf("web circuit %d was built for port %d", i, entry.port)
+			}
+			if d := time.Since(start); d > wait {
+				t.Errorf("web circuit %d took %v: the other one counts as one for the web", i, d)
+			}
+			time.Sleep(10 * time.Second)
+		}
+		if entry, err := getWithin(p, time.Second/2, true, 22); err != nil || entry.port != 22 {
+			t.Errorf("the circuit for port 22 is not there for another call: %v", err)
+		}
+	})
+}
+
+// TestSessionWithSeveralPorts checks what circuits a session has that uses other ports next to
+// the web: one for the web, and one for the others if they fit on it. The one for the web is
+// not replaced by the other when it has expired.
+func TestSessionWithSeveralPorts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPool(openBuilder{&exitBuilder{}}, PoolConfig{Size: 1, MaxAge: 10 * time.Minute})
+		defer p.Close()
+		a := NewAssigner(p)
+		get := func(port uint16) *circuit.Circuit {
+			circ := assign(t, a, Request{Host: "a.com", Port: port, Isolation: "alice"})
+			t.Cleanup(openStream(t, circ))
+			return circ
+		}
+		ssh := get(22)
+		time.Sleep(5 * time.Minute)
+		web := get(443)
+		if web == ssh {
+			t.Error("the web is on the circuit for port 22")
+		}
+		if get(22) != ssh || get(443) != web || get(80) != web {
+			t.Error("the ports did not stay where they were")
+		}
+		time.Sleep(5 * time.Minute)
+		if ssh = get(22); ssh == web {
+			t.Error("port 22 is on a circuit that does not allow it")
+		}
+		time.Sleep(5 * time.Minute)
+		if again := get(443); again == web || again == ssh {
+			t.Error("the web did not get a new circuit of its own")
+		}
+	})
+}
+
 func TestRefusalConcernsOnePort(t *testing.T) {
 	for _, isolation := range []string{"", "alice"} {
 		builder := &exitBuilder{also: []uint16{22}}

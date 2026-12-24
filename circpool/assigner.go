@@ -107,6 +107,7 @@ type assignment struct {
 	*poolEntry
 	isolated bool
 	extra    bool // used on top of the pool's Size
+	detour   bool // see pick
 	onion    bool // used for .onion addresses, not clearnet hosts
 	firstUse time.Time
 	lastUse  time.Time            // see observe
@@ -484,15 +485,34 @@ func (a *Assigner) Release(origin string) {
 // pick returns the circuit the stream should use now. If there is none it returns
 // what the caller should fetch from the pool; without that, the caller should
 // wait for a change and pick again. Caller must hold a.mu.
+//
+// The circuits that are built for unusual ports for an isolated session, and those that it gets
+// from a budget, are detours: they are only for what its other circuits do not take. If one of
+// them took the place of those once they have expired, a web page could choose the exit for the
+// rest of the session, with a port that hardly any exit but its own allows, or by having one
+// added after the other.
 func (a *Assigner) pick(req Request) (u *assignment, want *fetch, err error) {
 	a.retireExpired()
 
 	k := req.key()
+	onlyDetours := k.isolation != "" && a.pool.poolPort(req.Port) == 0
+	var detour *assignment
 	for _, u := range a.mapping[k] {
-		if u.takes(req) {
+		onlyDetours = onlyDetours && u.detour
+		if !u.takes(req) {
+			continue
+		}
+		if !u.detour {
 			u.use()
 			return u, nil, nil
 		}
+		if detour == nil {
+			detour = u
+		}
+	}
+	if detour != nil && !onlyDetours {
+		detour.use()
+		return detour, nil, nil
 	}
 	if !a.pool.hasExit(req.Port) {
 		return nil, nil, ErrNoExit
@@ -501,7 +521,7 @@ func (a *Assigner) pick(req Request) (u *assignment, want *fetch, err error) {
 		return nil, nil, nil
 	}
 	if k.isolation != "" {
-		want, err = a.makeRoom(req, len(a.mapping[k]) >= freeCircuits)
+		want, err = a.makeRoom(req, len(a.mapping[k]) >= freeCircuits && !onlyDetours)
 	} else {
 		u, want, err = a.pickShared(req)
 	}
@@ -524,7 +544,7 @@ func (a *Assigner) pickShared(req Request) (u *assignment, want *fetch, err erro
 		// Do not build one for this port in the place of one for the web, but
 		// the exits of those that are ready may allow it too.
 		if entry := a.pool.takeReady(port); entry != nil {
-			return a.add(req, entry, false), nil, nil
+			return a.add(req, entry, fetch{}), nil, nil
 		}
 	}
 
@@ -617,7 +637,7 @@ func (a *Assigner) fetch(ctx context.Context, req Request, want fetch) (*circuit
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if err != nil && want.budget != nil {
+	if err != nil && (want.budget != nil || want.port != 0) {
 		go a.settle(req, want)
 	} else {
 		delete(a.waiting, req.key())
@@ -625,7 +645,7 @@ func (a *Assigner) fetch(ctx context.Context, req Request, want fetch) (*circuit
 	}
 
 	if err == nil {
-		return a.add(req, entry, want.extra).circ, nil
+		return a.add(req, entry, want).circ, nil
 	}
 
 	// Pool exhausted - fall back to least-loaded (reuse existing), unless the
@@ -643,10 +663,10 @@ func (a *Assigner) fetch(ctx context.Context, req Request, want fetch) (*circuit
 	return nil, fmt.Errorf("no circuits available: %w", err)
 }
 
-// settle ends a fetch that has a budget after its caller has given up. If a circuit is
-// still built for it, that counts, and is kept for a while in case the application
-// tries again. Without one, as when there is no network, the budget gets back what was
-// taken. The key is marked as waiting until then.
+// settle ends a fetch that has a budget or is for an unusual port after its caller has given
+// up. If a circuit is still built for it, that counts, and is kept for a while in case the
+// application tries again. Without one, as when there is no network, the budget gets back
+// what was taken. The key is marked as waiting until then.
 func (a *Assigner) settle(req Request, want fetch) {
 	entry := a.pool.takeUnclaimed(want.port)
 
@@ -655,18 +675,20 @@ func (a *Assigner) settle(req Request, want fetch) {
 	delete(a.waiting, req.key())
 	a.notify()
 	if entry != nil {
-		a.add(req, entry, true)
-	} else {
+		a.add(req, entry, want)
+	} else if want.budget != nil {
 		want.budget.giveBack()
 	}
 }
 
-// add takes a circuit from the pool into use for the stream. Caller must hold a.mu.
-func (a *Assigner) add(req Request, entry *poolEntry, extra bool) *assignment {
+// add takes a circuit from the pool into use for the stream that it was fetched for. Caller
+// must hold a.mu.
+func (a *Assigner) add(req Request, entry *poolEntry, want fetch) *assignment {
 	u := &assignment{
 		poolEntry: entry,
 		isolated:  req.Isolation != "",
-		extra:     extra,
+		extra:     want.extra,
+		detour:    req.Isolation != "" && (entry.port != 0 || want.budget != nil),
 		onion:     isOnion(req.Host),
 		firstUse:  time.Now(),
 		refused:   make(map[destination]bool),

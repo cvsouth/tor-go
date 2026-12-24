@@ -75,6 +75,7 @@ func (c *PoolConfig) defaults() {
 type poolEntry struct {
 	circ      *circuit.Circuit
 	closer    io.Closer
+	port      uint16                 // what it was built for, 0 being the web ports
 	allows    func(port uint16) bool // nil if the policy of the exit is not known
 	createdAt time.Time
 }
@@ -89,6 +90,13 @@ func (e *poolEntry) serves(port uint16) bool {
 		return e.allows(80) && e.allows(443)
 	}
 	return e.allows(port)
+}
+
+// isFor reports whether a call that wants a circuit for the port can get this one. One that
+// was built for another port is not for it: whoever asked for that has chosen the exit, if
+// few allow the port.
+func (e *poolEntry) isFor(port uint16) bool {
+	return (e.port == 0 || e.port == port) && e.serves(port)
 }
 
 // isHealthy returns true if the circuit takes streams and is not expired.
@@ -293,7 +301,7 @@ func (p *Pool) take(extra bool, port uint16) *poolEntry {
 			p.signalFiller() // to have it destroyed
 			continue
 		}
-		if !entry.serves(port) {
+		if !entry.isFor(port) {
 			continue
 		}
 		p.ready = slices.Delete(p.ready, i, i+1)
@@ -539,7 +547,7 @@ func (p *Pool) lacking(port uint16, d *demand) int {
 		}
 	}
 	for _, entry := range p.ready {
-		if entry.serves(port) {
+		if entry.isFor(port) {
 			need--
 		}
 	}
@@ -597,7 +605,7 @@ func (p *Pool) build(port uint16, d *demand) {
 }
 
 func (p *Pool) buildEntry(port uint16) (*poolEntry, error) {
-	entry := &poolEntry{}
+	entry := &poolEntry{port: port}
 	var err error
 	if exits, ok := p.builder.(ExitBuilder); ok {
 		entry.circ, entry.closer, entry.allows, err = exits.BuildExit(port)
