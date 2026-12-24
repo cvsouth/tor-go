@@ -96,11 +96,11 @@ Tor has no UDP, but its exit relays look up names. With `-dns-addr 127.0.0.1:905
 dig @127.0.0.1 -p 9053 www.torproject.org
 ```
 
-This is for applications that cannot send names to the proxy, and for the lookups of the whole computer. For those, use `-dns-addr 127.0.0.1:53`, which usually only root can, and make `127.0.0.1` the only DNS server that the computer uses. If there is another one, applications ask it about every name that Tor could not look up.
+This is for applications that cannot send names to the proxy, and for the lookups of the whole computer. For those, use `-dns-addr 127.0.0.1:53`, which usually only root can, and make `127.0.0.1` the only DNS server that the computer uses. A second one would learn many names, and not only when something fails: programs ask it about everything that Tor cannot look up, such as mail servers. On Alpine Linux and other systems with musl, they ask all servers about every name.
 
 - **Only the lookups go through Tor.** The connections that applications make afterwards do not, unless they use the proxy.
 - **Send names to the proxy where you can.** Then each is looked up where the connection goes out. The names that arrive as DNS questions usually all go to the same exit relay for about 10 minutes, which sees them together. They never share a circuit with connections.
-- **Exit relays only find addresses of names (A and AAAA) and names of addresses (PTR).** Other questions, such as those for mail servers, get the answer that they are not supported. A `.onion` name has no address, so the answer is that it does not exist.
+- **Exit relays only find addresses of names (A and AAAA) and names of addresses (PTR).** Other questions, such as those for mail servers, get the answer that they are not supported. A `.onion` name has no address, so the answer is that it does not exist. It is the same for names that only have a meaning in your own network, such as `printer.local`.
 
 ### Onion services with client authorization
 

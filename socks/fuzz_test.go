@@ -84,6 +84,8 @@ func FuzzDNS(f *testing.F) {
 	f.Add([]byte(dnsMessage(1, "\x0aname.onion\x00", typeA)), "")
 	f.Add([]byte(dnsMessage(1, encoded("name.onion\x00"), typeA)), "")
 	f.Add([]byte(dnsMessage(1, encoded("name.example\x00"), typeA)), "")
+	f.Add([]byte(dnsMessage(1, encoded(strings.Repeat("a", 56)+".onion.example"), typeA)), "")
+	f.Add([]byte(dnsMessage(1, encoded("a.0.8.e.f.ip6.arpa"), typePTR)), "")
 	f.Add([]byte(dnsMessage(1, encoded("1.2.0.192.in-addr.arpa"), typePTR)), "host.example.")
 	f.Add([]byte(dnsMessage(1, encoded(strings.Repeat("1.", 32)+"ip6.arpa"), typePTR)), "Name.Onion")
 
@@ -112,7 +114,7 @@ func checkLookup(t *testing.T, q question, l lookup) {
 		}
 		return
 	}
-	if !strings.EqualFold(l.name, q.name) || strings.HasSuffix(l.name, ".onion") || strings.ContainsAny(l.name, "\x00\\ ") ||
+	if !strings.EqualFold(l.name, q.name) || strings.HasSuffix(l.name, ".onion") || onionInside.MatchString(l.name) || strings.ContainsAny(l.name, "\x00\\ ") ||
 		q.kind != typeA && q.kind != typeAAAA {
 		t.Errorf("%+v: exit is asked for %q", q, l.name)
 	}

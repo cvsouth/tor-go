@@ -126,19 +126,18 @@ type Server struct {
 // ListenAndServe starts the SOCKS5 server.
 func (s *Server) ListenAndServe() error {
 	// Validate the address is a loopback address to prevent accidental exposure.
-	host, _, err := net.SplitHostPort(s.Addr)
+	host, port, err := net.SplitHostPort(s.Addr)
 	if err != nil {
 		return fmt.Errorf("parse listen address: %w", err)
 	}
-	ip := net.ParseIP(host)
-	if ip != nil && !ip.IsLoopback() {
-		return fmt.Errorf("SOCKS5 server must bind to loopback address, got %s", host)
+	if host == "localhost" {
+		host = "127.0.0.1" // The system could ask a DNS server for it
 	}
-	if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+	if ip := net.ParseIP(host); !ip.IsLoopback() {
 		return fmt.Errorf("SOCKS5 server must bind to loopback address, got %s", host)
 	}
 
-	ln, err := net.Listen("tcp", s.Addr)
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, port))
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
