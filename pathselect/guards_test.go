@@ -555,7 +555,7 @@ func TestGuardsFollowNewConsensus(t *testing.T) {
 			fail()
 			n.replaceConsensus(func() { change(n.relay(first)) })
 			got, err := n.guards.Select(n.consensus, &exit)
-			if err != nil || !reflect.DeepEqual(got, n.relay(first)) {
+			if err != nil || !reflect.DeepEqual(got.Relay, n.relay(first)) {
 				t.Errorf("new %s: client selected %+v, %v; want the guard as the new consensus lists it", name, got, err)
 			}
 			n.mustUse(first)
