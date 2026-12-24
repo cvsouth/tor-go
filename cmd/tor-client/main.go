@@ -47,7 +47,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
-	bridgeNames = hideBridges(bridges)
+	bridgeNames.Store(hideBridges(bridges))
 	if flag.NArg() > 0 { // Most likely a flag without its dash
 		fmt.Fprintf(os.Stderr, "unexpected argument: %s\n", flag.Arg(0))
 		flag.Usage()

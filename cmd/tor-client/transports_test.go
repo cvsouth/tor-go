@@ -372,8 +372,8 @@ func (l *logBuffer) String() string {
 func TestTransportsAreSecret(t *testing.T) {
 	n := newBridgeNet(t, 1)
 	lines := n.behindTransports("fake")
-	bridgeNames = hideBridges(lines)
-	t.Cleanup(func() { bridgeNames = strings.NewReplacer() })
+	bridgeNames.Store(hideBridges(lines))
+	t.Cleanup(func() { bridgeNames.Store(nil) })
 	normal, debug := captureLogs(t, func(logger *slog.Logger) {
 		c := &bridgeClient{circuitBuilder: newCircuitBuilder(logger), t: t, cache: &directory.Cache{Dir: t.TempDir()}}
 		c.guards.Dir, c.guards.Logger = t.TempDir(), logger
