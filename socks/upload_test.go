@@ -64,14 +64,18 @@ type halfConn struct{ net.Conn }
 
 func (halfConn) CloseWrite() error { return nil }
 
-// startPipeRelay is startRelay for use with synctest.
+// startPipeRelay is startRelay for use with synctest. early is what the application has sent
+// before there was a stream.
 func startPipeRelay(s *Server, stream io.ReadWriteCloser, req circpool.Request, early []byte) (app net.Conn, done chan struct{}) {
 	app, pipe := net.Pipe()
 	conn := halfConn{pipe}
 	done = make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = s.relay(conn, stream, req, early)
+		up := s.startReading(conn, req)
+		defer s.untrackUpload(up)
+		up.add(early, nil)
+		_ = s.relay(stream, up)
 		_ = conn.Close()
 	}()
 	return app, done
@@ -152,9 +156,8 @@ func TestBlockedLineKeepsNoSlot(t *testing.T) {
 		{"application closes", maxReadAhead, func(_ *Server, _ *slowStream, app net.Conn) { _ = app.Close() }, closedLimit},
 		{"destination closes", 10 * maxReadAhead, func(_ *Server, stream *slowStream, _ net.Conn) { _ = stream.Close() }, lingerTimeout},
 		{"slot is needed", 10 * maxReadAhead, func(s *Server, _ *slowStream, _ net.Conn) {
-			time.Sleep(stalledLimit)
-			s.endStalled()
-		}, stalledLimit},
+			needPlace(s)
+		}, stalledLimit + 2*time.Second}, // it first finds out whether the application is there
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			s, stream := &Server{Logger: slog.New(slog.DiscardHandler)}, newSlowStream(0)
@@ -193,7 +196,8 @@ func (c *resetConn) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func (*resetConn) Write([]byte) (int, error) { return 0, syscall.ECONNRESET }
+func (*resetConn) Write([]byte) (int, error)       { return 0, syscall.ECONNRESET }
+func (*resetConn) SetReadDeadline(time.Time) error { return nil }
 
 // TestResetShowsWhenResponseArrives checks that the server notices a reset by writing if it
 // cannot read.
@@ -205,7 +209,8 @@ func TestResetShowsWhenResponseArrives(t *testing.T) {
 			return 0, net.ErrClosed
 		}))
 		start := time.Now()
-		_ = new(Server).relay(&resetConn{unread: 10 * maxReadAhead}, stream, circpool.Request{}, nil)
+		s := new(Server)
+		_ = s.relay(stream, s.startReading(&resetConn{unread: 10 * maxReadAhead}, circpool.Request{}))
 		if d := time.Since(start); d != closedLimit {
 			t.Errorf("the connection ended after %v, want %v", d, closedLimit)
 		}
@@ -307,28 +312,33 @@ func TestSlowUploadsAreNotEnded(t *testing.T) {
 	})
 }
 
+// needPlace does what waitForSlot does until it ends a connection.
+func needPlace(s *Server) {
+	uploads := func() int { s.mu.Lock(); defer s.mu.Unlock(); return len(s.uploads) }
+	for before := uploads(); uploads() == before; {
+		time.Sleep(s.makeRoom())
+	}
+}
+
 // TestStalledUploadIsEndedOnce checks that a stream which cannot be closed at once does not
 // keep the next stalled upload from being ended.
 func TestStalledUploadIsEndedOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &Server{Logger: slog.New(slog.DiscardHandler)}
 		closing := make(chan struct{})
-		var ended atomic.Int32
+		var ended []chan struct{}
 		for range 2 {
-			app, _ := startPipeRelay(s, hangingStream{newSlowStream(0), closing}, circpool.Request{}, nil)
-			go func() {
-				_, _ = app.Write(make([]byte, 10*maxReadAhead))
-				ended.Add(1)
-			}()
+			app, done := startPipeRelay(s, hangingStream{newSlowStream(0), closing}, circpool.Request{}, nil)
+			ended = append(ended, done)
+			go func() { _, _ = app.Write(make([]byte, 10*maxReadAhead)) }()
 			time.Sleep(time.Second) // so that the first is the one that has waited longest
 		}
-		time.Sleep(stalledLimit)
-		s.endStalled()
-		s.endStalled()
+		needPlace(s)
+		needPlace(s)
 		close(closing)
-		synctest.Wait()
-		if n := ended.Load(); n != 2 {
-			t.Errorf("%d uploads were ended, want 2", n)
+		if !isDone(ended[0]) || !isDone(ended[1]) {
+			t.Error("not both uploads were ended")
+			time.Sleep(time.Hour)
 		}
 	})
 }
