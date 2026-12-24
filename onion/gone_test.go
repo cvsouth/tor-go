@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -118,6 +119,105 @@ func TestClientCallerBackLate(t *testing.T) {
 	})
 }
 
+// tries returns at which try an application connects that gives up after the given time and
+// tries again 10 seconds later. It returns 0 if that never works.
+func (c *clientTest) tries(patience time.Duration) int {
+	c.Helper()
+	for try := 1; try <= 10; try++ {
+		ctx, cancel := context.WithTimeout(context.Background(), patience)
+		conn, err := c.ConnectContext(ctx, c.svc.addr, 80, "")
+		cancel()
+		if err == nil {
+			c.checkWorks(conn, "hello")
+			_ = conn.Close()
+			return try
+		}
+		time.Sleep(10 * time.Second)
+	}
+	return 0
+}
+
+// TestClientOldIntroductionPoints checks that an application with little patience does not
+// begin with the same descriptor each time if the service has left its introduction points.
+func TestClientOldIntroductionPoints(t *testing.T) {
+	const silent = time.Minute
+	for _, tt := range []struct {
+		name     string
+		visited  bool          // The descriptor is from an earlier visit, not from an attempt given up
+		fails    time.Duration // How long a circuit to an old introduction point takes to fail
+		accepts  bool          // It works, but the service does not get the introduction
+		patience time.Duration
+		intros   int // How many introductions there are in all
+	}{
+		{"before the first one fails", true, silent, false, 6 * time.Second, 2},
+		{"after one", true, silent, false, 20 * time.Second, 2},
+		{"after two", true, silent, false, 30 * time.Second, 2},
+		{"just before the last one fails", true, silent, false, 40 * time.Second, 2},
+		{"while the descriptor is fetched again", true, 0, false, 12 * time.Second, 2},
+		{"after one accepts", true, 0, true, 20 * time.Second, 3},
+		{"fetched just now, before the first one fails", false, silent, false, 6 * time.Second, 1},
+		{"fetched just now, after one", false, silent, false, 20 * time.Second, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testClient(t, 3, func(c *clientTest) {
+				c.builder = &slowNet{simNet: c.network}
+				if tt.visited {
+					_ = c.connect("").Close()
+					c.network.destroyCircuits()
+					synctest.Wait()
+				}
+				old := c.svc.intros
+				c.network.build = func(addr string) error {
+					if tt.accepts || !slices.ContainsFunc(old, func(in simIntro) bool { return in.ip == addr }) {
+						return nil
+					}
+					time.Sleep(tt.fails)
+					return errors.New("the introduction point is gone")
+				}
+				c.network.introduce = func(n int) simDelivery {
+					if tt.accepts && n == 2 { // The first was the earlier visit
+						return simLost
+					}
+					return simDelivered
+				}
+				if !tt.visited {
+					c.leave("", tt.patience)
+					time.Sleep(10 * time.Second)
+					synctest.Wait()
+				}
+
+				c.svc.intros = []simIntro{newSimIntro(t, "10.3.0.1")}
+				c.svc.revision++
+				descriptor := c.svc.descriptor(t)
+				c.network.hsdir = func(int) string { return descriptor }
+				c.svc.intros = append(c.svc.intros, old...)
+				if n := c.tries(tt.patience); n != 2 {
+					t.Errorf("connected at try %d, want 2", n)
+				}
+				c.checkNetwork(tt.intros, 2)
+			})
+		})
+	}
+}
+
+// TestClientImpatientCaller checks that an application that always gives up too early still
+// gets to a slow service, and does not cost the client the descriptor.
+func TestClientImpatientCaller(t *testing.T) {
+	testClient(t, 3, func(c *clientTest) {
+		c.builder = &slowNet{simNet: c.network}
+		// Enough for the descriptor or, if that is known, for the service, but not for both.
+		const patience = threeHops + lastHop + lastHop/2 - attemptGrace
+		for _, want := range []int{3, 2, 2, 2} {
+			if n := c.tries(patience); n != want {
+				t.Errorf("connected at try %d, want %d", n, want)
+			}
+			c.network.destroyCircuits()
+			synctest.Wait()
+		}
+		c.checkNetwork(4, 1)
+	})
+}
+
 // TestClientCallerGoneFromStream checks that a caller who leaves while the service opens
 // its stream does not take the circuit from others, and that the context has no influence
 // on a stream that is open.
@@ -141,6 +241,66 @@ func TestClientCallerGoneFromStream(t *testing.T) {
 		_ = c.connect("").Close()
 		c.checkNetwork(1, 1)
 	})
+}
+
+// TestClientCallersGoneFromSilentCircuit checks that a circuit on which the service does not
+// answer is also given no more streams if no caller waits long enough to be sure of that.
+func TestClientCallersGoneFromSilentCircuit(t *testing.T) {
+	for _, tt := range []struct {
+		patience time.Duration
+		try      int
+	}{
+		{5 * time.Second, 4},
+		{beginTimeout - time.Second, 3},
+	} {
+		t.Run(tt.patience.String(), func(t *testing.T) {
+			testClient(t, 3, func(c *clientTest) {
+				c.builder = &slowNet{simNet: c.network}
+				c.network.begin = func(n int) uint8 {
+					c.network.mu.Lock()
+					defer c.network.mu.Unlock()
+					if n > 1 && len(c.network.intros) == 1 {
+						return 0 // Nothing comes back on the first circuit any more
+					}
+					return circuit.RelayConnected
+				}
+				_ = c.connect("").Close()
+				if n := c.tries(tt.patience); n != tt.try {
+					t.Errorf("connected at try %d, want %d", n, tt.try)
+				}
+				c.checkNetwork(2, 1)
+			})
+		})
+	}
+}
+
+// TestClientKeepsAnsweringCircuit checks that callers who leave before the service answers
+// do not take the circuit from others if the service has answered in between.
+func TestClientKeepsAnsweringCircuit(t *testing.T) {
+	for name, answer := range map[string]uint8{"connected": circuit.RelayConnected, "refused": circuit.RelayEnd} {
+		t.Run(name, func(t *testing.T) {
+			testClient(t, 3, func(c *clientTest) {
+				c.network.begin = func(n int) uint8 {
+					switch n {
+					case 1, 3:
+						return 0 // No answer
+					case 2:
+						return answer
+					}
+					return circuit.RelayConnected
+				}
+				c.leave("", time.Second)
+				time.Sleep(beginTimeout / 2)
+				if conn, err := c.Connect(c.svc.addr, 80, ""); err == nil {
+					_ = conn.Close()
+				}
+				time.Sleep(beginTimeout / 2)
+				c.leave("", time.Second)
+				_ = c.connect("").Close()
+				c.checkNetwork(1, 1)
+			})
+		})
+	}
 }
 
 // TestClientManyCallersGone checks that only so many attempts go on that nobody waits for,
