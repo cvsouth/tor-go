@@ -116,7 +116,7 @@ func (id *relayID) UnmarshalText(text []byte) error {
 // pass nil and then select a last hop that suits the guard: otherwise it uses another
 // guard whenever the last hop is near the first one. Report the outcome of connecting to the guard with Failed
 // or Succeeded. The error is ErrNoGuard if there is no guard to try at this time.
-func (s *Guards) Select(consensus *directory.Consensus, lastHop *directory.Relay) (*directory.Relay, error) {
+func (s *Guards) Select(consensus *directory.Consensus, lastHop *directory.Relay) (*FirstHop, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
@@ -154,7 +154,7 @@ func (s *Guards) Select(consensus *directory.Consensus, lastHop *directory.Relay
 		return nil, ErrNoGuard
 	}
 	relay := *selected.relay
-	return &relay, nil
+	return firstHop(&relay), nil
 }
 
 // candidates returns the guards that suit a circuit to lastHop and that the client

@@ -6,8 +6,8 @@ import (
 	"time"
 
 	"github.com/cvsouth/tor-go/circuit"
-	"github.com/cvsouth/tor-go/directory"
 	"github.com/cvsouth/tor-go/link"
+	"github.com/cvsouth/tor-go/pathselect"
 )
 
 // reusedLinkTimeout limits the wait for the guard to create a circuit on a link
@@ -38,10 +38,10 @@ func (h *firstHop) Close() error {
 
 // createFirstHop creates a circuit to the guard, on the link that the client has to
 // it or else on a new one. It makes sure that the relay is the guard.
-func (cb *circuitBuilder) createFirstHop(guard *directory.Relay) (*firstHop, error) {
+func (cb *circuitBuilder) createFirstHop(guard *pathselect.FirstHop) (*firstHop, error) {
 	began := time.Now()
 	share, err := cb.links.Get(link.Relay{
-		Addr:      fmt.Sprintf("%s:%d", guard.Address, guard.ORPort),
+		Addr:      guard.Addr.String(),
 		Identity:  guard.Identity,
 		Ed25519ID: guard.Ed25519ID,
 	}, cb.logger)
@@ -54,7 +54,7 @@ func (cb *circuitBuilder) createFirstHop(guard *directory.Relay) (*firstHop, err
 	if share.Reused {
 		timeout = reusedLinkTimeout
 	}
-	c, err := circuit.CreateWithin(timeout, share.Link, relayInfoFromConsensus(guard), cb.logger)
+	c, err := circuit.CreateWithin(timeout, share.Link, relayInfoFromConsensus(guard.Relay), cb.logger)
 	if err != nil {
 		if share.CreateFailed() {
 			cb.guards.Failed(guard.Identity, began)
