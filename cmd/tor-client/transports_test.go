@@ -429,8 +429,9 @@ func TestTransportsAreSecret(t *testing.T) {
 }
 
 func TestArgSecrets(t *testing.T) {
-	line := parseLines(t, []string{"x 192.0.2.71:1 cert=AbCdEfGh iat-mode=0 url=https://a.example.org:8443/path?x=y ver=0.0.1 addr=203.0.113.9:443 front=name.example.net"})[0]
-	want := []string{"AbCdEfGh", "https://a.example.org:8443/path?x=y", "a.example.org:8443", "a.example.org", "203.0.113.9:443", "203.0.113.9", "name.example.net"}
+	line := parseLines(t, []string{"x 192.0.2.71:1 cert=AbCdEfGh iat-mode=0 url=https://a.example.org:8443/path?x=y ver=0.0.1 addr=203.0.113.9:443 front=name.example.net servername=b.example.org,c.example.org"})[0]
+	want := []string{"AbCdEfGh", "https://a.example.org:8443/path?x=y", "a.example.org:8443", "a.example.org", "203.0.113.9:443", "203.0.113.9", "name.example.net",
+		"b.example.org,c.example.org", "b.example.org", "c.example.org"}
 	if got := argSecrets(line); !slices.Equal(got, want) {
 		t.Errorf("got %q, want %q", got, want)
 	}
