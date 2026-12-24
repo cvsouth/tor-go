@@ -499,6 +499,134 @@ func TestNamesThatDoNotExistDoNotReplaceCircuitsForEver(t *testing.T) {
 	}
 }
 
+// TestExitThatDoesNotAnswerIsGivenUp checks what it takes for that: a host can be dead
+// itself, and a caller may only have waited for a moment.
+func TestExitThatDoesNotAnswerIsGivenUp(t *testing.T) {
+	const long, short = maxSilence, maxSilence / 2
+	for _, tt := range []struct {
+		name    string
+		hosts   int
+		waited  time.Duration
+		answers string // when the exit answers for another host: "", "before", "since" or "after"
+		givenUp bool
+	}{
+		{"several hosts", maxUnanswered, long, "", true},
+		{"several hosts, and another one before", maxUnanswered, long, "before", true},
+		{"several hosts, but another one since", maxUnanswered, long, "since", false},
+		{"several hosts, but another one after most", maxUnanswered, long, "after", false},
+		{"several hosts, for a moment", maxUnanswered, short, "", false},
+		{"few hosts", maxUnanswered - 1, long, "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := testAssigner(t, &mockBuilder{}, PoolConfig{Size: 1})
+				defer a.pool.Close()
+				other := Request{Host: "other.com", Isolation: "alice"}
+				circ := assign(t, a, other)
+				answer := func(when string) {
+					if when == tt.answers {
+						a.Answered(other, circ, true)
+					}
+				}
+				answer("before")
+				time.Sleep(time.Second)
+				begun := time.Now()
+				time.Sleep(time.Second)
+				answer("since")
+				time.Sleep(tt.waited - time.Second)
+				for i := range tt.hosts {
+					if i == tt.hosts-1 {
+						answer("after")
+					}
+					a.Unanswered(Request{Host: fmt.Sprint(i, ".com"), Isolation: "alice"}, circ, begun)
+				}
+				if givenUp := assign(t, a, other) != circ; givenUp != tt.givenUp {
+					t.Errorf("given up: %v, want %v", givenUp, tt.givenUp)
+				}
+			})
+		})
+	}
+}
+
+// TestAnswerElsewhereBlamesSilentExit checks when it is the fault of an exit that it did
+// not answer for a host: if another one could open the stream.
+func TestAnswerElsewhereBlamesSilentExit(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		waited  time.Duration
+		opened  bool // by the other exit, or else that could not either
+		others  bool // whether the first exit answers for another host
+		givenUp bool
+	}{
+		{"opened", maxSilence, true, false, true},
+		{"opened after a moment", maxSilence / 2, true, false, false},
+		{"not opened", maxSilence, false, false, false},
+		{"first one answers for others", maxSilence, true, true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := testAssigner(t, &mockBuilder{}, PoolConfig{Size: 1})
+				defer a.pool.Close()
+				req, other := Request{Host: "a.com", Isolation: "alice"}, Request{Host: "b.com", Isolation: "alice"}
+				first := assign(t, a, req)
+				begun := time.Now()
+				time.Sleep(tt.waited)
+				if tt.others {
+					a.Answered(other, first, true)
+				}
+				a.Unanswered(req, first, begun)
+				req.Avoid = []*circuit.Circuit{first}
+				a.Answered(req, assign(t, a, req), tt.opened)
+				if givenUp := assign(t, a, other) != first; givenUp != tt.givenUp {
+					t.Errorf("given up: %v, want %v", givenUp, tt.givenUp)
+				}
+			})
+		})
+	}
+}
+
+// TestCanceledStreamsDoNotMoveHost checks that a host stays on its circuit if its streams
+// are sometimes cancelled before the exit answers, but others are opened.
+func TestCanceledStreamsDoNotMoveHost(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := testAssigner(t, &mockBuilder{}, PoolConfig{Size: 1})
+		defer a.pool.Close()
+		req := Request{Host: "a.com"}
+		circ := assign(t, a, req)
+		for range 3 {
+			a.Unanswered(req, circ, time.Now())
+			time.Sleep(maxSilence)
+			a.Answered(req, circ, true)
+		}
+		if assign(t, a, req) != circ {
+			t.Error("the host was given another circuit")
+		}
+	})
+}
+
+// TestDeadHostsDoNotReplaceCircuitsForEver checks that there is an end to it if all hosts
+// are dead, and that a single one always gets a circuit without costing many.
+func TestDeadHostsDoNotReplaceCircuitsForEver(t *testing.T) {
+	for _, tt := range []struct {
+		hosts, limit int
+	}{
+		{1, maxMoves + 1}, // One is ready
+		{1000, 1 + addBurst + 1},
+	} {
+		for _, isolation := range []string{"", "alice"} {
+			builder := &mockBuilder{}
+			a := testAssigner(t, builder, PoolConfig{Size: 1})
+			for i := range 1000 {
+				req := Request{Host: fmt.Sprint(i%tt.hosts, ".com"), Isolation: isolation}
+				a.Unanswered(req, assign(t, a, req), time.Now().Add(-maxSilence))
+			}
+			if n := builder.builtCount(); n > tt.limit {
+				t.Errorf("%d dead hosts, isolation %q: built %d circuits, want at most %d", tt.hosts, isolation, n, tt.limit)
+			}
+		}
+	}
+}
+
 func TestEverySessionCanTryAgain(t *testing.T) {
 	a := testAssigner(t, &mockBuilder{}, PoolConfig{Size: 1})
 	// More sessions than addBurst allows to have further circuits, each with a host
