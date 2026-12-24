@@ -75,6 +75,15 @@ func (w *routeWatch) look() (online, overIPv6 bool) {
 	return now.ipv4 || now.ipv6 && w.onlyIPv6, w.onlyIPv6
 }
 
+// withAdvice adds to an error that the client does not use IPv6, if it could not connect and
+// that may be why. A container can have a route for IPv4 although its host has only IPv6.
+func (w *routeWatch) withAdvice(err error) error {
+	if now := w.routes(); !errors.Is(err, errNotConnected) || !now.ipv4 || !now.ipv6 {
+		return err
+	}
+	return fmt.Errorf("%w. This computer also has IPv6, but the client does not use it while there is a route for IPv4", err)
+}
+
 // versionChanged returns a function that reports whether the client now connects over another
 // version of IP than when versionChanged was called, according to look. If so, what has failed
 // in between may work now.

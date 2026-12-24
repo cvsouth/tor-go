@@ -299,9 +299,13 @@ func (bs bridges) haveRoute(toInternet func() network) bool {
 	return false
 }
 
-// withAdvice adds to an error what the user can do if the reason is that no bridge works.
+// withAdvice adds to an error what the user can do if the reason is that no bridge works, or
+// that IPv4 does not work and the client does not use IPv6.
 func (cb *circuitBuilder) withAdvice(err error) error {
-	if err == nil || cb.bridges == nil || !cb.guards.BridgesFail() {
+	if cb.bridges == nil {
+		return cb.network.withAdvice(err)
+	}
+	if err == nil || !cb.guards.BridgesFail() {
 		return err
 	}
 	if cb.guards.DeadEnds() {

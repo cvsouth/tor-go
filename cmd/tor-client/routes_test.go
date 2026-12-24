@@ -1,10 +1,12 @@
 package main
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"os"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -406,5 +408,34 @@ func TestNetworkThatKeepsChanging(t *testing.T) {
 		w = &routeWatch{find: w.find}
 		inRefreshTestWithNetwork(t, w.look, fetching(attempt), func(*testing.T, *circuitBuilder) { time.Sleep(lasts) })
 		check("refresh", 1, 5*time.Minute) // It begins with shorter waits, on any network
+	}
+}
+
+// TestAdviceAboutIPv6 checks that the user learns why the client does not use IPv6 if it cannot
+// connect over IPv4, and only then.
+func TestAdviceAboutIPv6(t *testing.T) {
+	const advice = "does not use it while there is a route for IPv4"
+	notConnected, other := notSupplied([]error{errNotConnected}), notSupplied([]error{errNothingNewer})
+	for _, tc := range []struct {
+		network network
+		err     error
+		want    bool
+	}{
+		{bothIPs, notConnected, true},
+		{bothIPs, other, false},
+		{bothIPs, nil, false},
+		{onlyIPv4, notConnected, false},
+		{onlyIPv6, notConnected, false},
+		{network{}, notConnected, false},
+	} {
+		cb := newCircuitBuilder(testLogger())
+		cb.network.find = tc.network.routes
+		err := cb.withAdvice(tc.err)
+		if text := notReady(err, false, time.Minute, time.Minute); strings.Contains(text, advice) != tc.want {
+			t.Errorf("on a network with %+v, after %v, the client says %q", tc.network, tc.err, text)
+		}
+		if !errors.Is(err, tc.err) {
+			t.Errorf("%v became %v", tc.err, err)
+		}
 	}
 }
