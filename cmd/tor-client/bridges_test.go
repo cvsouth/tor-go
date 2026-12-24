@@ -37,6 +37,7 @@ import (
 	"github.com/cvsouth/tor-go/directory"
 	"github.com/cvsouth/tor-go/internal/outgoing"
 	"github.com/cvsouth/tor-go/pathselect"
+	"github.com/cvsouth/tor-go/pt"
 	"golang.org/x/crypto/curve25519"
 )
 
@@ -46,6 +47,8 @@ type bridgeNet struct {
 	t       *testing.T
 	bridges []*loopbackRelay
 	key     []byte // the private onion key of all relays
+
+	withTransport []string // the bridge lines if these have a transport, see behindTransports
 
 	relays     string            // the part of the consensus that lists them
 	microdescs map[string]string // by digest
@@ -98,7 +101,7 @@ func newBridgeNet(t *testing.T, bridges int) *bridgeNet {
 				return
 			}
 			n.requests[b] = append(n.requests[b], strings.Fields(request)[1])
-			if !strings.Contains(request, "\r\nHost: "+b.line().Addr.String()+"\r\n") {
+			if host := strings.TrimSuffix(b.line().Addr.String(), ":80"); !strings.Contains(request, "\r\nHost: "+host+"\r\n") {
 				t.Errorf("the client does not call the bridge what its line does, %s: %q", b.line().Addr, request)
 			}
 		}
@@ -225,12 +228,19 @@ type bridgeClient struct {
 // any part of it even tries to connect to something else.
 func (n *bridgeNet) client(dir string, lines ...bridge.Line) *bridgeClient {
 	n.t.Helper()
+	return n.clientWith(dir, nil, lines...)
+}
+
+// clientWith is client with programs for pluggable transports.
+func (n *bridgeNet) clientWith(dir string, programs transports, lines ...bridge.Line) *bridgeClient {
+	n.t.Helper()
 	c := &bridgeClient{circuitBuilder: newCircuitBuilder(testLogger()), t: n.t, cache: &directory.Cache{Dir: n.t.TempDir()}}
 	c.guards.Dir, c.guards.Logger = dir, c.logger
 	n.t.Cleanup(outgoing.Replace(nil))
-	if err := c.useBridges(lines, false); err != nil {
+	if err := c.useBridges(lines, programs, false); err != nil {
 		n.t.Fatal(err)
 	}
+	c.closePrograms()
 	outgoing.Replace(func(d *net.Dialer, addr string) (net.Conn, error) {
 		c.mu.Lock()
 		c.dialed = append(c.dialed, addr)
@@ -843,7 +853,7 @@ func TestBridgesAreSecret(t *testing.T) {
 func TestHideBridges(t *testing.T) {
 	const fingerprint = "4352E58420E68F5E40BADE7FADDFCC63A84E4D2B"
 	var lines []bridge.Line
-	for _, text := range []string{"192.0.2.77:44", "192.0.2.77:4435", "[2001:db8::77]:443 " + fingerprint, "127.0.0.1:9001"} {
+	for _, text := range []string{"192.0.2.77:44", "192.0.2.77:4435", "[2001:db8::77]:443 " + fingerprint, "127.0.0.1:9001", "192.0.2.77:44"} {
 		line, err := bridge.Parse(text)
 		if err != nil {
 			t.Fatal(err)
@@ -852,7 +862,7 @@ func TestHideBridges(t *testing.T) {
 	}
 	const text = "a:192.0.2.77:44, b:192.0.2.77:4435, c:192.0.2.77: [2001:db8::77]:443, 2001:db8::77 127.0.0.1:9001 127.0.0.1:9050 "
 	got := hideBridges(lines).Replace(text + fingerprint + " " + strings.ToLower(fingerprint))
-	const want = "a:[bridge 1], b:[bridge 2], c:[bridge 1]: [bridge 3], [bridge 3] [bridge 4] 127.0.0.1:9050 [bridge 3] [bridge 3]"
+	const want = "a:[bridge 5], b:[bridge 2], c:[bridge 5]: [bridge 3], [bridge 3] [bridge 4] 127.0.0.1:9050 [bridge 3] [bridge 3]"
 	if got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
@@ -935,41 +945,44 @@ func TestBridgeFlags(t *testing.T) {
 
 // TestUseBridges checks which lines the client uses, and what it says about the others.
 func TestUseBridges(t *testing.T) {
+	const says, a, b = " have the same address", "192.0.2.77:1", "192.0.2.77:2"
 	for _, tc := range []struct {
-		lines []string
-		want  []string // by which name the client uses which address
-		says  string
+		programs transports
+		lines    []string
+		want     []string // by which name the client uses which address
+		says     string
 	}{
-		{nil, nil, ""},
-		{[]string{"192.0.2.77:1", "192.0.2.77:2"}, []string{"bridge 1 192.0.2.77:1", "bridge 2 192.0.2.77:2"}, ""},
-		{[]string{"obfs4 192.0.2.77:1 cert=a", "192.0.2.77:2"}, []string{"bridge 2 192.0.2.77:2"}, "bridge 1 needs the pluggable transport obfs4"},
-		{[]string{"obfs4 192.0.2.77:1 cert=a", "snowflake 192.0.2.77:2"}, nil, "bridge 2 needs the pluggable transport snowflake"},
-		{[]string{"192.0.2.77:1", "192.0.2.77:1"}, []string{"bridge 2 192.0.2.77:1"}, ""},
-		{[]string{"192.0.2.77:1", "192.0.2.77:1 4352E58420E68F5E40BADE7FADDFCC63A84E4D2B"}, []string{"bridge 2 192.0.2.77:1"}, "bridge 1 and bridge 2 have the same address"},
+		{nil, nil, nil, ""},
+		{nil, []string{a, b}, []string{"bridge 1 " + a, "bridge 2 " + b}, ""},
+		{nil, []string{"obfs4 " + a + " cert=a", b}, []string{"bridge 2 " + b}, "bridge 1 is not used: it needs the pluggable transport obfs4"},
+		{nil, []string{"obfs4 " + a + " cert=a", "snowflake " + b}, nil, "bridge 2 is not used: it needs the pluggable transport snowflake"},
+		{nil, []string{a, a}, []string{"bridge 2 " + a}, ""},
+		{nil, []string{a, a + " 4352E58420E68F5E40BADE7FADDFCC63A84E4D2B"}, []string{"bridge 2 " + a}, "bridge 1 and bridge 2" + says},
+		{transports{"x": "/x"}, []string{"x " + a, b}, []string{"bridge 1 " + a, "bridge 2 " + b}, ""},
+		{transports{"x": "/x"}, []string{"y " + a, b}, []string{"bridge 2 " + b}, "bridge 1 is not used"},
+		{transports{"x": "/x"}, []string{"x " + a, a}, []string{"bridge 2 " + a}, "bridge 1 and bridge 2" + says},
+		{transports{"x": "/x"}, nil, nil, ""},
 	} {
-		var lines []bridge.Line
-		for _, text := range tc.lines {
-			line, err := bridge.Parse(text)
-			if err != nil {
-				t.Fatal(err)
-			}
-			lines = append(lines, line)
-		}
-		var log bytes.Buffer
+		var log logBuffer
 		cb := newCircuitBuilder(slog.New(slog.NewTextHandler(&log, nil)))
+		cb.guards.Dir = t.TempDir()
 		restore := outgoing.Replace(nil)
-		err := cb.useBridges(lines, false)
+		err := cb.useBridges(parseLines(t, tc.lines), tc.programs, false)
 		restore()
+		said := log.String() // before the programs are started, which do not exist
 		var got []string
 		for addr, b := range cb.bridges {
 			got = append(got, b.name+" "+addr.String())
+			if b.program != nil {
+				b.program.Close()
+			}
 		}
 		slices.Sort(got)
-		if wantErr := len(tc.lines) > 0 && len(tc.want) == 0; !slices.Equal(got, tc.want) || (err != nil) != wantErr {
-			t.Errorf("%q: the client uses %q (%v), want %q", tc.lines, got, err, tc.want)
+		if wantErr := len(tc.lines)+len(tc.programs) > 0 && len(tc.want) == 0; !slices.Equal(got, tc.want) || (err != nil) != wantErr {
+			t.Errorf("%v, %q: the client uses %q (%v), want %q", tc.programs, tc.lines, got, err, tc.want)
 		}
-		if tc.says == "" && log.Len() > 0 || !strings.Contains(log.String(), tc.says) {
-			t.Errorf("%q: the client says %q, want %q", tc.lines, log.String(), tc.says)
+		if tc.says == "" && strings.Contains(said, "bridge") || !strings.Contains(said, tc.says) {
+			t.Errorf("%q: the client says %q, want %q", tc.lines, said, tc.says)
 		}
 	}
 }
@@ -978,17 +991,17 @@ func TestUseBridges(t *testing.T) {
 // only if the user says so.
 func TestForgottenBridges(t *testing.T) {
 	dir := t.TempDir()
-	use := func(lines []bridge.Line, noBridges bool) error {
+	use := func(lines []bridge.Line, programs transports, noBridges bool) error {
 		cb := newCircuitBuilder(testLogger())
 		cb.guards.Dir = dir
 		defer outgoing.Replace(nil)()
-		err := cb.useBridges(lines, noBridges)
+		err := cb.useBridges(lines, programs, noBridges)
 		if len(lines) > 0 && err == nil {
 			_, err = cb.guards.Select(&directory.Consensus{}, nil) // The client has not even connected then
 		}
 		return err
 	}
-	lines := []bridge.Line{{Addr: netip.MustParseAddrPort("192.0.2.77:443")}}
+	lines, programs := []bridge.Line{{Addr: netip.MustParseAddrPort("192.0.2.77:443")}}, transports{"x": "/x"}
 	guards := filepath.Join(dir, "guards.json")
 	if err := os.WriteFile(guards, []byte("guards"), 0600); err != nil {
 		t.Fatal(err)
@@ -997,20 +1010,24 @@ func TestForgottenBridges(t *testing.T) {
 	for _, tc := range []struct {
 		step      string
 		lines     []bridge.Line
+		programs  transports
 		noBridges bool
 		says      string
 	}{
-		{"never used any", nil, false, ""},
-		{"not needed", nil, true, ""},
-		{"first use", lines, false, ""},
-		{"forgotten", nil, false, "-no-bridges"},
-		{"still forgotten", nil, false, "-no-bridges"},
-		{"both", lines, true, "together"},
-		{"again", lines, false, ""},
-		{"no longer needed", nil, true, ""},
-		{"later", nil, false, ""},
+		{"never used any", nil, nil, false, ""},
+		{"only a transport", nil, programs, false, "of no use without bridges"},
+		{"not needed", nil, nil, true, ""},
+		{"first use", lines, nil, false, ""},
+		{"forgotten", nil, nil, false, "-no-bridges"},
+		{"still forgotten", nil, nil, false, "-no-bridges"},
+		{"both", lines, nil, true, "together"},
+		{"both, with a transport", nil, programs, true, "together"},
+		{"still not without", nil, nil, false, "-no-bridges"},
+		{"again", lines, nil, false, ""},
+		{"no longer needed", nil, nil, true, ""},
+		{"later", nil, nil, false, ""},
 	} {
-		err := use(tc.lines, tc.noBridges)
+		err := use(tc.lines, tc.programs, tc.noBridges)
 		if (err != nil) != (tc.says != "") || err != nil && !strings.Contains(err.Error(), tc.says) {
 			t.Errorf("%s: got error %v, want %q", tc.step, err, tc.says)
 		}
@@ -1024,13 +1041,17 @@ func TestForgottenBridges(t *testing.T) {
 // is a route to one of its bridges, wherever those are, and that it does if there is none.
 func TestBridgesDecideAboutNetwork(t *testing.T) {
 	cb := newCircuitBuilder(testLogger())
-	cb.bridges = bridges{netip.AddrPort{}: nil}
+	cb.bridges = bridges{netip.AddrPort{}: new(bridgeHop)}
 	if cb.hasNetwork() {
 		t.Error("the client is online, but there is no route to its bridge")
 	}
-	cb.bridges[netip.MustParseAddrPort("127.0.0.1:9")] = nil
+	cb.bridges[netip.MustParseAddrPort("127.0.0.1:9")] = new(bridgeHop)
 	if !cb.hasNetwork() {
 		t.Error("the client is offline, but there is a route to one of its bridges")
+	}
+	cb.bridges = bridges{netip.AddrPort{}: &bridgeHop{program: new(pt.Program)}} // a placeholder
+	if got, want := cb.hasNetwork(), hasNetwork(); got != want {
+		t.Errorf("the client with a transport is online: %v, want %v as without bridges", got, want)
 	}
 }
 
@@ -1111,6 +1132,10 @@ func TestProgramWithBridges(t *testing.T) {
 			return nil, errors.New(goesAround)
 		})
 		os.Args = []string{"tor-client", "-socks-addr", "127.0.0.1:0", "-debug-log", file + ".log", "-bridge-file", file}
+		if lines, _ := os.ReadFile(file); strings.HasPrefix(string(lines), "fake ") {
+			self, _ := os.Executable()
+			os.Args = append(os.Args, "-transport", "fake="+self)
+		}
 		main()
 		return
 	}
@@ -1164,11 +1189,14 @@ func (n *bridgeNet) outputOf(done func(line string) bool) string {
 	n.t.Helper()
 	dir := n.t.TempDir()
 	file := filepath.Join(dir, "bridges")
-	var text, output strings.Builder
-	for _, line := range n.lines() {
-		fmt.Fprintf(&text, "%s %x\n", line.Addr, line.Identity)
+	var output strings.Builder
+	texts := n.withTransport
+	if texts == nil {
+		for _, line := range n.lines() {
+			texts = append(texts, fmt.Sprintf("%s %x", line.Addr, line.Identity))
+		}
 	}
-	if err := os.WriteFile(file, []byte(text.String()), 0600); err != nil {
+	if err := os.WriteFile(file, []byte(strings.Join(texts, "\n")), 0600); err != nil {
 		n.t.Fatal(err)
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestProgramWithBridges$")
