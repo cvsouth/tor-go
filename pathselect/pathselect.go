@@ -61,7 +61,7 @@ func selectExit(consensus *directory.Consensus, avoid []*directory.Relay, ports 
 	var candidates []*directory.Relay
 	var weights []int64
 
-	wee := getWeight(consensus, "Wee", 10000)
+	weight := consensus.WeightedBandwidth(directory.AsExit)
 	allowed := make(map[string]bool) // by policy: thousands of exits share a few hundred
 
 	for i := range consensus.Relays {
@@ -78,7 +78,7 @@ func selectExit(consensus *directory.Consensus, avoid []*directory.Relay, ports 
 			continue
 		}
 		candidates = append(candidates, r)
-		weights = append(weights, r.Bandwidth*wee/10000)
+		weights = append(weights, weight(r))
 	}
 
 	if len(candidates) == 0 {
@@ -100,6 +100,7 @@ func SelectGuard(consensus *directory.Consensus, exit *directory.Relay) (*direct
 	var candidates []*directory.Relay
 	var weights []int64
 
+	weight := consensus.WeightedBandwidth(directory.AsGuard)
 	for i := range consensus.Relays {
 		r := &consensus.Relays[i]
 		if !r.Flags.Guard || !r.Flags.Fast || !r.Flags.Running || !r.Flags.Valid || !r.HasNtorKey || !r.HasEd25519 {
@@ -109,7 +110,7 @@ func SelectGuard(consensus *directory.Consensus, exit *directory.Relay) (*direct
 			continue
 		}
 		candidates = append(candidates, r)
-		weights = append(weights, guardWeight(consensus, r))
+		weights = append(weights, weight(r))
 	}
 
 	if len(candidates) == 0 {
@@ -124,15 +125,6 @@ func SelectGuard(consensus *directory.Consensus, exit *directory.Relay) (*direct
 	return &selected, nil
 }
 
-// guardWeight returns the weight for drawing the relay as a guard.
-func guardWeight(consensus *directory.Consensus, r *directory.Relay) int64 {
-	key := "Wgg"
-	if r.Flags.Exit {
-		key = "Wgd"
-	}
-	return r.Bandwidth * getWeight(consensus, key, 10000) / 10000
-}
-
 // SelectMiddle selects a middle relay with Fast+Running flags, not in the same network range (/16 for
 // IPv4, /32 for IPv6) or family as guard or exit.
 func SelectMiddle(consensus *directory.Consensus, guard, exit *directory.Relay) (*directory.Relay, error) {
@@ -144,20 +136,14 @@ func selectMiddle(consensus *directory.Consensus, suits func(*directory.Relay) b
 	var candidates []*directory.Relay
 	var weights []int64
 
-	mw := middleWeights{
-		wmm: getWeight(consensus, "Wmm", 10000),
-		wmg: getWeight(consensus, "Wmg", 10000),
-		wme: getWeight(consensus, "Wme", 10000),
-		wmd: getWeight(consensus, "Wmd", 10000),
-	}
-
+	weight := consensus.WeightedBandwidth(directory.AsMiddle)
 	for i := range consensus.Relays {
 		r := &consensus.Relays[i]
 		if !r.Flags.Fast || !r.Flags.Running || !r.Flags.Valid || !r.HasNtorKey || !suits(r) {
 			continue
 		}
 		candidates = append(candidates, r)
-		weights = append(weights, r.Bandwidth*mw.forRelay(r)/10000)
+		weights = append(weights, weight(r))
 	}
 
 	if len(candidates) == 0 {
@@ -178,19 +164,14 @@ func SelectDirCache(consensus *directory.Consensus, avoid ...*directory.Relay) (
 	var candidates []*directory.Relay
 	var weights []int64
 
-	weight := middleWeights{
-		wmm: getWeight(consensus, "Wbm", 10000),
-		wmg: getWeight(consensus, "Wbg", 10000),
-		wme: getWeight(consensus, "Wbe", 10000),
-		wmd: getWeight(consensus, "Wbd", 10000),
-	}
+	weight := consensus.WeightedBandwidth(directory.AsDirCache)
 	for i := range consensus.Relays {
 		r := &consensus.Relays[i]
 		if !r.Flags.V2Dir || !r.Flags.Fast || !r.Flags.Running || !r.Flags.Valid || !r.HasNtorKey || conflictAny(r, avoid) {
 			continue
 		}
 		candidates = append(candidates, r)
-		weights = append(weights, r.Bandwidth*weight.forRelay(r)/10000)
+		weights = append(weights, weight(r))
 	}
 
 	if len(candidates) == 0 {
@@ -205,23 +186,6 @@ func SelectDirCache(consensus *directory.Consensus, avoid ...*directory.Relay) (
 	return &selected, nil
 }
 
-type middleWeights struct {
-	wmm, wmg, wme, wmd int64
-}
-
-func (mw middleWeights) forRelay(r *directory.Relay) int64 {
-	switch {
-	case r.Flags.Guard && r.Flags.Exit:
-		return mw.wmd
-	case r.Flags.Guard:
-		return mw.wmg
-	case r.Flags.Exit:
-		return mw.wme
-	default:
-		return mw.wmm
-	}
-}
-
 // sameNetwork reports whether two relays have IPv4 addresses in the same /16 or IPv6
 // addresses in the same /32. An address that is missing matches no other.
 func sameNetwork(a, b *directory.Relay) bool {
@@ -233,13 +197,6 @@ func sameNetwork(a, b *directory.Relay) bool {
 func samePrefix(a, b netip.Addr, bits int) bool {
 	prefix, _ := a.Prefix(bits) // Zero, which contains nothing, if a is not valid
 	return prefix.Contains(b)
-}
-
-func getWeight(c *directory.Consensus, key string, defaultVal int64) int64 {
-	if v, ok := c.BandwidthWeights[key]; ok {
-		return v
-	}
-	return defaultVal
 }
 
 // weightedRandom selects an index proportional to the given weights using crypto/rand.

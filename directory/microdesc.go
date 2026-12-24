@@ -184,27 +184,21 @@ func (c *Consensus) ExtendByEd25519ID() bool {
 // that turns out not to qualify, such as a guard whose microdescriptor has no
 // Ed25519 identity, is left out, but until then it counts as one that is missing.
 func PathFraction(c *Consensus) float64 {
-	weight := func(position, class string) float64 {
-		if w, ok := c.BandwidthWeights["W"+position+class]; ok {
-			return float64(w)
-		}
-		return 10000
-	}
+	asGuard, asMiddle, asExit := c.WeightedBandwidth(AsGuard), c.WeightedBandwidth(AsMiddle), c.WeightedBandwidth(AsExit)
 	var guards, middles, exits coverage
 	for i := range c.Relays {
 		r := &c.Relays[i]
 		if !r.Flags.Running || !r.Flags.Valid {
 			continue
 		}
-		class := relayClass(r.Flags)
 		if r.mayBeGuard() {
-			guards.add(r, weight("g", class))
+			guards.add(r, asGuard(r))
 		}
 		if r.Flags.Fast {
-			middles.add(r, weight("m", class))
+			middles.add(r, asMiddle(r))
 		}
 		if r.Flags.Exit && !r.Flags.BadExit && r.AllowsPort(80) && r.AllowsPort(443) {
-			exits.add(r, weight("e", class))
+			exits.add(r, asExit(r))
 		}
 	}
 	return guards.fraction() * middles.fraction() * exits.fraction()
@@ -216,20 +210,6 @@ func (r *Relay) mayBeGuard() bool {
 	return r.Flags.Guard && r.Flags.Fast && !r.Flags.NoEdConsensus && (r.HasEd25519 || !r.HasNtorKey)
 }
 
-// relayClass returns the letter that bandwidth-weights use for a relay's flags.
-func relayClass(f RelayFlags) string {
-	switch {
-	case f.Guard && f.Exit:
-		return "d"
-	case f.Guard:
-		return "g"
-	case f.Exit:
-		return "e"
-	default:
-		return "m"
-	}
-}
-
 // coverage counts how much of the bandwidth for one path position belongs to
 // relays whose ntor keys are known.
 type coverage struct {
@@ -237,12 +217,11 @@ type coverage struct {
 	knownRelays, relays       float64
 }
 
-func (v *coverage) add(r *Relay, weight float64) {
-	bandwidth := float64(r.Bandwidth) * weight
-	v.bandwidth += bandwidth
+func (v *coverage) add(r *Relay, bandwidth int64) {
+	v.bandwidth += float64(bandwidth)
 	v.relays++
 	if r.HasNtorKey {
-		v.knownBandwidth += bandwidth
+		v.knownBandwidth += float64(bandwidth)
 		v.knownRelays++
 	}
 }

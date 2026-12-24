@@ -65,7 +65,7 @@ func onionNet(t *testing.T) (*circuitBuilder, *pathLog) {
 		consensus.Relays = append(consensus.Relays, r)
 	}
 	consensus.Relays[0].Bandwidth = 1 << 40 // So that it is the client's guard
-	consensus.BandwidthWeights = map[string]int64{"Wmg": 0}
+	consensus.BandwidthWeights = map[string]int64{"Wmd": 0, "Wmg": 0, "Wme": 10000, "Wmm": 10000}
 	cb.consensus = &consensus
 	return cb, log
 }
