@@ -1,0 +1,59 @@
+router plain 10.233.0.10 9001 0 0
+identity-ed25519
+-----BEGIN ED25519 CERT-----
+AQQAB6HZAQls+zxnVWwsmqC+6TpMY4WU4Vw7v1BaSedJBQusV37TAQAgBAAAoApI
+bOVDSeZ0ncZ5jouwVjOfMk5Tqm+PvABqsDoyHlKefRL2rgDUi5TnG2kAA0AW2yZd
+1csLf8BdL4OngoNmFvqvjzpiG5B8Pgw1O5gpPhB3iYsoM7jg6iV1OXEKgwk=
+-----END ED25519 CERT-----
+master-key-ed25519 AKAKSGzlQ0nmdJ3GeY6LsFYznzJOU6pvj7wAarA6Mh4
+or-address [fd00:b1d:e9::10]:9001
+platform Tor 0.4.9.18 on Linux
+proto Conflux=1 Cons=1-2 Desc=1-4 DirCache=2 FlowCtrl=1-2 HSDir=2 HSIntro=4-5 HSRend=1-2 Link=3-5 LinkAuth=3 Microdesc=1-3 Padding=2 Relay=2-6
+published 2026-12-24 00:54:09
+fingerprint 6688 5648 0EAE FCD2 B8A4 4F4B 342E B9A5 FCD2 AE09
+uptime 1
+bandwidth 62914560 125829120 60416
+extra-info-digest 859E22B8E98AF77E5821D4DAF53A8EAD6BD40726 l75PK3sS0Rx2C5rofypC3MDWO4uzRvhgyMl4HohRN40
+onion-key
+-----BEGIN RSA PUBLIC KEY-----
+MIGJAoGBALeY+cCwDRuKQslGOeC3RItNqmLfrqfZykelTc8X+wQ7R6jXQvRNWAJO
+V9tUE2KXrUqacGTvGiwGqKo6aYp/FDpxmPS4l1UrwngYTYCXbW0Dyg1JoNfwjOIU
+Sl3GadS/nQ7mXRFb4pGP+BAm9AYp+D1E1gBaiAImi0v/qEGJwrfvAgMBAAE=
+-----END RSA PUBLIC KEY-----
+signing-key
+-----BEGIN RSA PUBLIC KEY-----
+MIGJAoGBALSyn8dVgV5beY1ZepHIjDYWQf0Oc0O5hmJMXZmn6GeFy0B8RBvcN8Rg
+8ac+K+4ITsziYv6yqqhUdwWDUBFLxYL5hnCusIgfZgaNVO7sWI00iNL/Mx8OBiPq
+biksYiq29V3UulbRlkJFaK6IMZ1lGlf4a2gokOMVePwgM7+SHzpzAgMBAAE=
+-----END RSA PUBLIC KEY-----
+onion-key-crosscert
+-----BEGIN CROSSCERT-----
+kAJFKw50LFQ1eVBdwd30wHgq0XFP+9YzNl4FdkUkzfpzuYYl0lyrnYx8TpuBotZ1
+Dm1G4PcdZaTGQUxYtQMLhiLzlMPm4QKsoIbFphEQP9GSPWwPZAkSnEN/LEkpi2qz
+31YXdpfmETJkyqoR9jyNGmNiiQn9M/KVvOWNSn8Fej8=
+-----END CROSSCERT-----
+ntor-onion-key-crosscert 1
+-----BEGIN ED25519 CERT-----
+AQoAB6GpAQCgCkhs5UNJ5nSdxnmOi7BWM58yTlOqb4+8AGqwOjIeACavNmUwNYs8
+5QBCr1eiWOAmKgjvTohFSwuY3NhqERjGWFslKYW9mlS8M/cfp7sD4LcA/uzOMH4B
+a7gRAyxEMwo=
+-----END ED25519 CERT-----
+hidden-service-dir
+family-cert
+-----BEGIN FAMILY CERT-----
+AQwAB6HZAQCgCkhs5UNJ5nSdxnmOi7BWM58yTlOqb4+8AGqwOjIeAQAgBABUTl4M
+TsX4QN/BHSbm8t3D7xMnmGfSICiNMWWTaN4Q2INJx/Q3vmzSVbgCLwz8ILkVjfFc
+cMjyeMiiQVujsqoU5icdCDMNIPzf/OYJbmtSNySj2JWyv7IROUgETW7WJQU=
+-----END FAMILY CERT-----
+contact plain@example.invalid
+bridge-distribution-request none
+ntor-onion-key al6/luPA8ji9aCM8RwPQjD/Nw3670UssSAN+Dlh/zT0
+reject *:*
+tunnelled-dir-server
+router-sig-ed25519 yiUW/BRdEw6XEZjicosxKrVN+1BgOfgRlARkFQPAjSkPqQyeEuxeoJeGfEXicZtswH2FDWsfv0Ubj/GhYgNmCQ
+router-signature
+-----BEGIN SIGNATURE-----
+MU000dfEaZtYiNccc+Ia3a32kmIPxCVOvjIevZILOZbHVqssYAA7Cu7I2LsdXFFy
+kWRWm+BBcjCCO4m6HwiZpkbBtF639dTGS3qEgzls04ld5jbE0xm0GCokvM9PbZ93
+wCM1hzMkcOIymVWff6rNLdx/zd8S894SvSqj+2OUzmU=
+-----END SIGNATURE-----

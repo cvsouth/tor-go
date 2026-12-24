@@ -17,11 +17,11 @@ import (
 // handleResolve answers a RESOLVE request, with which applications such as torsocks
 // look up names through Tor.
 func (s *Server) handleResolve(conn net.Conn, req circpool.Request) {
-	s.Logger.Debug("SOCKS5 RESOLVE")
+	s.Logger.Debug("RESOLVE")
 
 	// torsocks also asks for the addresses of addresses.
 	if addr, err := netip.ParseAddr(strings.Trim(req.Host, "[]")); err == nil {
-		sendAddr(conn, addr)
+		s.sendAddr(conn, addr)
 		return
 	}
 	// A .onion name has no address, and must never reach an exit relay.
@@ -47,7 +47,7 @@ func (s *Server) handleResolve(conn net.Conn, req circpool.Request) {
 		sendReply(conn, reply)
 		return
 	}
-	sendAddr(conn, addr)
+	s.sendAddr(conn, addr)
 }
 
 // firstExternal returns the first address that is on the Internet. An exit relay must
@@ -63,13 +63,9 @@ func firstExternal(addrs []netip.Addr) (netip.Addr, error) {
 }
 
 // sendAddr sends the successful reply to a RESOLVE request.
-func sendAddr(conn net.Conn, addr netip.Addr) {
-	kind := byte(addrIPv4)
-	if addr.Is6() {
-		kind = addrIPv6
-	}
-	reply := append([]byte{0x05, replySuccess, 0x00, kind}, addr.AsSlice()...)
-	_, _ = conn.Write(append(reply, 0, 0)) // The port has no meaning
+func (s *Server) sendAddr(conn net.Conn, addr netip.Addr) {
+	s.lookedUp.add(addr)
+	answer(conn, replySuccess, addr)
 }
 
 // logFailure logs why a request failed. It is no error if the application gave up.

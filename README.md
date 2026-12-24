@@ -10,7 +10,7 @@ A complete Tor client implementation written in pure Go.
 - Tor v3 client protocol (link handshake, circuit building, stream multiplexing)
 - 3-hop onion-routed circuits with ntor key exchange
 - v3 onion service client (.onion address resolution and connection)
-- SOCKS5 proxy server for applications, which can keep their connections apart from each other
+- Proxy server for applications that speak SOCKS5, SOCKS4 or SOCKS4a, which can keep their connections apart from each other
 - Directory authority consensus fetching with cryptographic signature validation
 - Bandwidth-weighted relay selection (guard, middle, exit)
 - Persistent entry guards, so that few relays ever see the client's address
@@ -69,10 +69,10 @@ chmod +x tor-client-linux-amd64
 
 ## Using the proxy
 
-The client accepts SOCKS5 connections at `127.0.0.1:9050`, or at another loopback address with `-socks-addr`. Everyone who uses the computer can connect there. Only applications that are set to use this proxy go through Tor. Many of those that have no such setting work with `torsocks`.
+The client accepts SOCKS5, SOCKS4 and SOCKS4a connections at `127.0.0.1:9050`, or at another loopback address with `-socks-addr`. Everyone who uses the computer can connect there. Only applications that are set to use this proxy go through Tor. Many of those that have no such setting work with `torsocks`.
 
-- **Names:** Have the application send names to the proxy. With `curl --socks5`, curl looks them up itself, and your DNS server learns which sites you visit. `curl --socks5-hostname` does not do that.
-- **Isolation:** Connections with different SOCKS usernames or passwords never share a circuit. Any values will do, for example `curl --proxy socks5h://alice:1@127.0.0.1:9050`. Connections without them can share one, even those of different people, and then come from the same address. About 10 minutes after the first use of a circuit, new connections move to another one, usually with another exit, even with the same username and password. Connections that are open stay where they are. For onion services, the 10 minutes start again with each new connection.
+- **Names:** Have the application send names to the proxy. With `curl --socks5`, curl looks them up itself, and your DNS server learns which sites you visit. `curl --socks5-hostname` does not do that. SOCKS4 can only carry addresses, and SOCKS4a also names. If an application gives an address that was not looked up through Tor, the client logs a warning.
+- **Isolation:** Connections with different SOCKS usernames or passwords never share a circuit. Any values will do, for example `curl --proxy socks5h://alice:1@127.0.0.1:9050`. With SOCKS4, the user ID does the same. Connections without them can share one, even those of different people, and then come from the same address. About 10 minutes after the first use of a circuit, new connections move to another one, usually with another exit, even with the same username and password. Connections that are open stay where they are. For onion services, the 10 minutes start again with each new connection.
 - **Files:** The entry guards and the list of relays are kept in `~/.daphne/tor-cache`. Do not delete `guards.json` without need: the more guards a client uses, the more likely one of them is hostile.
 - **Debug log:** `-debug-log` writes one to a file. It names your guard and the other relays used, which can show which onion services you visited, so do not publish it.
 
@@ -82,7 +82,7 @@ Tor hides where a connection comes from, not what an application says about you.
 
 ### Not supported
 
-- SOCKS4, HTTP proxy requests and UDP
+- HTTP proxy requests and UDP
 - Bridges and pluggable transports, so the client does not work where access to Tor is blocked
 - Networks without IPv4 (destinations with IPv6 addresses do work)
 - Onion services that ask for client authorization
