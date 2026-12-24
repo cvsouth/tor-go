@@ -88,6 +88,10 @@ func parseFamily(args string) []string {
 // over BEGIN_DIR, C Tor also asks for up to 500.
 const MicrodescsPerRequest = 500
 
+// maxMicrodescsBytes limits the answer to one such request, without compression. Relays
+// may publish 20 kB each, but the 500 longest microdescriptors have about 500 kB in all.
+const maxMicrodescsBytes = 10 * 1024 * 1024
+
 // UpdateRelaysWithMicrodescriptors fetches microdescriptors for those of the
 // given relays that have no ntor key yet, via BEGIN_DIR streams on the provided
 // circuit, and updates their ntor keys and Ed25519 identities.
@@ -122,7 +126,7 @@ func UpdateRelaysWithMicrodescriptors(circ *circuit.Circuit, relays []Relay) err
 		}
 		batch := digests[i:end]
 
-		body, err := fetchViaBeginDir(circ, "/tor/micro/d/"+strings.Join(batch, "-"), heldConsensus{}, 50*1024*1024, deadline)
+		body, err := fetchViaBeginDir(circ, "/tor/micro/d/"+strings.Join(batch, "-"), heldConsensus{}, maxMicrodescsBytes, deadline)
 		if err != nil {
 			lastErr = err
 			if errors.Is(err, errFetchTimeout) {

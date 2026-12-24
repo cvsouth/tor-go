@@ -75,7 +75,7 @@ func fetchViaBeginDir(
 	}
 	if r.expired.Load() {
 		// The timer has closed the stream, so err does not say what happened.
-		return nil, fmt.Errorf("%w: %s", errFetchTimeout, urlPath)
+		return nil, fmt.Errorf("%w: %s", errFetchTimeout, shortPath(urlPath))
 	}
 	return body, err
 }
@@ -170,7 +170,7 @@ func readHTTPResponse(r *bufio.Reader, urlPath string, maxResponseBytes int) ([]
 	limited.N = math.MaxInt64 // the body has its own limit below
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("%w from %s", statusError(resp.StatusCode), urlPath)
+		return nil, fmt.Errorf("%w from %s", statusError(resp.StatusCode), shortPath(urlPath))
 	}
 
 	content, err := decompress(resp)
@@ -182,9 +182,19 @@ func readHTTPResponse(r *bufio.Reader, urlPath string, maxResponseBytes int) ([]
 		return nil, fmt.Errorf("read response body: %w", err)
 	}
 	if len(body) > maxResponseBytes {
-		return nil, fmt.Errorf("response exceeded %d byte limit for %s", maxResponseBytes, urlPath)
+		return nil, fmt.Errorf("response exceeded %d byte limit for %s", maxResponseBytes, shortPath(urlPath))
 	}
 	return body, nil
+}
+
+// shortPath returns urlPath for an error message. The path of a request for
+// microdescriptors is up to 22 kB long.
+func shortPath(urlPath string) string {
+	const enough = 80
+	if len(urlPath) > enough {
+		return urlPath[:enough] + "..."
+	}
+	return urlPath
 }
 
 // decompress returns the body of resp without its Content-Encoding.
