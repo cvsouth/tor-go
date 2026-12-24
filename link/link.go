@@ -300,11 +300,11 @@ func Handshake(addr string, logger *slog.Logger) (*Link, error) {
 // cell is compared using constant-time comparison; a mismatch returns an error.
 func HandshakeWithPinning(addr string, expectedEd25519 []byte, logger *slog.Logger) (*Link, error) {
 	if expectedEd25519 == nil {
-		return handshake(dialTCP, addr, nil, logger)
+		return handshake(dialTCP, addr, nil, 0, logger)
 	}
 	return handshake(dialTCP, addr, func(proved identities) error {
 		return checkPinning(proved.ed25519, expectedEd25519)
-	}, logger)
+	}, 0, logger)
 }
 
 // HandshakeWithRelay connects to the relay and performs the full link handshake. It
@@ -318,7 +318,7 @@ func handshakeWithRelay(dial func(addr string) (net.Conn, error), relay Relay, l
 	if !relay.identified() {
 		return nil, relay.check(identities{}) // without telling anybody that we are there
 	}
-	return handshake(dial, relay.Addr, relay.check, logger)
+	return handshake(dial, relay.Addr, relay.check, relay.HandshakeTimeout, logger)
 }
 
 func dialTCP(addr string) (net.Conn, error) {
@@ -327,13 +327,14 @@ func dialTCP(addr string) (net.Conn, error) {
 
 // handshake connects with dial and performs the full link handshake. Unless check is nil,
 // it decides whether the relay with the identities that this one proves is the right one.
-func handshake(dial func(addr string) (net.Conn, error), addr string, check func(identities) error, logger *slog.Logger) (*Link, error) {
+// limit is Relay.HandshakeTimeout.
+func handshake(dial func(addr string) (net.Conn, error), addr string, check func(identities) error, limit time.Duration, logger *slog.Logger) (*Link, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	// Step 1: TLS connection
-	tlsConn, tcpConn, peerCertHash, err := dialTLS(dial, addr, logger)
+	tlsConn, tcpConn, peerCertHash, err := dialTLS(dial, addr, limit, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -452,7 +453,7 @@ func randomServerName() string {
 // dialTLS establishes a TLS connection to the given address and returns the
 // connection, the TCP connection underneath it, and the SHA-256 hash of the
 // peer's TLS certificate.
-func dialTLS(dial func(addr string) (net.Conn, error), addr string, logger *slog.Logger) (*tls.Conn, *deadlineConn, [32]byte, error) {
+func dialTLS(dial func(addr string) (net.Conn, error), addr string, limit time.Duration, logger *slog.Logger) (*tls.Conn, *deadlineConn, [32]byte, error) {
 	logger.Debug("connecting", "addr", addr)
 	began := time.Now()
 	rawConn, err := dial(addr)
@@ -460,7 +461,7 @@ func dialTLS(dial func(addr string) (net.Conn, error), addr string, logger *slog
 		return nil, nil, [32]byte{}, fmt.Errorf("tcp dial: %w", err)
 	}
 	tcpConn := &deadlineConn{Conn: rawConn, timeout: writeTimeout}
-	tcpConn.startHandshake(time.Since(began))
+	tcpConn.startHandshake(time.Since(began), limit)
 
 	tlsConfig := &tls.Config{
 		ServerName: randomServerName(),

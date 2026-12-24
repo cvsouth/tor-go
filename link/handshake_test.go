@@ -112,7 +112,7 @@ func TestSilentRelayInHandshake(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				start := time.Now()
-				_, err := handshake(line{delay: 50 * time.Millisecond}.dial(serve), testAddr, nil, newTestLogger())
+				_, err := handshake(line{delay: 50 * time.Millisecond}.dial(serve), testAddr, nil, 0, newTestLogger())
 				if !errors.Is(err, os.ErrDeadlineExceeded) {
 					t.Errorf("got %v, want a timeout", err)
 				}
@@ -145,11 +145,44 @@ func TestSlowHandshakeEnds(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				start := time.Now()
-				_, err := handshake(dial, testAddr, nil, newTestLogger())
+				_, err := handshake(dial, testAddr, nil, 0, newTestLogger())
 				if took := time.Since(start); !errors.Is(err, os.ErrDeadlineExceeded) || took != handshakeTimeout {
 					t.Errorf("the handshake ended after %v with %v, want a timeout after %v", took, err, handshakeTimeout)
 				}
 				time.Sleep(time.Minute) // for the line to end
+			})
+		})
+	}
+}
+
+// TestHandshakeTimeout checks that a relay behind a pluggable transport gets the time that the
+// caller sets, also if nothing arrives for most of it.
+func TestHandshakeTimeout(t *testing.T) {
+	const limit = 2 * time.Minute
+	relay := newFakeRelay(t)
+	for name, tc := range map[string]struct {
+		answersAfter time.Duration
+		works        bool
+	}{
+		"in time": {limit - 5*time.Second, true},
+		"never":   {time.Hour, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				got, err := handshakeWithRelay(line{relay: tc.answersAfter}.dial(func(conn net.Conn) {
+					tc, _ := relay.serveHandshake(conn, len(relay.cells))
+					waitForClose(tc)
+				}), Relay{Addr: testAddr, Ed25519ID: [32]byte(relay.identity), HandshakeTimeout: limit}, newTestLogger())
+				if (err == nil) != tc.works {
+					t.Errorf("after %v: %v", time.Since(start), err)
+				}
+				if err == nil {
+					_ = got.Close()
+				} else if took := time.Since(start); took != limit {
+					t.Errorf("the relay was given up after %v, want %v", took, limit)
+				}
+				time.Sleep(2 * time.Hour) // for the line to end
 			})
 		})
 	}
@@ -205,7 +238,7 @@ func TestSlowLine(t *testing.T) {
 						_ = cell.NewWriter(tc).WriteCell(cell.NewFixedCell(0, cell.CmdPadding))
 					}
 					waitForClose(tc)
-				}), testAddr, nil, newTestLogger())
+				}), testAddr, nil, 0, newTestLogger())
 				if err != nil {
 					t.Fatalf("after %v: %v", time.Since(start), err)
 				}
