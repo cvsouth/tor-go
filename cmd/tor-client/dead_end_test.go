@@ -34,8 +34,9 @@ func TestDeadEndBridge(t *testing.T) {
 	if err := c.start(nil); err != nil {
 		t.Fatal(err)
 	}
+	// It takes 4 different second relays, and the client chooses them at random.
 	for tries := 1; c.use() != nil; tries++ {
-		if tries == 3 {
+		if tries == 100 {
 			t.Fatal("the client does not turn to the second bridge")
 		}
 	}

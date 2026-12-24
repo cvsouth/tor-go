@@ -101,7 +101,7 @@ func main() {
 	requests := newAppRequests()
 	go func() {
 		cb.network.waitAtStart()
-		startUp(func() error { return cb.withAdvice(bootstrap(consensusFromCache(cache), cb, cache)) }, cb.network.online, requests, cb.startRetry())
+		startUp(func() error { return cb.withAdvice(bootstrap(consensusFromCache(cache), cb, cache)) }, cb.network.online, requests, cb.startRetry)
 		close(requests.started)
 		sayReady(ln.Addr())
 		refreshConsensus(context.Background(), cb, func() (*directory.Consensus, error) {

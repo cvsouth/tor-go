@@ -993,25 +993,23 @@ func TestUseBridges(t *testing.T) {
 }
 
 // TestBridgeIsRetried checks that the only bridge may be tried again when the client makes its
-// next attempt to start, and that the client waits longer without bridges.
+// next attempt to start. That comes soon at first.
 func TestBridgeIsRetried(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cb := newCircuitBuilder(testLogger())
-		if got := cb.startRetry(); got != minRefreshRetry {
-			t.Errorf("without bridges, the client tries again after %v, want %v", got, minRefreshRetry)
-		}
 		addr := netip.MustParseAddrPort("192.0.2.77:1")
 		cb.bridges, cb.guards.Bridges = bridges{addr: {}}, []netip.AddrPort{addr}
-		for range 3 {
+		var waits []time.Duration
+		for start := time.Now(); len(waits) < 10; time.Sleep(waits[len(waits)-1]) {
 			due := cb.guards.DueBridges()
 			if len(due) != 1 {
-				t.Fatalf("%d bridges are due, want 1", len(due))
+				t.Fatalf("%d bridges are due after waiting for %v, want 1", len(due), waits)
 			}
 			cb.guards.Failed(due[0], time.Now())
-			time.Sleep(cb.startRetry())
+			waits = append(waits, cb.startRetry(time.Since(start)))
 		}
-		if got := cb.startRetry(); got > 10*time.Second {
-			t.Errorf("with bridges, the client tries again after %v", got)
+		if waits[0] != time.Second || !slices.IsSorted(waits) || waits[9] != 10*time.Second {
+			t.Errorf("the client waits for %v, want one second at first and 10 at last", waits)
 		}
 	})
 }

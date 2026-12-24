@@ -27,10 +27,6 @@ const (
 	// maxHold is how long a request from an application waits for the client to start.
 	// C Tor gives up after as long (SocksTimeout).
 	maxHold = 2 * time.Minute
-
-	// bridgeRetry is the least time between two attempts to start with bridges. A failed
-	// bridge may be tried again after as long if no other one works.
-	bridgeRetry = 10 * time.Second
 )
 
 // appRequests connects the requests from applications with the attempts to get what the
@@ -66,7 +62,7 @@ func (r *appRequests) wait() error {
 // moment when the user has logged in to a network, which the client does not notice.
 //
 // C Tor also tries again when a request comes in, at once if it is not already trying.
-// Here attempts stay at least the given time apart; see startRetry.
+// Here at least the given time passes before that; see startRetry.
 func (r *appRequests) callForRetry(err error, least time.Duration) func() bool {
 	failed := time.Now()
 	return func() bool {
@@ -84,11 +80,12 @@ func worthRepeating(err error) bool {
 
 // startUp calls try until it succeeds and there is a network connection, as reported
 // by online. With a good cache, try can succeed without one. The wait between
-// attempts is random and grows, from the least time that is given. It ends early if
-// the clock is set, the computer wakes up, a missing network connection comes up, or
-// an application has a request.
-func startUp(try func() error, online func() bool, requests *appRequests, least time.Duration) {
+// attempts is random and grows. It ends early if the clock is set, the computer wakes
+// up, a missing network connection comes up, or an application has a request and the
+// time that startRetry returns has passed.
+func startUp(try func() error, online func() bool, requests *appRequests, startRetry func(failing time.Duration) time.Duration) {
 	var retry time.Duration
+	var failing time.Time // since when, not counting attempts without a network connection
 	for {
 		requests.asked.Store(false)
 		err := try()
@@ -96,10 +93,14 @@ func startUp(try func() error, online func() bool, requests *appRequests, least 
 		if err == nil && !offline {
 			return
 		}
-		wait, change := maxRefreshRetry, online
+		wait, least, change := maxRefreshRetry, time.Duration(0), online
 		if offline {
-			retry = 0 // the attempt reached nobody, so it does not count
+			retry, failing = 0, time.Time{} // the attempt reached nobody, so it does not count
 		} else {
+			if failing.IsZero() {
+				failing = time.Now()
+			}
+			least = startRetry(time.Since(failing))
 			retry = randomRetry(retry, least)
 			if !worthRepeating(err) {
 				retry = max(retry, minRefreshRetry)
@@ -111,13 +112,15 @@ func startUp(try func() error, online func() bool, requests *appRequests, least 
 	}
 }
 
-// startRetry returns the least time between two attempts to start. Without bridges, each
-// attempt can ask every directory authority.
-func (cb *circuitBuilder) startRetry() time.Duration {
-	if cb.bridges != nil {
-		return bridgeRetry
+// startRetry returns the least time before the next attempt to start, given how long
+// attempts have been failing. Without bridges, each can ask every directory authority.
+// With bridges it must not be less than the time for which pathselect.Guards leaves a
+// failed one alone, or there would be none to try.
+func (cb *circuitBuilder) startRetry(failing time.Duration) time.Duration {
+	if cb.bridges == nil {
+		return minRefreshRetry
 	}
-	return minRefreshRetry
+	return min(max(failing, time.Second), 10*time.Second)
 }
 
 // waitForChange waits until changed returns true, and reports whether it did. It gives
