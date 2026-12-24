@@ -31,9 +31,6 @@ const (
 	usedLifetime     = 60 * day  // GUARD_CONFIRMED_MIN_LIFETIME
 	unlistedLimit    = 20 * day  // REMOVE_UNLISTED_GUARDS_AFTER
 
-	// A guard that worked this recently shows that the network is up, so the
-	// failure of another guard is its own (INTERNET_LIKELY_DOWN_INTERVAL).
-	networkUpInterval = 10 * time.Minute
 	// How often to retry the known guards while nothing shows that the network is
 	// up. This is not in the spec. It lets the client recover soon after an outage.
 	outageRetry = 10 * time.Second
@@ -92,7 +89,7 @@ type guard struct {
 	failingSince time.Time        // First failure since it last worked; zero if none
 	failedAt     time.Time        // Last failure
 	retryDelay   time.Duration    // Wait after failedAt
-	networkWasUp bool             // Whether another guard worked around the last failure
+	networkWasUp bool             // Whether the last failure was its own; see latestSuccess
 	silentAt     time.Time        // When a link to it last went silent, by the wall clock
 	silentDelay  time.Duration    // retryDelay if that was a failure; Succeeded does not reset it
 }
@@ -116,7 +113,7 @@ func (id *relayID) UnmarshalText(text []byte) error {
 // pass nil and then select a last hop that suits the guard: otherwise it uses another
 // guard whenever the last hop is near the first one. Report the outcome of connecting to the guard with Failed
 // or Succeeded. The error is ErrNoGuard if there is no guard to try at this time.
-func (s *Guards) Select(consensus *directory.Consensus, lastHop *directory.Relay) (*directory.Relay, error) {
+func (s *Guards) Select(consensus *directory.Consensus, lastHop *directory.Relay) (*FirstHop, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
@@ -125,16 +122,7 @@ func (s *Guards) Select(consensus *directory.Consensus, lastHop *directory.Relay
 	}
 
 	candidates := s.candidates(lastHop, now)
-	lastWorked := s.lastWorked(now)
-	if lastWorked.IsZero() {
-		// The client may just have made no circuits for a while. A guard that worked and
-		// has not failed since is no sign of an outage, so do not keep to it as in one.
-		for _, g := range candidates {
-			if g.workedAt.After(lastWorked) {
-				lastWorked = g.workedAt
-			}
-		}
-	}
+	lastWorked := latestSuccess(candidates)
 	var selected *guard
 	for _, g := range candidates {
 		if !s.due(g, lastWorked, now) {
@@ -154,7 +142,7 @@ func (s *Guards) Select(consensus *directory.Consensus, lastHop *directory.Relay
 		return nil, ErrNoGuard
 	}
 	relay := *selected.relay
-	return &relay, nil
+	return firstHop(&relay), nil
 }
 
 // candidates returns the guards that suit a circuit to lastHop and that the client
@@ -204,7 +192,14 @@ func (s *Guards) Failed(identity [20]byte, began time.Time) {
 	if g == nil || !began.After(g.failedAt) { // They can be equal, as some clocks tick coarsely
 		return
 	}
-	s.fail(g, time.Now())
+	now := time.Now()
+	waited := g.retryDelay
+	if waited > 0 {
+		// A client that makes few circuits has left the guard alone for longer than that.
+		// If the wait did not grow from there, it would try a dead guard nearly every time.
+		waited = max(waited, now.Sub(g.failedAt))
+	}
+	s.fail(g, now, waited)
 }
 
 // Silent reports that a link to the guard, opened at the given time, has gone silent:
@@ -230,23 +225,24 @@ func (s *Guards) Silent(identity [20]byte, opened time.Time) {
 		return
 	}
 	g.retryDelay = max(g.retryDelay, g.silentDelay)
-	s.fail(g, now)
+	s.fail(g, now, g.retryDelay)
 	g.retryDelay = min(g.retryDelay, maxSilentDelay)
 	g.silentDelay = g.retryDelay
 	s.logger().Info("guard went silent again on a new link, trying others first", "retry_in", g.retryDelay.Round(time.Second))
 }
 
-// fail notes a failure of the guard. Caller must hold s.mu.
-func (s *Guards) fail(g *guard, now time.Time) {
+// fail notes a failure of the guard, which the client had left alone for the given time
+// because of earlier ones. Caller must hold s.mu.
+func (s *Guards) fail(g *guard, now time.Time, waited time.Duration) {
 	g.workedAt = time.Time{}
 	g.failedAt = now
 	if g.failingSince.IsZero() {
 		g.failingSince = now
 	}
-	g.networkWasUp = !s.lastWorked(now).IsZero()
+	g.networkWasUp = !latestSuccess(s.candidates(nil, now)).IsZero()
 	// During an outage, failures say nothing about the guard and must not add up.
 	if g.networkWasUp || g.retryDelay == 0 {
-		g.retryDelay = nextDelay(g.retryDelay, s.known(g))
+		g.retryDelay = nextDelay(waited, s.known(g))
 	}
 }
 
@@ -327,17 +323,17 @@ func (s *Guards) known(g *guard) bool {
 	return false
 }
 
-// lastWorked returns when a guard that has not failed since last worked. It returns
-// zero if that is too long ago to show that the network is up.
-func (s *Guards) lastWorked(now time.Time) time.Time {
+// latestSuccess returns when one of the candidates last worked and has not failed since. If
+// there is one, the network counts as up, and the failure of another guard as its own.
+// Otherwise the network may be down. It does not matter how long ago the guard worked, as
+// the client may make few circuits: if the network has gone down, the client turns to
+// that guard next, and it fails too. This is why others than the candidates do not count.
+func latestSuccess(candidates []*guard) time.Time {
 	var last time.Time
-	for _, g := range s.sample {
+	for _, g := range candidates {
 		if g.workedAt.After(last) {
 			last = g.workedAt
 		}
-	}
-	if now.Sub(last) >= networkUpInterval {
-		return time.Time{}
 	}
 	return last
 }
@@ -361,12 +357,12 @@ func (s *Guards) due(g *guard, lastWorked, now time.Time) bool {
 
 // nextDelay returns how long to wait for the next retry, using the "decorrelated
 // jitter" algorithm of dir-spec with the values of guard-spec.
-func nextDelay(last time.Duration, known bool) time.Duration {
+func nextDelay(waited time.Duration, known bool) time.Duration {
 	base, limit := 10*time.Minute, 36*time.Hour // GUARDS_RETRY_SCHED
 	if known {
 		base, limit = 30*time.Second, 6*time.Hour // PRIMARY_GUARDS_RETRY_SCHED
 	}
-	return min(base+randomDuration(3*last-base), limit)
+	return min(base+randomDuration(3*waited-base), limit)
 }
 
 // update applies the consensus to the sample: it notes which guards are listed,
