@@ -2,6 +2,7 @@ package directory
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
@@ -339,6 +340,29 @@ func serveMicrodescs(microdescs map[string]string) func(path string, w io.Writer
 		_, _ = io.WriteString(w, "HTTP/1.0 200 OK\r\n\r\n")
 		for _, digest := range strings.Split(strings.TrimPrefix(path, "/tor/micro/d/"), "-") {
 			_, _ = io.WriteString(w, microdescs[digest])
+		}
+	}
+}
+
+// A directory must not make the client use a lot of memory with a small compressed answer.
+func TestMicrodescriptorsTooLong(t *testing.T) {
+	relays, microdescs := testMicrodescRelays(MicrodescsPerRequest)
+	for _, extra := range []int{0, 1} {
+		circ, _ := newFakeDirectory(t, func(path string, w io.Writer) {
+			var body bytes.Buffer
+			serveMicrodescs(microdescs)(path, &body)
+			_, text, _ := strings.Cut(body.String(), "\r\n\r\n")
+			_, _ = io.WriteString(w, "HTTP/1.0 200 OK\r\nContent-Encoding: gzip\r\n\r\n")
+			z := gzip.NewWriter(w)
+			_, _ = io.WriteString(z, text+strings.Repeat("\n", 10*1024*1024+extra-len(text)))
+			_ = z.Close()
+		})
+		err := UpdateRelaysWithMicrodescriptors(circ, slices.Clone(relays))
+		if (err != nil) != (extra > 0) {
+			t.Errorf("%d bytes too long: %v", extra, err)
+		}
+		if err != nil && (!strings.Contains(err.Error(), "limit") || len(err.Error()) > 300) {
+			t.Errorf("got an error of %d bytes: %.300s", len(err.Error()), err)
 		}
 	}
 }
