@@ -1,48 +1,53 @@
 # Tor-Go
 
-A [Tor](https://www.torproject.org) client in pure Go, with just two dependencies. Run it as a proxy, or build it into your own program.
+A [Tor](https://www.torproject.org) client in pure Go, with just two dependencies. Run it standalone, or build it into your own program.
 
 [![Test](https://github.com/cvsouth/tor-go/actions/workflows/test.yml/badge.svg)](https://github.com/cvsouth/tor-go/actions/workflows/test.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/cvsouth/tor-go/badge)](https://scorecard.dev/viewer/?uri=github.com/cvsouth/tor-go)
 [![Go Reference](https://pkg.go.dev/badge/github.com/cvsouth/tor-go.svg)](https://pkg.go.dev/github.com/cvsouth/tor-go)
 
+## Standalone
+
+Download the [latest release](https://github.com/cvsouth/tor-go/releases/latest) for Linux, macOS or Windows. For example:
+
 ```sh
-go run github.com/cvsouth/tor-go/cmd/tor-client@latest
+curl -fLO https://github.com/cvsouth/tor-go/releases/latest/download/tor-client-linux-amd64
+chmod +x tor-client-linux-amd64
+./tor-client-linux-amd64
 ```
 
-In another terminal:
+It is a SOCKS and HTTP proxy at `127.0.0.1:9050`. Point your programs at it:
 
 ```sh
-curl https://check.torproject.org/api/ip
-# {"IsTor":false,"IP":"..."}
-
 curl --proxy socks5h://127.0.0.1:9050 https://check.torproject.org/api/ip
 # {"IsTor":true,"IP":"..."}
 ```
 
-No Go? Download a [signed binary](docs/guide.md#install) for Linux, macOS or Windows.
+The [guide](docs/guide.md#install) shows how to check its signature, or to install it with Go.
 
-## Features
+## Library
 
-- **[One proxy](docs/guide.md#proxy)** for SOCKS5, SOCKS4 and HTTP, at `127.0.0.1:9050`
-- **[Onion services](docs/guide.md#private-onion-services)**, including private ones that need a key
-- **[Separate circuits](docs/guide.md#isolation)** for separate usernames, as in `socks5h://alice:1@127.0.0.1:9050`
-- **[Bridges](docs/guide.md#bridges)** with obfs4, snowflake or webtunnel, for networks that block Tor
-- **[DNS](docs/guide.md#dns)** through Tor, for programs that cannot send names to a proxy
-- **Entry guards** that last, so that few relays ever see your address, and vanguards to protect them
+```sh
+go get github.com/cvsouth/tor-go/socks
+```
 
-It does not host onion services or run a relay, and Tor itself carries no UDP. The [guide](docs/guide.md) has the details.
+Give your program a Tor proxy of its own:
 
-## Stay safe
+```go
+pool := circpool.NewPool(builder, circpool.PoolConfig{})
+proxy := &socks.Server{Assigner: circpool.NewAssigner(pool)}
+go proxy.Serve(listener)
 
-- **Browse with [Tor Browser](https://www.torproject.org/download/).** Tor hides where a connection comes from, not what your browser says about you.
-- **Write `socks5h`, not `socks5`.** Without the `h`, many programs look names up themselves, and your DNS server learns which sites you visit.
-- **You stand out.** Few people use this client, and your Internet provider and the relays can tell it from Tor's own. A [bridge with a transport](docs/guide.md#bridges) hides it from your provider, but not from the relays.
+client := &http.Client{Transport: &http.Transport{
+	Proxy: http.ProxyURL(&url.URL{Scheme: "socks5h", Host: listener.Addr().String()}),
+}}
+resp, err := client.Get("https://check.torproject.org/api/ip")
+```
 
-## Use it as a library
-
-Run `go get github.com/cvsouth/tor-go` and start from the [example](socks/example_test.go), a complete program that fetches a page through Tor. The packages are building blocks, and [some protections](docs/guide.md#packages) only exist if you put them together as it does.
+The [example](socks/example_test.go) is the complete program, with the `builder` that makes the circuits. Start from it: [some protections](docs/guide.md#library) only exist if the packages are put together that way.
 
 ---
+
+The **[guide](docs/guide.md)** covers the rest: onion services, bridges, DNS and how to stay safe.
 
 Found a vulnerability? Please [report it privately](SECURITY.md). Licensed under [MIT](LICENSE).

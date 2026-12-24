@@ -1,16 +1,16 @@
 # Guide
 
-`tor-client -help` lists all options.
+`tor-client -help` lists all options. Hosting onion services and running a relay are not supported.
+
+## Stay safe
+
+- **Browse with [Tor Browser](https://www.torproject.org/download/).** Tor hides where a connection comes from, not what an application says about you.
+- **Write `socks5h`, not `socks5`.** Without the `h`, many programs look [names](#names) up themselves, and your DNS server learns which sites you visit.
+- **You stand out.** Your Internet provider, and anyone else who can see your connection to Tor, can tell that you use Tor. They can also tell this client from Tor's own, because its encrypted connections begin differently. So can the relays you use, because it does not speak the newest parts of the protocol. As few people use it, that makes you stand out more. A [bridge](#bridges) with a transport hides both from your provider, but not from the relays.
 
 ## Install
 
-With Go 1.21 or newer, which downloads the version that the client is built with:
-
-```sh
-go install github.com/cvsouth/tor-go/cmd/tor-client@latest
-```
-
-Or download a [release](https://github.com/cvsouth/tor-go/releases/latest) for Linux, macOS or Windows, together with its signature:
+Download a [release](https://github.com/cvsouth/tor-go/releases/latest) for Linux, macOS or Windows, together with its signature:
 
 ```sh
 curl -fLO "https://github.com/cvsouth/tor-go/releases/latest/download/tor-client-linux-amd64{,.sigstore.json}"
@@ -35,6 +35,12 @@ gh attestation verify tor-client-linux-amd64 --repo cvsouth/tor-go \
 ```
 
 `checksums.txt` alone only shows that a download is complete, not where it comes from.
+
+Or build it yourself, with Go 1.21 or newer, which downloads the version that the client is built with:
+
+```sh
+go install github.com/cvsouth/tor-go/cmd/tor-client@latest
+```
 
 ## Proxy
 
@@ -143,23 +149,17 @@ If the computer has a route to the Internet over IPv4, the client connects to To
 
 With bridges, the client uses the address in the bridge line on any network, or leaves the connection to the program for the transport.
 
-## What Tor does not hide
-
-Tor hides where a connection comes from, not what an application says about you. For browsing the web, use [Tor Browser](https://www.torproject.org/download/).
-
-Your Internet provider, and anyone else who can see your connection to Tor, can tell that you use Tor. They can also tell this client from Tor's own, because its encrypted connections begin differently. So can the relays you use, because it does not speak the newest parts of the protocol. As few people use it, that makes you stand out more. A [bridge](#bridges) with a transport hides both from your provider, but not from the relays.
-
 ## Files and memory
 
 The client keeps its files in `~/.daphne/tor-cache`.
 
-- **`guards.json`** has your entry guards. Do not delete it without need, also not when you begin to use bridges: the more guards a client uses, the more likely one of them is hostile.
+- **`guards.json`** has your entry guards. The client keeps to the same few, so that few relays ever see your address. Do not delete it without need, also not when you begin to use bridges: the more guards a client uses, the more likely one of them is hostile.
 - **`bridges.json`** says which bridge worked. `pt_state` is where the programs for transports keep their files.
 - **A debug log**, which `-debug-log <file>` writes, names your guard and the other relays used. That can show which onion services you visited, so do not publish it.
 
 Where memory is limited, as in a container, allow at least 96 MB. With 64 MB, set the environment variable `GOMEMLIMIT=48MiB`, or the client may be killed when it renews the list of relays.
 
-## Packages
+## Library
 
 The packages are building blocks, and some protections exist only if a program puts them together as the [example](../socks/example_test.go) does. It is a complete program that fetches a page through Tor, so start from it.
 
