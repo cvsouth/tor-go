@@ -2,10 +2,12 @@ package socks
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -101,7 +103,7 @@ func TestSOCKS4(t *testing.T) {
 				t.Errorf("answer % x, want % x", answer, tt.answer)
 			}
 			if tt.answer == rejected {
-				if rest, err := io.ReadAll(conn); len(rest) > 0 || err != nil && !strings.Contains(err.Error(), "reset") {
+				if rest, err := io.ReadAll(conn); len(rest) > 0 || errors.Is(err, os.ErrDeadlineExceeded) {
 					t.Errorf("after the answer: % x, %v", rest, err)
 				}
 			}

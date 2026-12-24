@@ -42,7 +42,7 @@ func Example() {
 	builder := &circuitBuilder{consensus: consensus}
 	builder.guards.Dir = state
 	// Otherwise a guard that keeps going silent would never count as failing.
-	builder.links.OnSilent = func(relay link.Relay, opened time.Time) { builder.guards.Silent(relay.Identity, opened) }
+	builder.links.OnSilent = func(relay link.Relay, opened time.Time) { builder.guards.Silent(relay.Identity, relay.Addr, opened) }
 	builder.links.SetParams(consensus.Params)
 	pool := circpool.NewPool(builder, circpool.PoolConfig{})
 	defer pool.Close()
@@ -166,7 +166,7 @@ func (b *circuitBuilder) Build() (*circuit.Circuit, io.Closer, error) {
 		defer share.Release()
 		return circ.Destroy()
 	})
-	if !b.guards.Succeeded(guard.Identity) {
+	if !b.guards.Succeeded(guard) {
 		return nil, nil, errors.Join(errors.New("a better guard may work again"), closer.Close())
 	}
 	circ.ExtendByEd25519ID = b.consensus.ExtendByEd25519ID()
@@ -189,13 +189,13 @@ func (b *circuitBuilder) connect(guard *pathselect.FirstHop) (*circuit.Circuit, 
 		Ed25519ID: guard.Ed25519ID,
 	}, nil)
 	if err != nil {
-		b.guards.Failed(guard.Identity, began)
+		b.guards.Failed(guard, began)
 		return nil, nil, err
 	}
 	circ, err := circuit.Create(share.Link, relayInfo(guard.Relay), nil)
 	if err != nil {
 		if share.CreateFailed() {
-			b.guards.Failed(guard.Identity, began)
+			b.guards.Failed(guard, began)
 		}
 		share.Release()
 		return nil, nil, err
