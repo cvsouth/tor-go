@@ -123,18 +123,7 @@ func directoryAuthorities(overIPv6 bool, logger *slog.Logger) []dirServer {
 	for i := range auths {
 		auth := &auths[i]
 		servers[i] = dirServer{name: "authority " + auth.Nickname, authority: true, connect: func() (*circuit.Circuit, io.Closer, error) {
-			if overIPv6 {
-				circ, l, err := directory.BootstrapCircuitIPv6(auth, logger)
-				if err != nil {
-					return nil, nil, fmt.Errorf("bootstrap circuit over IPv6: %w", err)
-				}
-				return circ, l, nil
-			}
-			relayInfo, err := directory.FetchAuthorityDescriptor(auth)
-			if err != nil {
-				return nil, nil, fmt.Errorf("fetch descriptor: %w", err)
-			}
-			circ, l, err := directory.BootstrapCircuit(auth, relayInfo, logger)
+			circ, l, err := directory.BootstrapCircuit(auth, overIPv6, logger)
 			if err != nil {
 				return nil, nil, fmt.Errorf("bootstrap circuit: %w", err)
 			}

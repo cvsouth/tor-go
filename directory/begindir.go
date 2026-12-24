@@ -9,13 +9,11 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/cvsouth/tor-go/circuit"
-	"github.com/cvsouth/tor-go/internal/outgoing"
 	"github.com/cvsouth/tor-go/stream"
 )
 
@@ -27,7 +25,6 @@ import (
 const (
 	fetchIdleTimeout = 20 * time.Second
 	fetchTimeout     = 10 * time.Minute
-	directTimeout    = 30 * time.Second // for a request without a circuit
 	maxHeaderBytes   = 64 * 1024
 )
 
@@ -104,24 +101,6 @@ func httpRequest(urlPath, addr string, anonymous bool, held heldConsensus) []byt
 type statusError int
 
 func (s statusError) Error() string { return fmt.Sprintf("HTTP %d", int(s)) }
-
-// fetchDirect is FetchViaBeginDir without a circuit: it connects to the directory
-// port at addr. It does not use net/http, whose requests name Go as the client.
-func fetchDirect(addr, urlPath string, maxResponseBytes int) ([]byte, error) {
-	deadline := time.Now().Add(directTimeout)
-	conn, err := outgoing.TCP(&net.Dialer{Deadline: deadline}, addr)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = conn.Close() }()
-	if err := conn.SetDeadline(deadline); err != nil {
-		return nil, err
-	}
-	if _, err := conn.Write(httpRequest(urlPath, addr, false, heldConsensus{})); err != nil {
-		return nil, fmt.Errorf("write HTTP request: %w", err)
-	}
-	return readHTTPResponse(bufio.NewReader(conn), urlPath, maxResponseBytes)
-}
 
 // timedReader reads from a stream and closes it, which ends a blocked read,
 // when nothing arrives for fetchIdleTimeout or when the deadline passes.

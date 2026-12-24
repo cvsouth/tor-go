@@ -90,11 +90,7 @@ func loadConsensus(cache *directory.Cache) (*directory.Consensus, error) {
 	}
 
 	authority := directory.DirAuthorities[rand.N(len(directory.DirAuthorities))]
-	info, err := directory.FetchAuthorityDescriptor(&authority)
-	if err != nil {
-		return nil, err
-	}
-	circ, l, err := directory.BootstrapCircuit(&authority, info, nil)
+	circ, l, err := directory.BootstrapCircuit(&authority, false, nil)
 	if err != nil {
 		return nil, err
 	}

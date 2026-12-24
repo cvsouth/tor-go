@@ -112,7 +112,7 @@ func newBridgeNet(t *testing.T, bridges int) *bridgeNet {
 
 // trustBridgeNet has this process accept the documents of a bridgeNet, and none of others.
 func trustBridgeNet() {
-	directory.DirAuthorities = []directory.DirAuthority{{Nickname: "auth", Address: "192.0.2.77", ORPort: 443, DirPort: 80}}
+	directory.DirAuthorities = []directory.DirAuthority{{Nickname: "auth", Address: "192.0.2.77", ORPort: 443}}
 	validateSignatures = func(text string, _ []directory.KeyCert) error {
 		if !strings.HasPrefix(text, "network-status-version 3 microdesc\n") {
 			return errors.New("not signed")
@@ -765,13 +765,9 @@ func TestDialOnlyBridges(t *testing.T) {
 			_, err := c.createFirstHop(&pathselect.FirstHop{Relay: guard, Addr: other.line().Addr})
 			return err
 		},
-		"OR port of an authority": func() error {
-			auth := &directory.DirAuthority{Address: guard.Address, ORPort: guard.ORPort}
-			_, _, err := directory.BootstrapCircuit(auth, relayInfoFromConsensus(guard), c.logger)
-			return err
-		},
-		"directory port of an authority": func() error {
-			_, err := directory.FetchAuthorityDescriptor(&directory.DirAuthority{Address: guard.Address, DirPort: guard.ORPort})
+		"authority": func() error {
+			auth := &directory.DirAuthority{Address: guard.Address, ORPort: guard.ORPort, Fingerprint: guard.Identity}
+			_, _, err := directory.BootstrapCircuit(auth, false, c.logger)
 			return err
 		},
 	} {
@@ -782,8 +778,8 @@ func TestDialOnlyBridges(t *testing.T) {
 	if got := other.conns.Load(); got != 0 {
 		t.Errorf("the client made %d connections to a relay that is not its bridge", got)
 	}
-	if got := len(c.dialed); got != 3 {
-		t.Errorf("the other tests would have noticed %d of 3 attempts", got)
+	if got := len(c.dialed); got != 2 {
+		t.Errorf("the other tests would have noticed %d of 2 attempts", got)
 	}
 	c.dialed = nil
 	if _, err := c.fetchDescriptor(bridge.line().Addr, nil); err == nil || bridge.conns.Load() != 1 {
