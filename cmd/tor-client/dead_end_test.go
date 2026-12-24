@@ -62,7 +62,7 @@ func TestWhatMakesDeadEnd(t *testing.T) {
 	}
 	for name, tt := range map[string]struct {
 		answer func(n int, relay [20]byte) extendAnswer // for the nth circuit
-		silent bool                                     // whether the bridge ignores all from the first circuit on
+		silent bool                                     // whether the link stops working with each circuit
 		want   bool
 	}{
 		"bridge refuses":                 {always(extendRefused), false, true},
@@ -87,30 +87,38 @@ func TestWhatMakesDeadEnd(t *testing.T) {
 					line: bridge.Line{Addr: addr, Identity: relay.Identity}, identity: relay.Identity, relay: &relay, asked: timeOfDay(),
 				}}
 				cb.guards.Bridges = []netip.AddrPort{addr}
-				var silent atomic.Bool
-				log.guard.onCell = func(int32, cell.Cell) bool { return silent.Load() }
+				var broken atomic.Int32 // this link and those before it
+				log.guard.onCell = func(link int32, _ cell.Cell) bool { return link <= broken.Load() }
 				circuits := 0
 				log.answer = func(path [][20]byte) extendAnswer {
 					if len(path) > 1 {
 						return extendWorks
 					}
-					silent.Store(tt.silent)
+					if tt.silent {
+						broken.Store(log.guard.conns.Load())
+					}
 					circuits++
 					return tt.answer(circuits-1, path[0])
 				}
 
 				var err error
-				for range 6 { // Circuits for onion services have only 4 second relays
+				const builds = 30 // so that all of the 4 second relays for onion services get their turn
+				for range builds {
 					built, buildErr := cb.BuildCircuit(nil)
 					if buildErr != nil {
 						err = cb.withAdvice(buildErr)
 					} else {
 						_ = built.LinkCloser.Close()
 					}
-					time.Sleep(time.Minute)
+					if time.Sleep(time.Minute); !tt.want && cb.guards.DeadEnds() {
+						t.Fatalf("after %d circuits the bridge counts as a dead end", circuits)
+					}
 				}
-				if got := cb.guards.DeadEnds(); got != tt.want {
+				if got := cb.guards.DeadEnds(); got != tt.want || circuits < 4 {
 					t.Errorf("after %d circuits the bridge counts as a dead end: %v", circuits, got)
+				}
+				if tt.want && circuits > 2*builds { // One is enough to see whether it still is one
+					t.Errorf("the client has tried %d circuits in %d builds", circuits, builds)
 				}
 				const advice = "the bridge can be reached, but does not get through to the Tor network"
 				if err == nil || strings.Contains(err.Error(), advice) != tt.want {

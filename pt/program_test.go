@@ -43,7 +43,8 @@ func transportProgram(mode string) {
 		os.Exit(3)
 	case "is Tor":
 		fmt.Println("Dec 24 04:26:54.700 [notice] Tor 0.4.9.18 running on Linux with Libevent 2.1.12-stable.")
-		time.Sleep(time.Minute) // It does not look at its input
+		signal.Ignore(syscall.SIGTERM) // It does not look at its input either
+		time.Sleep(time.Minute)
 	case "says nothing":
 		time.Sleep(time.Minute)
 	case "slow":

@@ -195,13 +195,17 @@ func TestWrongProgram(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			startTimeout = tt.timeout
 			p, logs := startTest(t, mode)
+			if mode == "is Tor" {
+				waitFor(t, "line of Tor", func() bool { return strings.Contains(logs.String(), "[notice] Tor ") })
+			}
 			began := time.Now()
 			_, err := p.Dial(new(net.Dialer), "fake", bridgeAddr, "")
 			if err == nil || !strings.Contains(err.Error(), "not a program for pluggable transports") {
 				t.Errorf("error is %v", err)
 			}
-			if took := time.Since(began); took > readyTimeout/2 {
-				t.Errorf("it took %v", took)
+			// The steps for other programs would take 2 seconds, in which Tor could connect.
+			if took := time.Since(began); took > startTimeout+3*stopTimeout/2 || mode == "is Tor" && took > 3*stopTimeout/2 {
+				t.Errorf("it took %v to end the program", took)
 			}
 			select {
 			case <-p.ended:

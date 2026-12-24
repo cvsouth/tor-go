@@ -56,7 +56,7 @@ type Program struct {
 	cancel func()
 	ended  chan struct{} // Closed when it has
 
-	speaks atomic.Bool // Whether it has begun to speak the protocol since it was started
+	speaks atomic.Bool // Whether it has begun to speak the protocol, now or before
 
 	mu      sync.Mutex
 	wrong   error                     // Set if it was ended for good because of errWrongProgram
@@ -128,7 +128,6 @@ func (p *Program) run() error {
 		}
 	}}
 	cmd.Stderr = &lineWriter{line: p.logLine}
-	p.speaks.Store(false)
 	defer time.AfterFunc(startTimeout, func() {
 		if err := p.checkReady(); err != nil {
 			cancel(err)
