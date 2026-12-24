@@ -82,7 +82,7 @@ func (c *deadlineConn) readWithin(d time.Duration, p []byte) (int, error) {
 	if deadline.After(c.handshakeEnd) {
 		deadline = c.handshakeEnd
 	}
-	_ = c.Conn.SetReadDeadline(deadline)
+	_ = c.SetReadDeadline(deadline)
 	return c.Conn.Read(p)
 }
 
