@@ -42,6 +42,16 @@ const (
 	// maxUnresolved is for how many hosts an exit may fail to resolve the name
 	// before it is taken to be unable to resolve any.
 	maxUnresolved = 3
+
+	// maxSilence is how long an exit may leave streams to a host without an answer
+	// before they go on another circuit. C Tor waits as long.
+	maxSilence = 10 * time.Second
+	// maxUnanswered is for how many hosts it may do so, if it answers for no others,
+	// before it is taken to be dead.
+	maxUnanswered = 3
+	// maxMoves is after how many exits without an answer it is taken to be the host
+	// that is dead.
+	maxMoves = 3
 )
 
 // ErrNoExit is returned for a stream to a port that no exit allows.
@@ -105,14 +115,37 @@ type assignment struct {
 	// unresolved has the hosts whose names its exit could not resolve. The value
 	// is whether another exit could.
 	unresolved map[string]bool
-	unused     chan struct{} // closed to have watch destroy the circuit
+	answered   time.Time          // when its exit last answered a stream
+	unanswered map[string]silence // the hosts for which it did not
+	unused     chan struct{}      // closed to have watch destroy the circuit
+}
+
+// silence is what is known of a host for which an exit did not answer.
+type silence struct {
+	since time.Time // when the first stream without an answer was begun
+	moved bool      // whether streams to the host go on other circuits now
 }
 
 // takes reports whether the stream can be put on the circuit, as far as its exit
 // is concerned.
 func (u *assignment) takes(req Request) bool {
 	return isCircuitHealthy(u.circ) && u.serves(req.Port) && !u.refused[req.destination()] &&
-		!slices.Contains(req.Avoid, u.circ)
+		!u.unanswered[req.Host].moved && !slices.Contains(req.Avoid, u.circ)
+}
+
+// silent reports whether the exit seems to be dead: for some time it has not answered for
+// several hosts, nor for any other. A single host may be dead itself.
+func (u *assignment) silent() bool {
+	hosts, first := 0, time.Now()
+	for _, s := range u.unanswered {
+		if s.since.After(u.answered) {
+			hosts++
+			if s.since.Before(first) {
+				first = s.since
+			}
+		}
+	}
+	return hosts >= maxUnanswered && time.Since(first) >= maxSilence
 }
 
 // use notes that a stream is about to be opened on the circuit.
@@ -171,6 +204,9 @@ type Assigner struct {
 	// exits resolve no names. An application can ask for such destinations without
 	// end, which must not keep others from getting a circuit for their port.
 	otherExits budget
+	// silentExits is for replacing circuits whose exits do not answer. All that is asked
+	// for may be dead, which must not use up the others.
+	silentExits budget
 }
 
 // budget limits how often something is done.
@@ -345,6 +381,66 @@ func (a *Assigner) Opened(circ *circuit.Circuit) {
 	if u := a.find(circ); u != nil {
 		u.use()
 		maps.DeleteFunc(u.unresolved, func(_ string, resolvable bool) bool { return !resolvable })
+	}
+}
+
+// Unanswered reports that the exit of circ had not answered a stream for req, begun at the
+// given time, when its caller stopped waiting. That can be the fault of the host or, if the
+// caller waited only briefly, of nobody. Once the host has been without an answer for 10
+// seconds, streams to it are given another circuit; others are not affected. After several
+// different hosts without any answer in between, circ gets no new streams at all.
+func (a *Assigner) Unanswered(req Request, circ *circuit.Circuit, begun time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	u := a.find(circ)
+	if u == nil {
+		return
+	}
+	s, known := u.unanswered[req.Host]
+	if !known || begun.Before(s.since) {
+		s.since = begun
+	}
+	s.moved = s.moved || time.Since(s.since) >= maxSilence
+	u.unanswered[req.Host] = s
+
+	circuits := a.mapping[req.key()]
+	moves := 0
+	for _, other := range circuits {
+		if other.unanswered[req.Host].moved {
+			moves++
+		}
+	}
+	if moves >= maxMoves {
+		// Do not build more circuits for this host. It can use the same ones again.
+		for _, other := range circuits {
+			delete(other.unanswered, req.Host)
+		}
+	}
+	// There is a limit, because all of the hosts may be dead.
+	if u.silent() && a.silentExits.take() {
+		a.retire(u)
+	}
+}
+
+// Answered reports that the exit of circ has answered a stream for req. If the stream was
+// opened, exits that did not answer for the same host, nor for any other since, are to
+// blame for that. Their circuits get no new streams.
+func (a *Assigner) Answered(req Request, circ *circuit.Circuit, opened bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	u := a.find(circ)
+	if u == nil {
+		return
+	}
+	u.answered = time.Now()
+	delete(u.unanswered, req.Host)
+	if !opened {
+		return
+	}
+	for _, other := range slices.Clone(a.mapping[req.key()]) {
+		if s := other.unanswered[req.Host]; s.moved && s.since.After(other.answered) {
+			a.retire(other)
+		}
 	}
 }
 
@@ -569,6 +665,7 @@ func (a *Assigner) add(req Request, entry *poolEntry, extra bool) *assignment {
 		refused:   make(map[destination]bool),
 
 		unresolved: make(map[string]bool),
+		unanswered: make(map[string]silence),
 		unused:     make(chan struct{}),
 	}
 	a.circuits[u] = struct{}{}
