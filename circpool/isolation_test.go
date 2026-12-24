@@ -469,11 +469,9 @@ func TestExitThatResolvesNoNamesIsGivenUp(t *testing.T) {
 			a := testAssigner(t, &mockBuilder{}, PoolConfig{Size: 1})
 			req := Request{Host: "good.com", Port: 443, Isolation: isolation}
 			circ := assign(t, a, req)
-			if tt.resolvable {
-				a.mu.Lock()
-				a.otherExits = budget{replenished: time.Now()} // the limit is not for exits that are proven to be bad
-				a.mu.Unlock()
-			}
+			a.mu.Lock()
+			a.otherExits = budget{replenished: time.Now()} // is for others
+			a.mu.Unlock()
 			for _, host := range tt.hosts {
 				a.Unresolved(Request{Host: host, Port: 443, Isolation: isolation}, circ, tt.resolvable)
 				if tt.works {
@@ -487,6 +485,69 @@ func TestExitThatResolvesNoNamesIsGivenUp(t *testing.T) {
 	}
 }
 
+// TestCircuitsAreNotReplacedAtWill checks that a circuit is given up at once for what its exit
+// does not do, but no other one with the same isolation in the next 10 minutes. Whoever has a
+// server decides which exits it answers, and could get others to an exit of its choice.
+func TestCircuitsAreNotReplacedAtWill(t *testing.T) {
+	for name, fail := range map[string]func(a *Assigner, req Request, circ *circuit.Circuit){
+		"names": func(a *Assigner, req Request, circ *circuit.Circuit) {
+			for i := range maxUnresolved {
+				req.Host = fmt.Sprintf("name%d.com", i)
+				a.Unresolved(req, circ, true)
+			}
+		},
+		"no answers": func(a *Assigner, req Request, circ *circuit.Circuit) {
+			for i := range maxUnanswered {
+				req.Host = fmt.Sprintf("host%d.com", i)
+				a.Unanswered(req, circ, time.Now().Add(-maxSilence))
+			}
+		},
+		"no answer, but to another exit": func(a *Assigner, req Request, circ *circuit.Circuit) {
+			req.Host = "host.com"
+			assign(t, a, req)
+			a.Unanswered(req, circ, time.Now().Add(-maxSilence))
+			req.Avoid = []*circuit.Circuit{circ}
+			a.Answered(req, assign(t, a, req), true)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := NewPool(&mockBuilder{}, PoolConfig{Size: 1, MaxAge: 10 * time.Minute})
+				defer p.Close()
+				a := NewAssigner(p)
+				replaced := func(isolation string) bool {
+					req := Request{Host: "good.com", Isolation: isolation}
+					circ := assign(t, a, req)
+					fail(a, req, circ)
+					return assign(t, a, req) != circ
+				}
+				for _, isolation := range []string{"", "alice", "bob"} {
+					if !replaced(isolation) {
+						t.Errorf("isolation %q: a circuit whose exit does not work was kept", isolation)
+					}
+					if replaced(isolation) {
+						t.Errorf("isolation %q: another one was given up right after it", isolation)
+					}
+				}
+				time.Sleep(p.config.MaxAge - time.Second)
+				if replaced("alice") {
+					t.Error("another one was given up too early")
+				}
+				time.Sleep(time.Second + sweepInterval)
+				if !replaced("alice") {
+					t.Error("no other one was given up after a while")
+				}
+				time.Sleep(p.config.MaxAge + sweepInterval)
+				a.mu.Lock()
+				defer a.mu.Unlock()
+				if len(a.replaced) != 0 {
+					t.Errorf("%d isolations are still remembered", len(a.replaced))
+				}
+			})
+		})
+	}
+}
+
 func TestNamesThatDoNotExistDoNotReplaceCircuitsForEver(t *testing.T) {
 	builder := &mockBuilder{}
 	a := testAssigner(t, builder, PoolConfig{Size: 1})
@@ -494,7 +555,7 @@ func TestNamesThatDoNotExistDoNotReplaceCircuitsForEver(t *testing.T) {
 		req := Request{Host: fmt.Sprintf("missing%d.com", i)}
 		a.Unresolved(req, assign(t, a, req), false)
 	}
-	if n := builder.builtCount(); n > addBurst+2 { // the first one, and one that is ready
+	if n := builder.builtCount(); n > 3 { // the first one, one in its place, and one that is ready
 		t.Errorf("built %d circuits", n)
 	}
 }
@@ -612,7 +673,7 @@ func TestDeadHostsDoNotReplaceCircuitsForEver(t *testing.T) {
 		hosts, limit int
 	}{
 		{1, maxMoves + 1}, // One is ready
-		{1000, 1 + addBurst + 1},
+		{1000, 3},         // The first one, one in its place, and one that is ready
 	} {
 		for _, isolation := range []string{"", "alice"} {
 			builder := &mockBuilder{}
