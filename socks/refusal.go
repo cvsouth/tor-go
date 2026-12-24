@@ -11,25 +11,25 @@ type refusal string
 func (r refusal) Error() string { return string(r) }
 
 const (
-	errHTTP     refusal = "this is not an HTTP proxy: set the application to use it as a SOCKS5 proxy"
-	errProtocol refusal = "it is not a valid SOCKS request"
+	errWebServer refusal = "it is a request to a web server, not to a proxy: an application may have a wrong " +
+		"setting, or a web page may be looking for programs on this computer"
+	errBadHTTP  refusal = "it is not a valid HTTP request"
+	errLongHTTP refusal = "the headers of the HTTP request are too long"
+	errNoLength refusal = "an HTTP request with a body has to give its length"
+	errScheme   refusal = "only pages with http:// can be requested like this: for others the application " +
+		"has to ask for a connection (CONNECT)"
+	errTorField refusal = "Tor's own HTTP headers only work with CONNECT: Proxy-Authorization can be used instead"
+	errRPC      refusal = "Arti's RPC is not supported"
+	errProtocol refusal = "it is neither a valid SOCKS request nor one to an HTTP proxy"
 	errNoMethod refusal = "the application offers no supported authentication method"
 	errExtended refusal = "unsupported format of extended SOCKS credentials"
 	errCommand  refusal = "only TCP connections and lookups of names are supported, " +
 		"not UDP, incoming connections or lookups of addresses"
 	errBadHost      refusal = "not a valid host name or IP address"
-	errNoPort       refusal = "there is no port 0 to connect to"
+	errNoPort       refusal = "it has no port to connect to, or port 0"
 	errInternalHost refusal = "internal addresses cannot be reached through Tor"
 	errOnionLookup  refusal = "a .onion name has no address to look up: the application has to connect to the name"
 )
-
-// wrongProtocol returns the refusal for a connection that does not begin like SOCKS.
-func wrongProtocol(first byte) refusal {
-	if 'A' <= first && first <= 'Z' { // GET, CONNECT and so on
-		return errHTTP
-	}
-	return errProtocol
-}
 
 // logNoRequest logs why a connection ended without a request that the server accepts.
 // Applications can repeat a refused request for ever, so each reason is only a warning
