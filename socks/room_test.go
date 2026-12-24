@@ -106,8 +106,16 @@ func TestGoneApplicationsMakeRoom(t *testing.T) {
 				t.Fatal(err)
 			}
 			_ = c.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
-			_, _ = c.Write(make([]byte, 10_000_000))
+			sent, start := 0, time.Now()
+			for err == nil { // in pieces, as browsers do
+				var n int
+				n, err = c.Write(make([]byte, 64<<10))
+				sent += n
+			}
 			_ = c.Close()
+			if took := time.Since(start); took > 5*time.Second {
+				t.Fatalf("it took %v to send %d bytes and close the connection", took, sent)
+			}
 		},
 		"no request": func(t *testing.T, proxy string) {
 			c, err := net.Dial("tcp", proxy)
