@@ -30,7 +30,7 @@ import (
 )
 
 func main() {
-	socksAddr := flag.String("socks-addr", "127.0.0.1:9050", "accept SOCKS connections at this loopback `address`")
+	socksAddr := flag.String("socks-addr", "127.0.0.1:9050", "accept connections from applications that use SOCKS or an HTTP proxy at this loopback `address`")
 	debugLog := flag.String("debug-log", "", "write a debug log to `file`. It names your guard and the other relays used, which can show which onion services you visited")
 	onionAuthDir := flag.String("onion-auth-dir", "", "read your keys for onion services with client authorization from the files in `directory`, which have the format of C Tor's ClientOnionAuthDir")
 	onionAuthKey := flag.String("onion-auth-key", "", "print your public key for the onion service with this `address`, which its owner needs to let you in, and exit. If there is no key in -onion-auth-dir, one is made")
