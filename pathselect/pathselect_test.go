@@ -13,7 +13,7 @@ func testConsensus() *directory.Consensus {
 		BandwidthWeights: map[string]int64{
 			"Wgg": 5869, "Wgd": 5869, "Wgm": 5869,
 			"Wmg": 4131, "Wmm": 10000, "Wme": 10000, "Wmd": 4131,
-			"Wee": 10000, "Web": 10000, "Wed": 10000, "Wem": 10000,
+			"Wee": 10000, "Weg": 10000, "Wed": 10000, "Wem": 10000,
 		},
 	}
 
@@ -237,7 +237,7 @@ func TestSelectDirCache(t *testing.T) {
 
 	c := &directory.Consensus{Relays: []directory.Relay{guard, cache, noDir, stopped, noKey}}
 	for wbg, want := range map[int64]*directory.Relay{10000: &guard, 0: &cache} {
-		c.BandwidthWeights = map[string]int64{"Wbg": wbg}
+		c.BandwidthWeights = map[string]int64{"Wbd": 10000, "Wbg": wbg, "Wbe": 10000, "Wbm": 10000}
 		got, err := SelectDirCache(c)
 		if err != nil {
 			t.Fatal(err)
@@ -268,6 +268,66 @@ func TestSelectMiddle(t *testing.T) {
 		}
 		if middle.Identity == exit.Identity {
 			t.Fatal("middle is same as exit")
+		}
+	}
+}
+
+// TestSelectionByWeight checks that the choice for a position goes by its own weights: of two
+// relays, the one that has a weight there is always chosen.
+func TestSelectionByWeight(t *testing.T) {
+	both := testRelay(1, 1000, directory.RelayFlags{Guard: true, Exit: true, V2Dir: true})
+	guard := testRelay(2, 1000, directory.RelayFlags{Guard: true, V2Dir: true})
+	exit := testRelay(3, 1000, directory.RelayFlags{Exit: true, V2Dir: true})
+	badExit := testRelay(4, 1000, directory.RelayFlags{Exit: true, BadExit: true, V2Dir: true})
+	other := testRelay(5, 1000, directory.RelayFlags{V2Dir: true})
+	far := testRelay(100, 1000, directory.RelayFlags{})
+
+	selectExit := func(c *directory.Consensus) (*directory.Relay, error) { return SelectExit(c) }
+	selectGuard := func(c *directory.Consensus) (*directory.Relay, error) { return SelectGuard(c, &far) }
+	selectMiddle := func(c *directory.Consensus) (*directory.Relay, error) { return SelectMiddle(c, &far, &far) }
+	selectDirCache := func(c *directory.Consensus) (*directory.Relay, error) { return SelectDirCache(c) }
+	selectFirst := func(c *directory.Consensus) (*directory.Relay, error) {
+		hop, err := new(Guards).Select(c, nil)
+		if err != nil {
+			return nil, err
+		}
+		return hop.Relay, nil
+	}
+	for _, tt := range []struct {
+		position string
+		choose   func(*directory.Consensus) (*directory.Relay, error)
+		weight   string // The only one that is not 0
+		want     directory.Relay
+		others   []directory.Relay
+	}{
+		{"exit", selectExit, "Wed", both, []directory.Relay{exit}},
+		{"exit", selectExit, "Wee", exit, []directory.Relay{both}},
+		{"guard", selectGuard, "Wgd", both, []directory.Relay{guard}},
+		{"guard", selectGuard, "Wgg", guard, []directory.Relay{both}},
+		{"first hop", selectFirst, "Wgd", both, []directory.Relay{guard}},
+		{"first hop", selectFirst, "Wgg", guard, []directory.Relay{both}},
+		{"middle", selectMiddle, "Wmd", both, []directory.Relay{guard, exit, badExit, other}},
+		{"middle", selectMiddle, "Wmg", guard, []directory.Relay{both, exit, badExit, other}},
+		{"middle", selectMiddle, "Wme", exit, []directory.Relay{both, guard, badExit, other}},
+		{"middle", selectMiddle, "Wmm", badExit, []directory.Relay{both, guard, exit}},
+		{"directory", selectDirCache, "Wbd", both, []directory.Relay{guard, exit, badExit, other}},
+		{"directory", selectDirCache, "Wbg", guard, []directory.Relay{both, exit, badExit, other}},
+		{"directory", selectDirCache, "Wbe", exit, []directory.Relay{both, guard, badExit, other}},
+		{"directory", selectDirCache, "Wbm", badExit, []directory.Relay{both, guard, exit}},
+	} {
+		c := &directory.Consensus{BandwidthWeights: make(map[string]int64), Relays: append(tt.others, tt.want)}
+		for _, kind := range "dgem" {
+			c.BandwidthWeights[tt.weight[:2]+string(kind)] = 0
+		}
+		c.BandwidthWeights[tt.weight] = 10000
+		for range 20 {
+			got, err := tt.choose(c)
+			if err != nil {
+				t.Fatalf("%s by %s: %v", tt.position, tt.weight, err)
+			}
+			if got.Identity != tt.want.Identity {
+				t.Fatalf("%s by %s: chose relay %d, want %d", tt.position, tt.weight, got.Identity[0], tt.want.Identity[0])
+			}
 		}
 	}
 }

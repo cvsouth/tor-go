@@ -505,11 +505,12 @@ func (s *Guards) fill(consensus *directory.Consensus, listed map[relayID]*direct
 
 	var candidates []*directory.Relay
 	var weights []int64
+	weight := consensus.WeightedBandwidth(directory.AsGuard)
 	for i := range consensus.Relays {
 		r := &consensus.Relays[i]
 		if canBeGuard(r) && s.find(r.Identity) == nil {
 			candidates = append(candidates, r)
-			weights = append(weights, guardWeight(consensus, r))
+			weights = append(weights, weight(r))
 		}
 	}
 	for ; missing > 0 && len(candidates) > 0; missing-- {
