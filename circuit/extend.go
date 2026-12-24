@@ -63,7 +63,7 @@ func (c *Circuit) Extend(relayInfo *descriptor.RelayInfo, logger *slog.Logger) e
 
 	c.Link.StartPadding()
 	if err := request(c.Link, func() error { return c.sendExtend2(extend2Payload) }); err != nil {
-		return fmt.Errorf("send EXTEND2: %w", err)
+		return fmt.Errorf("send EXTEND2: %w: %w", ErrNoAnswer, err)
 	}
 
 	logger.Debug("sent EXTEND2", "to", relayInfo.Address)

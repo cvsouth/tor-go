@@ -36,6 +36,7 @@ const avoidSecondLayer = time.Hour
 type Vanguards struct {
 	mu          sync.Mutex
 	secondLayer []vanguard
+	slow        map[[20]byte]int     // See Slow
 	consensus   *directory.Consensus // The latest one that Select was given
 }
 
@@ -75,9 +76,24 @@ func (v *Vanguards) Select(consensus *directory.Consensus, guard [20]byte, targe
 	return second, third, nil
 }
 
-// Failed notes that a circuit could not be extended from the guard to its second
-// relay, or that it takes long. The relay stays in the second layer, as anyone who can
-// make it fail could otherwise have the client draw new ones until one is theirs.
+// Slow adds n to the number of circuits that are taking long to be extended from the guard
+// to this second relay. Others are preferred only while there are any, because this need not
+// be the relay's fault: anyone who can hold up the client's traffic can make it look slow.
+func (v *Vanguards) Slow(second [20]byte, n int) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.slow == nil {
+		v.slow = make(map[[20]byte]int)
+	}
+	if v.slow[second] += n; v.slow[second] == 0 {
+		delete(v.slow, second)
+	}
+}
+
+// Failed notes that a circuit could not be extended from the guard to its second relay,
+// and that the link to the guard is not to blame. The relay stays in the second layer, as
+// anyone who can make it fail could otherwise have the client draw new ones until one is
+// theirs.
 func (v *Vanguards) Failed(second [20]byte) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -98,7 +114,7 @@ func (v *Vanguards) selectSecond(consensus *directory.Consensus, avoid [][20]byt
 	for _, g := range v.secondLayer {
 		switch {
 		case !g.relay.HasNtorKey || slices.Contains(avoid, g.relay.Identity):
-		case time.Since(g.failedAt) < avoidSecondLayer:
+		case time.Since(g.failedAt) < avoidSecondLayer || v.slow[g.relay.Identity] > 0:
 			failed = append(failed, g.relay)
 		default:
 			candidates = append(candidates, g.relay)
