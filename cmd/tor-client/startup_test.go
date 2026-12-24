@@ -136,7 +136,8 @@ func TestStartUpOnRequest(t *testing.T) {
 		{"no network", unreachable, true, time.Second, 20, 21, withoutBridges, 0},
 		{"wrong clock", &clockError{}, false, time.Second, 20, 100, withoutBridges, minRefreshRetry},
 		{"asks all the time, bridges", unreachable, false, time.Second, 2300, 3610, withBridges, 10 * time.Second},
-		{"wrong clock, bridges", &clockError{}, false, time.Second, 20, 100, withBridges, minRefreshRetry},
+		// By chance, one run in 1,100 has more than 100. If requests counted, it would be 540.
+		{"wrong clock, bridges", &clockError{}, false, time.Second, 20, 200, withBridges, minRefreshRetry},
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			start, requests := time.Now(), newAppRequests()
