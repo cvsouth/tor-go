@@ -120,6 +120,7 @@ func TestStartUpOnRequest(t *testing.T) {
 		{"no network", unreachable, true, time.Second, 20, 21, minRefreshRetry},
 		{"wrong clock", &clockError{}, false, time.Second, 20, 100, minRefreshRetry},
 		{"asks all the time, bridges", unreachable, false, time.Second, 2300, 3601, bridgeRetry},
+		{"wrong clock, bridges", &clockError{}, false, time.Second, 20, 100, bridgeRetry},
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			start, requests := time.Now(), newAppRequests()
@@ -129,7 +130,11 @@ func TestStartUpOnRequest(t *testing.T) {
 			go func() {
 				defer close(requests.started)
 				startUp(func() error {
-					if wait := time.Since(last); wait < tc.least && !tc.offline {
+					least := tc.least
+					if tc.err != unreachable { // Then an attempt only repeats the download
+						least = minRefreshRetry
+					}
+					if wait := time.Since(last); wait < least && !tc.offline {
 						t.Errorf("%s: two attempts within %v", tc.name, wait)
 					}
 					last = time.Now()

@@ -101,6 +101,9 @@ func startUp(try func() error, online func() bool, requests *appRequests, least 
 			retry = 0 // the attempt reached nobody, so it does not count
 		} else {
 			retry = randomRetry(retry, least)
+			if !worthRepeating(err) {
+				retry = max(retry, minRefreshRetry)
+			}
 			wait, change = retry, requests.callForRetry(err, least)
 		}
 		fmt.Print(hideRelays(notReady(err, offline, wait, least)))
