@@ -680,7 +680,7 @@ func TestDNSLookupEndsWithTheServer(t *testing.T) {
 
 func TestDNSCloseBeforeTheClientIsReady(t *testing.T) {
 	ready, waiting := make(chan struct{}), make(chan struct{})
-	defer close(ready)
+	t.Cleanup(func() { close(ready) }) // after startDNS has seen ServeDNS return
 	s := &Server{WaitReady: func() error {
 		close(waiting)
 		<-ready
