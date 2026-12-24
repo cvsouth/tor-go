@@ -52,6 +52,23 @@ type Relay struct {
 	IPv6Policy   string   // The same for IPv6 addresses; empty if it allows none, or until known
 }
 
+// IPv4AddrPort returns the address and OR port for connections over IPv4. The result is
+// not valid if the relay has none.
+func (r *Relay) IPv4AddrPort() netip.AddrPort {
+	if ip, err := netip.ParseAddr(r.Address); err == nil && ip.Is4() && r.ORPort != 0 {
+		return netip.AddrPortFrom(ip, r.ORPort)
+	}
+	return netip.AddrPort{}
+}
+
+// IPv6AddrPort is IPv4AddrPort for IPv6.
+func (r *Relay) IPv6AddrPort() netip.AddrPort {
+	if r.IPv6.IsValid() && r.IPv6ORPort != 0 {
+		return netip.AddrPortFrom(r.IPv6, r.IPv6ORPort)
+	}
+	return netip.AddrPort{}
+}
+
 // SameFamily reports whether two relays are in the same family, meaning that one
 // operator runs both, so they must not share a path. A family ID proves this. A
 // family list does not, so it only counts if each relay lists the other.

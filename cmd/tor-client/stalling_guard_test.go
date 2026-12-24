@@ -14,6 +14,7 @@ import (
 
 	"github.com/cvsouth/tor-go/cell"
 	"github.com/cvsouth/tor-go/circpool"
+	"github.com/cvsouth/tor-go/pathselect"
 	"github.com/cvsouth/tor-go/stream"
 )
 
@@ -297,7 +298,7 @@ func TestIdleClientSendsPadding(t *testing.T) {
 		}
 
 		guard := &consensus.Relays[len(consensus.Relays)-1]
-		hop, err := n.cb.createFirstHop(guard)
+		hop, err := n.cb.createFirstHop(&pathselect.FirstHop{Relay: guard, Addr: guard.IPv4AddrPort()})
 		if err != nil {
 			t.Fatal(err)
 		}
