@@ -26,7 +26,7 @@ func newSilentNet(t *testing.T) *silentNet {
 
 // silent reports that a link to the guard has gone silent.
 func (n *silentNet) silent(id [20]byte, opened time.Time) {
-	n.guards.Silent(id, n.relay(id).IPv4AddrPort().String(), opened)
+	n.guards.Silent(id, n.hop(id).Addr.String(), opened)
 }
 
 // circuit makes a circuit. It returns the guard, and whether the client uses the circuit.
@@ -258,7 +258,7 @@ func TestGuardsSilentAfterSuspends(t *testing.T) {
 	n := newSilentNet(t)
 	first, _ := n.circuit()
 	n.silent(first, time.Now())
-	if at := n.state(first).silentAt; at.IsZero() || at != at.Round(0) {
+	if at := n.guards.find(first).silentAt; at.IsZero() || at != at.Round(0) {
 		t.Errorf("silence noted at %v, want a time without a monotonic clock reading", at)
 	}
 }

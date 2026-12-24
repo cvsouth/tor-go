@@ -268,6 +268,34 @@ func TestBridgesOutage(t *testing.T) {
 	})
 }
 
+// TestBridgesOverAnyVersion checks that it makes no difference for bridges over which version
+// of IP the client would connect to guards: neither to which one it uses, nor to what it
+// knows about them.
+func TestBridgesOverAnyVersion(t *testing.T) {
+	const always, never, changes = "always", "never", "changes"
+	for _, over := range []string{always, never, changes} {
+		inBridgeTest(t, 6, func(t *testing.T, n *bridgeNet) {
+			overIPv6 := over == always
+			n.guards.OverIPv6 = func() bool {
+				overIPv6 = overIPv6 != (over == changes)
+				return overIPv6
+			}
+			order := n.order()
+			for _, addr := range order[:5] {
+				n.dead[addr] = true
+			}
+			n.timeout = time.Second
+			for range 20 { // In less time than after which it would try the dead ones again
+				n.connect()
+				time.Sleep(time.Second)
+			}
+			if !slices.Equal(n.tried[:min(len(n.tried), 6)], order) || slices.ContainsFunc(n.tried[min(len(n.tried), 6):], func(addr netip.AddrPort) bool { return addr != order[5] }) {
+				t.Errorf("over IPv6: %s: client tried %v, want each of %v once and then the last one", over, n.tried, order)
+			}
+		})
+	}
+}
+
 // TestBridgesSilent checks that a bridge counts as failed when its links keep going silent.
 func TestBridgesSilent(t *testing.T) {
 	inBridgeTest(t, 2, func(t *testing.T, n *bridgeNet) {

@@ -2,8 +2,11 @@ package directory
 
 import (
 	"bufio"
+	"crypto"
 	"crypto/ed25519"
 	crand "crypto/rand"
+	"crypto/rsa"
+	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -13,6 +16,7 @@ import (
 	"math/big"
 	"math/rand"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -47,9 +51,10 @@ func TestBootstrapCircuitUnreachable(t *testing.T) {
 	t.Logf("non-zero ed25519: got expected error: %v", err)
 }
 
-// serveLinkIdentity starts a TLS server that proves the given Ed25519 identity
-// in a CERTS cell and then hangs up. It returns the server's port.
-func serveLinkIdentity(t *testing.T, identity ed25519.PrivateKey) uint16 {
+// serveLinkIdentity starts a TLS server that proves the given Ed25519 identity, and the
+// RSA identity if it is not nil, in a CERTS cell and then hangs up. It returns the server's
+// port.
+func serveLinkIdentity(t *testing.T, identity ed25519.PrivateKey, rsaIdentity *rsa.PrivateKey) uint16 {
 	t.Helper()
 	signingPub, signing, err := ed25519.GenerateKey(crand.Reader)
 	if err != nil {
@@ -74,6 +79,23 @@ func serveLinkIdentity(t *testing.T, identity ed25519.PrivateKey) uint16 {
 	tlsHash := sha256.Sum256(tlsCert)
 	certs := append([]byte{2}, torCert(4, 1, signingPub, identity)...)
 	certs = append(certs, torCert(5, 3, tlsHash[:], signing)...)
+	if rsaIdentity != nil {
+		template := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour)}
+		own, err := x509.CreateCertificate(crand.Reader, template, template, &rsaIdentity.PublicKey, rsaIdentity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cross := binary.BigEndian.AppendUint32([]byte(identity.Public().(ed25519.PublicKey)), uint32(time.Now().Add(2*time.Hour).Unix()/3600))
+		hash := sha256.Sum256(append([]byte("Tor TLS RSA/Ed25519 cross-certificate"), cross...))
+		sig, err := rsa.SignPKCS1v15(nil, rsaIdentity, crypto.Hash(0), hash[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		cross = append(append(cross, byte(len(sig))), sig...)
+		certs[0] += 2
+		certs = append(append(binary.BigEndian.AppendUint16(append(certs, 2), uint16(len(own))), own...), 7)
+		certs = append(binary.BigEndian.AppendUint16(certs, uint16(len(cross))), cross...)
+	}
 
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
 		Certificates: []tls.Certificate{{Certificate: [][]byte{tlsCert}, PrivateKey: signing}},
@@ -122,12 +144,49 @@ func TestBootstrapCircuitPinsLinkIdentity(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			auth := serveDescriptor(t, desc, fingerprint)
-			auth.ORPort = serveLinkIdentity(t, tt.key)
+			auth.ORPort = serveLinkIdentity(t, tt.key, nil)
 			info, err := FetchAuthorityDescriptor(auth)
 			if err != nil {
 				t.Fatal(err)
 			}
 			_, _, err = BootstrapCircuit(auth, info, slog.Default())
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("got error %v, want one containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// TestBootstrapCircuitIPv6ChecksIdentity checks that the client creates a circuit only with
+// the relay that has the authority's fingerprint. Nothing else protects that circuit.
+func TestBootstrapCircuitIPv6ChecksIdentity(t *testing.T) {
+	_, ed25519Key, err := ed25519.GenerateKey(crand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newKey := func() *rsa.PrivateKey {
+		key, err := rsa.GenerateKey(crand.Reader, 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	authority := newKey()
+	fingerprint := sha1.Sum(x509.MarshalPKCS1PublicKey(&authority.PublicKey))
+
+	for _, tt := range []struct {
+		name    string
+		key     *rsa.PrivateKey
+		wantErr string
+	}{
+		{"authority", authority, "read AUTH_CHALLENGE"}, // past the check; the test server stops there
+		{"impostor", newKey(), "has another RSA identity"},
+		{"no RSA identity", nil, "does not prove its RSA identity"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			port := serveLinkIdentity(t, ed25519Key, tt.key)
+			auth := &DirAuthority{Nickname: "test", Fingerprint: fingerprint, IPv6: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port)}
+			_, _, err := BootstrapCircuitIPv6(auth, slog.Default())
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("got error %v, want one containing %q", err, tt.wantErr)
 			}

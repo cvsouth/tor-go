@@ -66,7 +66,7 @@ var harmless = map[string][]string{
 	"link/unsent_linux.go":      {"syscall.SendmsgN"},                     // writes to the connection that it gets
 	"directory/begindir.go":     {"net.Dialer"},                           // for TCP
 	"cmd/tor-client/main.go":    {"net.ResolveTCPAddr"},                   // for the address of the proxy
-	"cmd/tor-client/startup.go": {"net.Dial"},                             // UDP, to look for a route: that sends nothing
+	"cmd/tor-client/routes.go":  {"net.DialUDP"},                          // to look for a route: that sends nothing
 
 	"cmd/tor-client/dns.go": {"net.ResolveUDPAddr", "net.ListenUDP"}, // for DNS questions from this computer
 	"socks/dns.go":          {"conn.WriteToUDPAddrPort"},             // the answers, only to this computer
