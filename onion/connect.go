@@ -182,7 +182,7 @@ func askHSDirs(hsdirs []*directory.Relay, blindedKey [32]byte, open func(text st
 
 // openDescriptor authenticates and decrypts a descriptor, which must not be older than
 // minRevision. It calls clientKey for the client's key, or nil, if the service needs one.
-// If it can authenticate the descriptor but not decrypt it, the result has only that.
+// If it can authenticate the descriptor but not decrypt it, only Descriptor is set.
 func openDescriptor(text string, blindedKey, subcred [32]byte, minRevision uint64, clientKey func() *ecdh.PrivateKey) (*ConnectResult, error) {
 	outer, err := ParseDescriptorOuter(text, blindedKey, time.Now())
 	if err != nil {
