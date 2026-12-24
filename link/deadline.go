@@ -9,11 +9,12 @@ import (
 )
 
 // writeTimeout is how long one write to a relay may block before the link is
-// treated as dead. A write only blocks while the send buffer is full, and it
-// resumes once part of the buffer has drained, so this is a limit on making no
-// progress at all, not on how long a transfer takes. A minute leaves room for
-// congested links and for short outages that TCP recovers from.
-const writeTimeout = 60 * time.Second
+// treated as dead. A write only blocks while the system holds as much as it may
+// (see limitUnsent), and it resumes once part of that has been sent. So this is a
+// limit on making no progress at all, not on how long a transfer takes. It leaves
+// uploads time for outages that TCP recovers from. If somebody waits for an answer
+// meanwhile, the link is closed earlier (see deadAfter).
+const writeTimeout = 5 * time.Minute
 
 // deadlineConn is the TCP connection underneath a link's TLS connection. It
 // gives every write its own deadline, so that a relay which keeps the

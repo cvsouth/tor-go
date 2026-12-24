@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cvsouth/tor-go/cell"
@@ -106,6 +107,23 @@ func dialFakeRelay(t *testing.T, serve func(*tls.Conn, *cell.Reader)) *Link {
 func TestRelayThatStopsReadingKillsLink(t *testing.T) {
 	t.Run("read loop waiting for data", func(t *testing.T) { testStalledRelay(t, 0) })
 	t.Run("cells in the queue", func(t *testing.T) { testStalledRelay(t, 40) })
+}
+
+// An upload goes on after the network was away for a few minutes, like an open stream on
+// which nothing is waiting to be sent.
+func TestWriteSurvivesOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, relay := net.Pipe()
+		defer func() { _ = relay.Close() }()
+		go func() {
+			time.Sleep(4 * time.Minute)
+			_, _ = relay.Read(make([]byte, 1000))
+		}()
+		conn := &deadlineConn{Conn: client, timeout: writeTimeout}
+		if _, err := conn.Write(make([]byte, 1000)); err != nil {
+			t.Errorf("Write: %v", err)
+		}
+	})
 }
 
 // testStalledRelay uses a relay that sends the given number of cells and then
