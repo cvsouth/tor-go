@@ -79,8 +79,8 @@ func (s *Guards) fillWithBridges(listed map[relayID]*directory.Relay, now time.T
 	rand.Shuffle(len(added), func(i, j int) { added[i], added[j] = added[j], added[i] })
 
 	for _, g := range s.sample {
-		if c := &g.contacts[ipv4]; g.LeaveAlone > 0 && c.failedAt.IsZero() {
-			*c = contact{failedAt: now.Add(-outageRetry), retryDelay: g.LeaveAlone, networkWasUp: [2]bool{true, true}}
+		if g.LeaveAlone > 0 && g.failedAt.IsZero() {
+			g.contact = contact{failedAt: now.Add(-outageRetry), retryDelay: g.LeaveAlone, networkWasUp: true}
 		}
 	}
 }
@@ -92,7 +92,7 @@ func (s *Guards) DueBridges() (hops []*FirstHop) {
 	defer s.mu.Unlock()
 	due, _ := s.due(cmp.Or(s.consensus, &directory.Consensus{}), nil) // Only drawing guards can fail
 	for _, b := range due {
-		hops = append(hops, b.firstHop())
+		hops = append(hops, s.firstHop(b))
 	}
 	return hops
 }
@@ -101,5 +101,5 @@ func (s *Guards) DueBridges() (hops []*FirstHop) {
 func (s *Guards) BridgesFail() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !slices.ContainsFunc(s.candidates(nil, time.Now()), func(b way) bool { return b.failedAt.IsZero() })
+	return !slices.ContainsFunc(s.candidates(nil, time.Now()), func(b *guard) bool { return b.failedAt.IsZero() })
 }

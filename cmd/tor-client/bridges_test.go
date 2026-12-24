@@ -1037,21 +1037,46 @@ func TestForgottenBridges(t *testing.T) {
 	}
 }
 
-// TestBridgesDecideAboutNetwork checks that the client does not say that it is offline if there
-// is a route to one of its bridges, wherever those are, and that it does if there is none.
+// TestBridgesDecideAboutNetwork checks that the client is online if there is a route to one of
+// its bridges, wherever those are, and offline if there is none. It never waits for IPv4.
 func TestBridgesDecideAboutNetwork(t *testing.T) {
-	cb := newCircuitBuilder(testLogger())
-	cb.bridges = bridges{netip.AddrPort{}: new(bridgeHop)}
-	if cb.hasNetwork() {
-		t.Error("the client is online, but there is no route to its bridge")
+	const noRoute, overIPv4, overIPv6 = "[fe80::1]:9", "127.0.0.1:9", "[::1]:9"
+	hasRoute := func(addr string) bool { return routeFrom(netip.MustParseAddrPort(addr)).IsValid() }
+	hasAny := hasRoute(noRoute) // Windows says so, although it takes a zone to connect there
+	for _, tc := range []struct {
+		lines  []string
+		online bool
+	}{
+		{[]string{noRoute}, hasAny},
+		{[]string{overIPv4}, true},
+		{[]string{noRoute, overIPv4}, true},
+		{[]string{noRoute, overIPv6}, hasAny || hasRoute(overIPv6)},
+	} {
+		var lines []bridge.Line
+		for _, addr := range tc.lines {
+			lines = append(lines, bridge.Line{Addr: netip.MustParseAddrPort(addr)})
+		}
+		cb := newCircuitBuilder(testLogger())
+		restore := outgoing.Replace(nil)
+		if err := cb.useBridges(lines, nil, false); err != nil {
+			t.Fatal(err)
+		}
+		restore()
+		if got := cb.network.online(); got != tc.online || cb.network.waiting || cb.network.overIPv6() {
+			t.Errorf("%q: the client is online: %v, waits for IPv4: %v; want %v and false", tc.lines, got, cb.network.waiting, tc.online)
+		}
 	}
-	cb.bridges[netip.MustParseAddrPort("127.0.0.1:9")] = new(bridgeHop)
-	if !cb.hasNetwork() {
-		t.Error("the client is offline, but there is a route to one of its bridges")
-	}
-	cb.bridges = bridges{netip.AddrPort{}: &bridgeHop{program: new(pt.Program)}} // a placeholder
-	if got, want := cb.hasNetwork(), hasNetwork(); got != want {
-		t.Errorf("the client with a transport is online: %v, want %v as without bridges", got, want)
+
+	// The address of a bridge with a pluggable transport can be a placeholder.
+	placeholder, direct := netip.MustParseAddrPort(noRoute), &bridgeHop{}
+	transport := &bridgeHop{program: new(pt.Program)}
+	for _, there := range []network{noNetwork, onlyIPv4, onlyIPv6, bothIPs} {
+		if got, want := (bridges{placeholder: transport}).haveRoute(there.routes), hasAny || there != noNetwork; got != want {
+			t.Errorf("with a transport, on a network with %+v: the client has a route: %v, want %v", there, got, want)
+		}
+		if got := (bridges{placeholder: direct}).haveRoute(there.routes); got != hasAny {
+			t.Errorf("without a transport, on a network with %+v: the client has a route: %v, want %v", there, got, hasAny)
+		}
 	}
 }
 

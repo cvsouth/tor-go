@@ -252,7 +252,7 @@ func noServers() []dirServer { return nil }
 // unconnectedAuthorities returns the directory authorities for use with a function
 // that only pretends to fetch from them. They are not contacted.
 func unconnectedAuthorities() []dirServer {
-	servers := directoryAuthorities(testLogger())
+	servers := directoryAuthorities(false, testLogger())
 	for i := range servers {
 		servers[i].connect = func() (*circuit.Circuit, io.Closer, error) { return nil, nil, errors.New("not connected in tests") }
 	}

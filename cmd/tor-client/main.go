@@ -95,7 +95,8 @@ func main() {
 	}
 	requests := newAppRequests()
 	go func() {
-		startUp(func() error { return cb.withAdvice(bootstrap(consensusFromCache(cache), cb, cache)) }, cb.hasNetwork, requests)
+		cb.network.waitAtStart()
+		startUp(func() error { return cb.withAdvice(bootstrap(consensusFromCache(cache), cb, cache)) }, cb.network.online, requests)
 		close(requests.started)
 		sayReady(ln.Addr())
 		refreshConsensus(context.Background(), cb, func() (*directory.Consensus, error) {
@@ -103,7 +104,7 @@ func main() {
 		}, func(consensus *directory.Consensus) {
 			askForMicrodescriptors(fetchMicrodescs, directoryCachesFor(cb, consensus, 1), consensus, nil, logger)
 			saveMicrodescriptors(consensus, cache, logger)
-		}, cb.hasNetwork, requests)
+		}, cb.network.online, requests)
 	}()
 	pool := circpool.NewPool(&poolBuilder{cb: cb, requests: requests}, circpool.PoolConfig{Size: 3, Logger: logger})
 	assigner := circpool.NewAssigner(pool)
@@ -622,6 +623,7 @@ type circuitBuilder struct {
 	consensusMu sync.RWMutex
 	consensus   *directory.Consensus // replaced by refreshConsensus, so read it with currentConsensus
 	logger      *slog.Logger
+	network     routeWatch
 	guards      pathselect.Guards
 	bridges     bridges // Used instead of the guards if there are any
 	vanguards   pathselect.Vanguards
@@ -633,6 +635,7 @@ type circuitBuilder struct {
 
 func newCircuitBuilder(logger *slog.Logger) *circuitBuilder {
 	cb := &circuitBuilder{logger: logger}
+	cb.guards.OverIPv6 = cb.network.overIPv6
 	cb.links.OnSilent = func(relay link.Relay, opened time.Time) { cb.guards.Silent(relay.Identity, relay.Addr, opened) }
 	return cb
 }
