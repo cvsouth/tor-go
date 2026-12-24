@@ -5,6 +5,8 @@
 // The commands of SOCKS are CONNECT and RESOLVE, Tor's extension that looks up a name.
 // There is no authentication: with an Assigner, usernames and passwords, or the user IDs
 // of SOCKS4, choose which connections may share a circuit.
+//
+// For applications that look names up themselves, there is also a DNS server.
 package socks
 
 import (
@@ -73,7 +75,8 @@ const maxEarlyData = 16 << 10
 // for bidirectional data relay.
 type OnionHandler func(onionAddr string, port uint16) (io.ReadWriteCloser, error)
 
-// Server is a SOCKS and HTTP proxy server that routes traffic through Tor circuits.
+// Server is a SOCKS and HTTP proxy server that routes traffic through Tor circuits. It can
+// be a DNS server too.
 type Server struct {
 	Addr string
 
@@ -122,10 +125,6 @@ type Server struct {
 
 // ListenAndServe starts the SOCKS5 server.
 func (s *Server) ListenAndServe() error {
-	if s.Logger == nil {
-		s.Logger = slog.Default()
-	}
-
 	// Validate the address is a loopback address to prevent accidental exposure.
 	host, _, err := net.SplitHostPort(s.Addr)
 	if err != nil {
@@ -153,9 +152,6 @@ func (s *Server) ListenAndServe() error {
 //
 // It always returns an error, which wraps net.ErrClosed after Close.
 func (s *Server) Serve(ln net.Listener) error {
-	if s.Logger == nil {
-		s.Logger = slog.Default()
-	}
 	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && !tcpAddr.IP.IsLoopback() {
 		return fmt.Errorf("SOCKS5 server must bind to loopback address, got %s", tcpAddr.IP)
 	}
@@ -213,9 +209,12 @@ func (s *Server) track(c io.Closer) bool {
 	if s.closed {
 		return false
 	}
-	if s.open == nil {
+	if s.open == nil { // the first listener
 		s.open = make(map[io.Closer]struct{})
 		s.done = make(chan struct{})
+		if s.Logger == nil {
+			s.Logger = slog.Default()
+		}
 	}
 	s.open[c] = struct{}{}
 	return true

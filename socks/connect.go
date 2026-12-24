@@ -226,6 +226,11 @@ func (s *Server) unresolved(req circpool.Request, circuits []*circuit.Circuit, r
 	if s.Assigner == nil {
 		return
 	}
+	if req.Isolation == dnsIsolation && !resolvable {
+		// The assigner may replace such circuits, but only so many. Programs look up so
+		// many names that do not work that nothing would be left for connections.
+		return
+	}
 	for _, circ := range circuits {
 		s.Assigner.Unresolved(req, circ, resolvable)
 	}
