@@ -1,9 +1,7 @@
 package link
 
 import (
-	"bufio"
 	"bytes"
-	"crypto/tls"
 	"net"
 	"net/netip"
 	"testing"
@@ -17,29 +15,15 @@ func TestHandshakeOverIPv6(t *testing.T) {
 	const addr = "[2001:db8::1]:9001"
 	relay := newFakeRelay(t)
 	netinfo := make(chan cell.Cell, 1)
+	dial := line{}.dial(func(conn net.Conn) {
+		netinfo <- relay.accept(conn)
+		waitForClose(conn)
+	})
 	links := &Links{Dial: func(got string) (net.Conn, error) {
 		if got != addr {
 			t.Errorf("client connects to %s, want %s", got, addr)
 		}
-		client, conn := net.Pipe()
-		go func() {
-			defer close(netinfo)
-			tc := tls.Server(conn, relay.tls)
-			w, r := cell.NewWriter(tc), cell.NewReader(bufio.NewReader(tc))
-			if _, err := r.ReadVersionsCell(); err != nil {
-				return
-			}
-			for _, c := range relay.cells {
-				if w.WriteCell(c) != nil {
-					return
-				}
-			}
-			if c, err := r.ReadCell(); err == nil {
-				netinfo <- c
-			}
-			_, _ = r.ReadCell() // until the client closes the link
-		}()
-		return client, nil
+		return dial(got)
 	}}
 
 	share, err := links.Get(Relay{Addr: addr, Ed25519ID: [32]byte(relay.identity)}, newTestLogger())
