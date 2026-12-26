@@ -251,7 +251,9 @@ func (c *Client) circuit(ctx context.Context, key serviceKey) (*sharedCircuit, e
 		c.settle(circ)
 		circ = nil
 	}
-	if circ == nil {
+	began := time.Now()
+	isNew := circ == nil
+	if isNew {
 		attempt, giveUp := context.WithCancel(context.Background())
 		circ = &sharedCircuit{service: s, ready: make(chan struct{}), giveUp: giveUp}
 		s.circuit = circ
@@ -266,9 +268,17 @@ func (c *Client) circuit(ctx context.Context, key serviceKey) (*sharedCircuit, e
 	case <-circ.ready:
 		return circ, circ.err
 	case <-ctx.Done():
-		c.release(circ, false)
-		return nil, fmt.Errorf("no connection to the onion service yet: %w", ctx.Err())
 	}
+	if isNew && time.Since(began) >= connectTimeout {
+		// The attempt ends at the same time, and knows the reason.
+		select {
+		case <-circ.ready:
+			return circ, circ.err
+		case <-time.After(time.Second):
+		}
+	}
+	c.release(circ, false)
+	return nil, fmt.Errorf("no connection to the onion service yet: %w", ctx.Err())
 }
 
 // keep has the next attempt to connect to s begin with desc, which was just fetched or has

@@ -592,6 +592,21 @@ func TestClientFailure(t *testing.T) {
 	})
 }
 
+// TestClientSaysWhy checks that the error says why there was no connection when the time is up.
+func TestClientSaysWhy(t *testing.T) {
+	testClient(t, 3, func(c *clientTest) {
+		c.network.build = func(string) error { return fmt.Errorf("%w: no network", ErrNoEntry) }
+		start := time.Now()
+		_, err := c.Connect(c.svc.addr, 80, "")
+		if err == nil || !strings.Contains(err.Error(), "gave up after 1m50s") || !strings.Contains(err.Error(), "no network") {
+			t.Errorf("got the error %v, want the reason", err)
+		}
+		if took := time.Since(start); took != connectTimeout {
+			t.Errorf("gave up after %v, want %v", took, connectTimeout)
+		}
+	})
+}
+
 // TestClientLimits checks that many connections, each with a circuit of its own,
 // do not have too many circuits built or left open.
 func TestClientLimits(t *testing.T) {

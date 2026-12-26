@@ -434,13 +434,20 @@ func EndedByFirstRelay(err error) bool {
 	return errors.Is(err, errDestroyedByRelay) && !errors.Is(err, errFurtherOn)
 }
 
-// receiveSetupRelay reads one relay cell while the circuit is being set up. Every
-// message that setup waits for (EXTENDED2, RENDEZVOUS_ESTABLISHED, INTRODUCE_ACK,
-// RENDEZVOUS2) is sent by the hop that is the last one at that moment, so a cell
-// from another hop is a protocol violation. As in the read loop, any error other
+// receiveSetupRelay reads the next answer of a relay while the circuit is being set up.
+// Every one that setup waits for is sent by the hop that is the last one at that moment,
+// so one from another hop is a protocol violation. As in the read loop, any error other
 // than a timeout tears the circuit down.
 func (c *Circuit) receiveSetupRelay(deadline time.Time) (hopIdx int, relayCmd uint8, streamID uint16, data []byte, err error) {
-	hopIdx, relayCmd, streamID, data, _, err = c.receiveRelayBefore(deadline)
+	for {
+		hopIdx, relayCmd, streamID, data, _, err = c.receiveRelayBefore(deadline)
+		if err != nil || isSetupAnswer(relayCmd) {
+			break
+		}
+		// Relays can send padding, and messages that this client does not know. They must be
+		// ignored (tor-spec, "Relay cells").
+		slog.Debug("ignoring relay command", "cmd", relayCmd)
+	}
 	if last := c.lastHop(); err == nil && hopIdx != last {
 		err = fmt.Errorf("relay command %d came from hop %d, expected hop %d", relayCmd, hopIdx, last)
 	}
@@ -451,6 +458,16 @@ func (c *Circuit) receiveSetupRelay(deadline time.Time) (hopIdx int, relayCmd ui
 		return 0, 0, 0, nil, err
 	}
 	return hopIdx, relayCmd, streamID, data, nil
+}
+
+// isSetupAnswer reports whether setup waits for a relay command, or whether C Tor closes a
+// circuit too if this comes at the wrong time.
+func isSetupAnswer(relayCmd uint8) bool {
+	switch relayCmd {
+	case RelayExtended2, RelayRendezvousEstablished, RelayIntroduceAck, RelayRendezvous2, RelaySendMe:
+		return true
+	}
+	return false
 }
 
 // receiveRelay reads and decrypts a relay cell from the circuit.

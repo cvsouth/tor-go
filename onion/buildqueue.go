@@ -86,11 +86,12 @@ func (t *buildTurn) rank() int {
 // wait returns when b may build a circuit, or finish one that is begun, or an error at
 // the end of its context. Call done after the build.
 func (q *buildQueue) wait(b *timedBuilder, begun bool) (*buildTurn, error) {
-	if err := b.ctx.Err(); err != nil {
-		return nil, err
-	}
 	turn := &buildTurn{timedBuilder: b, begun: begun, begin: make(chan struct{}), ended: make(chan struct{})}
 	q.mu.Lock()
+	if err := b.ctx.Err(); err != nil {
+		defer q.mu.Unlock()
+		return nil, cmp.Or(b.missed, err)
+	}
 	if b.arrival == 0 {
 		q.arrivals++
 		b.arrival = q.arrivals
@@ -111,7 +112,8 @@ func (q *buildQueue) wait(b *timedBuilder, begun bool) (*buildTurn, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.remove(turn) {
-		return nil, cmp.Or(q.outage, errBuildLimit)
+		b.missed = cmp.Or(q.outage, errBuildLimit)
+		return nil, b.missed
 	}
 	return turn, nil // It has just come
 }

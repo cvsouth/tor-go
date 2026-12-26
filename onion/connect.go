@@ -8,10 +8,12 @@ import (
 	"crypto/cipher"
 	"crypto/ecdh"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"net/netip"
 	"slices"
@@ -127,7 +129,11 @@ func resolve(pubkey, blindedKey [32]byte, consensus *directory.Consensus, minRev
 	// Ask in random order, so that no one HSDir is always the first to answer.
 	rand.Shuffle(len(hsdirs), func(i, j int) { hsdirs[i], hsdirs[j] = hsdirs[j], hsdirs[i] })
 
+	maxSize := consensusParam(consensus, "HSV3MaxDescriptorSize", 50000, 1, math.MaxInt32)
 	open := func(text string) (*ConnectResult, error) {
+		if int64(len(text)) >= maxSize {
+			return nil, fmt.Errorf("descriptor is too large: %d bytes", len(text))
+		}
 		return openDescriptor(text, blindedKey, Subcredential(pubkey, blindedKey), minRevision, func() *ecdh.PrivateKey {
 			if clientKey == nil {
 				return nil
@@ -327,9 +333,10 @@ type timedBuilder struct {
 	prepared  chan *BuiltCircuit // The outcomes of the builds that prepare began; nil if one failed
 
 	// Guarded by queue.mu.
-	arrival int // 1 for the first connection in the queue, and so on
-	builds  int // How many it has begun
-	unused  int // How many of prepared no BuildCircuit has asked for
+	arrival int   // 1 for the first connection in the queue, and so on
+	builds  int   // How many it has begun
+	unused  int   // How many of prepared no BuildCircuit has asked for
+	missed  error // Why one still had to wait at the end of ctx
 }
 
 func newTimedBuilder(ctx context.Context, builder CircuitBuilder, queue *buildQueue, isolation string) *timedBuilder {
@@ -517,7 +524,6 @@ func meetOnionService(result *ConnectResult, attempts int, builder CircuitBuilde
 		}
 
 		err = introduce(c.ip, result.Subcred, rend.rendezvous, intro, logger)
-		_ = intro.LinkCloser.Close()
 		if err == nil {
 			return rend.BuiltCircuit, nil
 		}
@@ -650,7 +656,8 @@ func (r *rendezvous) establish(logger *slog.Logger) error {
 	return nil
 }
 
-// introduce has the service join rend, by way of the circuit to the introduction point ip.
+// introduce has the service join rend, by way of the circuit to the introduction point ip. It
+// closes that circuit.
 func introduce(
 	ip IntroPoint,
 	subcred [32]byte,
@@ -658,6 +665,11 @@ func introduce(
 	introBuilt *BuiltCircuit,
 	logger *slog.Logger,
 ) error {
+	closeIntro := sync.OnceFunc(func() {
+		go func() { _ = introBuilt.LinkCloser.Close() }() // May block
+	})
+	defer closeIntro()
+
 	// Build the INTRODUCE1 payload.
 	// authKey: the intro point's auth key certificate (contains the ed25519 key)
 	// encKey: the service's encryption key (from descriptor)
@@ -684,36 +696,59 @@ func introduce(
 		return fmt.Errorf("send INTRODUCE1: %w", err)
 	}
 
-	// Wait for INTRODUCE_ACK on the intro circuit.
-	_, relayCmd, _, ackData, err := introBuilt.Circuit.ReceiveRelaySetup(introduceAckTimeout)
-	if err != nil {
-		return fmt.Errorf("receive INTRODUCE_ACK: %w", err)
-	}
-	if relayCmd != circuit.RelayIntroduceAck {
-		return fmt.Errorf("expected INTRODUCE_ACK (40), got %d", relayCmd)
-	}
-	// Check status: first 2 bytes = status, 0x0000 = success
-	if len(ackData) >= 2 {
-		status := uint16(ackData[0])<<8 | uint16(ackData[1])
-		if status != 0 {
-			return fmt.Errorf("INTRODUCE_ACK status=%d (non-zero)", status)
+	// Wait for INTRODUCE_ACK on the intro circuit, and for RENDEZVOUS2 on the rendezvous
+	// circuit. That can come first, and as in C Tor it is good then.
+	acked := receiveSetup(introBuilt.Circuit, circuit.RelayIntroduceAck, introduceAckTimeout)
+	joined := receiveSetup(rend.Circuit, circuit.RelayRendezvous2, introduceAckTimeout+rendezvous2Timeout)
+	var timeUp <-chan time.Time
+	for {
+		select {
+		case ack := <-acked:
+			if ack.err != nil {
+				return fmt.Errorf("receive INTRODUCE_ACK: %w", ack.err)
+			}
+			if err := checkIntroduceAck(ack.data); err != nil {
+				return err
+			}
+			logger.Debug("INTRODUCE_ACK received (success)")
+			closeIntro() // The relay can see how long it stays, and C Tor closes it at once
+			logger.Debug("waiting for RENDEZVOUS2")
+			timeUp = time.After(rendezvous2Timeout)
+		case <-timeUp:
+			return fmt.Errorf("receive RENDEZVOUS2: no answer within %v", rendezvous2Timeout)
+		case rend2 := <-joined:
+			if rend2.err != nil {
+				return fmt.Errorf("receive RENDEZVOUS2: %w", rend2.err)
+			}
+			logger.Debug("RENDEZVOUS2 received")
+			return rend.join(hsState, rend2.data, logger)
 		}
 	}
-	logger.Debug("INTRODUCE_ACK received (success)")
+}
 
-	// Wait for RENDEZVOUS2 on the rendezvous circuit.
-	logger.Debug("waiting for RENDEZVOUS2")
-	_, relayCmd, _, rend2Data, err := rend.Circuit.ReceiveRelaySetup(rendezvous2Timeout)
-	if err != nil {
-		return fmt.Errorf("receive RENDEZVOUS2: %w", err)
-	}
-	if relayCmd != circuit.RelayRendezvous2 {
-		return fmt.Errorf("expected RENDEZVOUS2 (37), got %d", relayCmd)
-	}
-	logger.Debug("RENDEZVOUS2 received")
+type setupAnswer struct {
+	data []byte
+	err  error
+}
 
+// receiveSetup waits for a relay command on a circuit, in the background. That ends when the
+// circuit is closed.
+func receiveSetup(circ *circuit.Circuit, want uint8, timeout time.Duration) <-chan setupAnswer {
+	answer := make(chan setupAnswer, 1)
+	go func() {
+		_, got, _, data, err := circ.ReceiveRelaySetup(timeout)
+		if err == nil && got != want {
+			err = fmt.Errorf("expected relay command %d, got %d", want, got)
+		}
+		answer <- setupAnswer{data, err}
+	}()
+	return answer
+}
+
+// join completes the handshake with the service and makes it the last hop of the circuit.
+func (r *rendezvous) join(state *HsNtorClientState, rend2Data []byte, logger *slog.Logger) error {
 	// Complete the hs-ntor handshake.
-	keys, err := CompleteRendezvous(hsState, rend2Data)
+	keys, err := CompleteRendezvous(state, rend2Data)
 	if err != nil {
 		return fmt.Errorf("complete rendezvous: %w", err)
 	}
@@ -724,9 +759,32 @@ func introduce(
 	if err != nil {
 		return fmt.Errorf("init onion hop: %w", err)
 	}
-	rend.Circuit.AddHop(hop)
+	r.Circuit.AddHop(hop)
 	logger.Debug("onion service virtual hop added")
+	return nil
+}
 
+// checkIntroduceAck returns an error if the introduction point has not passed INTRODUCE1 on to
+// the service. As in C Tor, a malformed answer is no success either.
+func checkIntroduceAck(data []byte) error {
+	if len(data) < 2 {
+		return fmt.Errorf("INTRODUCE_ACK too short: %d bytes", len(data))
+	}
+	if status := binary.BigEndian.Uint16(data); status != 0 {
+		return fmt.Errorf("INTRODUCE_ACK status=%d (non-zero)", status)
+	}
+	// After the status come the number of extensions, and the type, the length and the content
+	// of each.
+	if len(data) < 3 {
+		return fmt.Errorf("INTRODUCE_ACK too short: %d bytes", len(data))
+	}
+	rest := data[3:]
+	for range data[2] {
+		if len(rest) < 2 || len(rest)-2 < int(rest[1]) {
+			return fmt.Errorf("INTRODUCE_ACK has an extension that is cut off")
+		}
+		rest = rest[2+int(rest[1]):]
+	}
 	return nil
 }
 
