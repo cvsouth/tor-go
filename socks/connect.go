@@ -43,6 +43,9 @@ const (
 
 var errAppGone = errors.New("the application has closed the connection")
 
+// errNotAsked is in the refusal of an exit that was not even asked, as its policy is known.
+var errNotAsked = errors.New("the exit does not allow it")
+
 // openStream opens a stream to target. If it fails, it also returns the SOCKS reply.
 func (s *Server) openStream(ctx context.Context, req circpool.Request, target string) (*stream.Stream, byte, error) {
 	var torStream *stream.Stream
@@ -50,7 +53,7 @@ func (s *Server) openStream(ctx context.Context, req circpool.Request, target st
 		if strings.HasPrefix(req.Host, "[") && circ.ExitAllowsIPv6 != nil && !circ.ExitAllowsIPv6(req.Port) {
 			// The pool chooses exits by their policy for IPv4. C Tor never asks one
 			// that does not allow IPv6 for an IPv6 address.
-			return &stream.EndError{Reason: endReasonExitPolicy}
+			return fmt.Errorf("%w: %w", errNotAsked, &stream.EndError{Reason: endReasonExitPolicy})
 		}
 		torStream, err = stream.BeginContext(ctx, circ, target)
 		return err
@@ -221,7 +224,7 @@ func (s *Server) shouldRetry(req circpool.Request, circ *circuit.Circuit, err er
 // noteAnswer tells the assigner whether the exit of circ has answered a request that was
 // sent to it at the given time and ended with err.
 func (s *Server) noteAnswer(req circpool.Request, circ *circuit.Circuit, begun time.Time, err error) {
-	if s.Assigner == nil {
+	if s.Assigner == nil || errors.Is(err, errNotAsked) {
 		return
 	}
 	_, ended := endReason(err)
