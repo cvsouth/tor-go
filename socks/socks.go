@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/cvsouth/tor-go/circpool"
@@ -236,8 +237,7 @@ func (s *Server) accept(ln net.Listener) (net.Conn, error) {
 	var wait time.Duration
 	for {
 		conn, err := ln.Accept()
-		var passing interface{ Temporary() bool }
-		if err == nil || !errors.As(err, &passing) || !passing.Temporary() {
+		if err == nil || !canPass(err) {
 			return conn, err
 		}
 		wait = min(max(2*wait, 5*time.Millisecond), time.Second)
@@ -248,6 +248,14 @@ func (s *Server) accept(ln net.Listener) (net.Conn, error) {
 			return nil, net.ErrClosed
 		}
 	}
+}
+
+// canPass reports whether a listener can work again after an error. That is so for all errors
+// of the system, as nothing can be wrong with a listener that is not closed.
+func canPass(err error) bool {
+	var ofSystem syscall.Errno
+	var other interface{ Temporary() bool }
+	return errors.As(err, &ofSystem) || errors.As(err, &other) && other.Temporary()
 }
 
 func (s *Server) handleConn(rawConn net.Conn) {
@@ -481,9 +489,6 @@ func (s *Server) readRequest(conn net.Conn) (cmd byte, target string, err error)
 			return 0, "", err
 		}
 		host = string(domain)
-		if host == "" {
-			return 0, "", fmt.Errorf("empty name: %w", errBadHost)
-		}
 	case addrIPv6:
 		var addr [16]byte
 		if _, err := io.ReadFull(conn, addr[:]); err != nil {

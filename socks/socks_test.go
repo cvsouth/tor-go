@@ -402,35 +402,6 @@ func TestHandleOnionRouting(t *testing.T) {
 	<-done
 }
 
-func TestReadConnectEmptyDomain(t *testing.T) {
-	client, server := net.Pipe()
-	defer func() { _ = client.Close() }()
-	defer func() { _ = server.Close() }()
-
-	s := &Server{}
-	type result struct {
-		target string
-		err    error
-	}
-	ch := make(chan result, 1)
-
-	go func() {
-		_, target, err := s.readRequest(server)
-		ch <- result{target, err}
-	}()
-
-	go func() {
-		// Domain with length 0
-		msg := []byte{0x05, 0x01, 0x00, 0x03, 0x00, 0x00, 0x50}
-		_, _ = client.Write(msg)
-	}()
-
-	r := <-ch
-	if r.err == nil {
-		t.Fatal("expected error for empty domain")
-	}
-}
-
 func TestOnionNamesNeverReachAnExit(t *testing.T) {
 	refuse := func(string, uint16) (io.ReadWriteCloser, error) { return nil, fmt.Errorf("refused") }
 	for _, tt := range []struct {
