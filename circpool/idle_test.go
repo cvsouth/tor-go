@@ -3,6 +3,7 @@ package circpool
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -211,6 +212,78 @@ func TestFewBuildsWithoutNetwork(t *testing.T) {
 		}
 		if d := time.Since(start); d > maxRetryWait+2*time.Second {
 			t.Errorf("the first request with a network took %v", d)
+		}
+	})
+}
+
+// uselessBuilder builds circuits that end as soon as they are there, or whose exits allow
+// only one of the two web ports.
+type uselessBuilder struct {
+	exitBuilder
+	ends bool
+}
+
+func (b *uselessBuilder) BuildExit(port uint16) (*circuit.Circuit, io.Closer, func(uint16) bool, error) {
+	time.Sleep(time.Second)
+	circ, link, _, err := b.exitBuilder.BuildExit(port)
+	if err == nil && b.ends {
+		_ = circ.Destroy()
+	}
+	return circ, link, func(p uint16) bool { return b.ends || p == 443 }, err
+}
+
+// TestUselessCircuitsAreFailedBuilds checks that the pool does not build one circuit after the
+// other if they are of no use, and says why there is none.
+func TestUselessCircuitsAreFailedBuilds(t *testing.T) {
+	for name, ends := range map[string]bool{"end at once": true, "exits do not allow port 80": false} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				builder := &uselessBuilder{ends: ends}
+				p := NewPool(builder, PoolConfig{Size: 3, GetTimeout: 30 * time.Second})
+				defer p.Close()
+				time.Sleep(readyTime)
+				if n := builder.builtCount(); n > 45 {
+					t.Errorf("%d builds in half an hour", n)
+				}
+				if n := p.ReadyCount(); n != 0 {
+					t.Errorf("%d circuits count as ready", n)
+				}
+				n := builder.builtCount()
+				if _, err := p.Get(); err == nil || !strings.Contains(err.Error(), "takes no streams") {
+					t.Errorf("the error does not say why there is no circuit: %v", err)
+				}
+				if n = builder.builtCount() - n; n < 4 || n > 10 {
+					t.Errorf("%d builds in the 30 s that a request waited, want 4 to 10", n)
+				}
+			})
+		})
+	}
+}
+
+// TestPortsAreForgotten checks that the pool does not remember for ever for which ports there
+// was no circuit. A web page can ask for all of them.
+func TestPortsAreForgotten(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		builder := &exitBuilder{}
+		a := testAssigner(t, builder, PoolConfig{Size: 1, GetTimeout: 2 * time.Second})
+		time.Sleep(time.Second)
+		builder.down.Store(true)
+		for i := range uint16(20) {
+			if _, err := a.Assign(Request{Host: "a.com", Port: 1000 + i}); err == nil {
+				t.Fatal("got a circuit")
+			}
+		}
+		known := func() int {
+			a.pool.mu.Lock()
+			defer a.pool.mu.Unlock()
+			return len(a.pool.demands)
+		}
+		if n := known(); n < 2 {
+			t.Fatalf("%d ports are known", n)
+		}
+		time.Sleep(readyTime + sweepInterval)
+		if n := known(); n != 1 {
+			t.Errorf("%d ports are known after half an hour, want that for the web only", n)
 		}
 	})
 }
