@@ -206,7 +206,11 @@ func TestPoolRotatesAfterMaxAge(t *testing.T) {
 	})
 	defer p.Close()
 
-	waitForBuilt(t, builder, 1)
+	used, err := p.Get()
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	p.Return(used)
 
 	// Wait for the circuit to expire.
 	time.Sleep(200 * time.Millisecond)
@@ -216,8 +220,8 @@ func TestPoolRotatesAfterMaxAge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	if circ == nil {
-		t.Fatal("Get returned nil")
+	if circ == nil || circ == used {
+		t.Fatal("Get returned no new circuit")
 	}
 
 	// Builder should have built more than 1 circuit (the expired one was replaced).
@@ -419,6 +423,22 @@ func TestPoolFillerCountsInUse(t *testing.T) {
 	p.Return(c2)
 }
 
+// useAll checks out as many circuits as the pool has, and returns them.
+func useAll(t *testing.T, p *Pool) {
+	t.Helper()
+	var used []*circuit.Circuit
+	for range p.Size() {
+		circ, err := p.Get()
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		used = append(used, circ)
+	}
+	for _, circ := range used {
+		p.Return(circ)
+	}
+}
+
 func TestPoolSignalFillerOnEviction(t *testing.T) {
 	builder := &mockBuilder{}
 	p := NewPool(builder, PoolConfig{
@@ -429,6 +449,7 @@ func TestPoolSignalFillerOnEviction(t *testing.T) {
 	defer p.Close()
 
 	waitForBuilt(t, builder, 2)
+	useAll(t, p)
 
 	// Wait for circuits to expire, then Get should trigger eviction + rebuild.
 	time.Sleep(100 * time.Millisecond)
@@ -546,6 +567,7 @@ func TestDestroyDoesNotDelayBuilds(t *testing.T) {
 		const maxAge = sweepInterval / 2 // so that nothing but Get finds out that they are old
 		p := NewPool(&stalledBuilder{}, PoolConfig{Size: 3, MaxAge: maxAge})
 		defer p.Close()
+		useAll(t, p)
 		time.Sleep(maxAge)
 		start := time.Now()
 		if _, err := p.Get(); err != nil {

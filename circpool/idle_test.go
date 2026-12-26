@@ -55,10 +55,60 @@ func TestReadyCircuitsAreReplaced(t *testing.T) {
 		if n := healthy(p); n != 3 {
 			t.Errorf("%d circuits are ready after they had died, want 3", n)
 		}
+	})
+}
 
-		time.Sleep(p.config.MaxAge + sweepInterval + 2*time.Second)
-		if n := healthy(p); n != 3 {
-			t.Errorf("%d circuits are ready after they had expired, want 3", n)
+// TestReadyCircuitsAreKept checks that a client that nobody uses does not build new circuits
+// again and again, and closes those that it has in the end, but not all at the same time.
+func TestReadyCircuitsAreKept(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		builder := &scriptedBuilder{script: works}
+		p := NewPool(builder, PoolConfig{Size: 16})
+		defer p.Close()
+		time.Sleep(readyTime)
+		if n := healthy(p); n != 16 {
+			t.Errorf("%d circuits are ready after half an hour, want 16", n)
+		}
+		time.Sleep(p.readyFor - readyTime)
+		closed := make(map[int]bool)
+		for range 2 * readyTime / 20 / sweepInterval {
+			closed[p.ReadyCount()] = true
+			time.Sleep(sweepInterval)
+		}
+		if len(closed) < 4 {
+			t.Errorf("the circuits were closed in %d steps", len(closed)-1)
+		}
+		time.Sleep(24 * time.Hour)
+		if n := p.ReadyCount(); n > 0 {
+			t.Errorf("%d circuits are still open", n)
+		}
+		if n := builder.builds(); n != 16 {
+			t.Errorf("%d builds without any use, want 16", n)
+		}
+	})
+}
+
+// TestReadyCircuitServesForItsWholeTime checks that a circuit which was ready for long is used
+// for as long as others.
+func TestReadyCircuitServesForItsWholeTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPool(&scriptedBuilder{script: works}, PoolConfig{Size: 1})
+		defer p.Close()
+		time.Sleep(readyTime)
+		first, err := p.Get()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, used := range []bool{true, false} {
+			p.Return(first)
+			time.Sleep(p.config.MaxAge - time.Second)
+			circ, err := p.Get()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (circ == first) != used {
+				t.Errorf("got the same circuit: %v, want %v", circ == first, used)
+			}
 		}
 	})
 }
