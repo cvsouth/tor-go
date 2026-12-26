@@ -517,6 +517,10 @@ func (p *Pool) startBuilds() time.Duration {
 	var retry *demand
 	var retryPort uint16
 	for port, d := range p.demands {
+		if port != 0 && d.waiting == 0 && d.building == 0 && time.Since(d.tried) >= readyTime {
+			delete(p.demands, port) // the last build failed, but nobody asks any more
+			continue
+		}
 		need := p.lacking(port, d)
 		if need > 0 && d.err != nil {
 			if retry == nil || d.tried.Before(retry.tried) {
@@ -587,9 +591,15 @@ func (p *Pool) retryAt() time.Time {
 	return p.retried.Add(p.retryWait)
 }
 
-// build builds one circuit for the port and adds it to those that are ready.
+// build builds one circuit for the port and adds it to those that are ready. One that is of
+// no use for the port counts as a failed build. Otherwise the next one would be started at
+// once, and so on.
 func (p *Pool) build(port uint16, d *demand) {
 	entry, err := p.buildEntry(port)
+	if err == nil && (!entry.circ.AcceptsStreams() || !entry.serves(port)) {
+		entry.destroy()
+		err = errors.New("the circuit takes no streams, or its exit does not allow the port")
+	}
 
 	p.mu.Lock()
 	p.building--
