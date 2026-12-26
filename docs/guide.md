@@ -6,7 +6,7 @@
 
 - **Browse with [Tor Browser](https://www.torproject.org/download/).** Tor hides where a connection comes from, not what an application says about you.
 - **Write `socks5h`, not `socks5`.** Without the `h`, many programs look [names](#names) up themselves, and your DNS server learns which sites you visit.
-- **You stand out.** Your Internet provider, and anyone else who can see your connection to Tor, can tell that you use Tor. They can also tell this client from Tor's own, because its encrypted connections begin differently. So can the relays you use, because it does not speak the newest parts of the protocol. As few people use it, that makes you stand out more. A [bridge](#bridges) with a transport hides both from your provider, but not from the relays.
+- **You stand out.** Your Internet provider, and anyone else who can see your connection to Tor, can tell that you use Tor. They can also tell this client from Tor's own, because its encrypted connections begin differently. So can the relays you use and the onion services you visit, because it does not speak the newest parts of the protocol. As few people use it, that makes you stand out more. A [bridge](#bridges) with a transport hides both from your provider, but not from the relays.
 
 ## Install
 
