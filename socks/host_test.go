@@ -115,6 +115,7 @@ func TestBadHostsAreRefused(t *testing.T) {
 		"onion name and a space":  domain("secret.onion "),
 		"port in the name":        domain("secret.example:22"),
 		"internal name":           domain("secret.local"),
+		"no name":                 domain(""),
 		"internal address":        {0x01, 192, 168, 0, 1},
 	} {
 		t.Run(name, func(t *testing.T) {

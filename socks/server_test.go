@@ -146,7 +146,9 @@ func TestServeGoesOnAfterPassingErrors(t *testing.T) {
 		err  error
 		ends bool
 	}{
-		{&net.OpError{Op: "accept", Err: syscall.EMFILE}, false},
+		{&net.OpError{Op: "accept", Err: os.NewSyscallError("accept4", syscall.EMFILE)}, false},
+		{&net.OpError{Op: "accept", Err: os.NewSyscallError("accept4", syscall.ENOBUFS)}, false},
+		{&net.OpError{Op: "accept", Err: os.NewSyscallError("accept4", syscall.ENOMEM)}, false},
 		{errors.New("broken"), true},
 	} {
 		s := &Server{Logger: slog.New(slog.DiscardHandler), OnionHandler: echo}
