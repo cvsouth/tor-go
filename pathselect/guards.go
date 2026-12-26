@@ -249,6 +249,7 @@ func (s *Guards) Silent(identity [20]byte, addr string, opened time.Time) {
 	g.retryDelay = max(g.retryDelay, g.silentDelay)
 	s.fail(g, now, g.retryDelay)
 	g.retryDelay = min(g.retryDelay, maxSilentDelay)
+	g.LeaveAlone = min(g.LeaveAlone, maxSilentDelay)
 	g.silentDelay = g.retryDelay
 	s.logger().Info("guard went silent again on a new link, trying others first", "retry_in", g.retryDelay.Round(time.Second))
 }
@@ -293,7 +294,7 @@ func (s *Guards) Succeeded(hop *FirstHop) bool {
 
 	retry := false
 	for _, ahead := range s.sample[:slices.Index(s.sample, g)] {
-		if s.known(ahead) && ahead.retryDelay > 0 && !ahead.networkWasUp {
+		if s.known(ahead) && !ahead.failedAt.IsZero() && !ahead.networkWasUp {
 			// One that went silent creates circuits, so trying it at once would show
 			// nothing. It can wait, unless the client would have to use a new guard.
 			if !ahead.failedAt.Equal(ahead.silentAt) || !s.known(g) {

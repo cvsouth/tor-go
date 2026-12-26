@@ -342,6 +342,35 @@ func TestGuardsAfterOutage(t *testing.T) {
 	}
 }
 
+// TestGuardsAfterOutageAtNewGuard is about a network that returns just as the client makes
+// several circuits over a new guard. It must use none of them before it has tried the guards
+// that it knows again.
+func TestGuardsAfterOutageAtNewGuard(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newGuardNet(t, 50)
+		first, _ := n.connect(&exit)
+		known := n.sampled()[:primaryGuards]
+		n.works = func([20]byte) bool { return false }
+		var added [20]byte
+		for start := time.Now(); added == ([20]byte{}) || slices.Contains(known, added); time.Sleep(time.Second) {
+			if added, _ = n.connect(&exit); time.Since(start) > time.Hour {
+				t.Fatal("the client turns to no new guard")
+			}
+		}
+
+		for i := range 3 {
+			if n.guards.Succeeded(n.hop(added)) {
+				t.Errorf("the client uses circuit %d over the new guard", i+1)
+			}
+		}
+		if !n.guards.find(added).UsedOn.IsZero() {
+			t.Error("the new guard counts as used")
+		}
+		n.works = func([20]byte) bool { return true }
+		n.mustUse(first)
+	})
+}
+
 // TestGuardsAreNotTriedAtOnce checks that guards which have just failed are left alone for
 // longer than bridges, although none works.
 func TestGuardsAreNotTriedAtOnce(t *testing.T) {

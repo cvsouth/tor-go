@@ -312,6 +312,16 @@ func TestBridgesSilent(t *testing.T) {
 		if got, _ := n.connect(); got != order[1] {
 			t.Errorf("the client went on with %v, which does not answer", got)
 		}
+
+		// If that goes on, the client still tries it again after a short time, also after a restart.
+		silent := n.guards.find(bridgeID(order[0]))
+		for range 20 {
+			time.Sleep(silent.retryDelay)
+			n.guards.Silent([20]byte{1}, order[0].String(), time.Now())
+			if silent.LeaveAlone == 0 || silent.LeaveAlone > maxSilentDelay {
+				t.Errorf("the client leaves the bridge alone for %v after a restart", silent.LeaveAlone)
+			}
+		}
 	})
 }
 
