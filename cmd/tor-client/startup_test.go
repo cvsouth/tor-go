@@ -158,10 +158,10 @@ func TestStartUpOnRequest(t *testing.T) {
 				}, overIPv4(func() bool { return !tc.offline || working() }), requests, tc.startRetry)
 			}()
 			for ; time.Since(start) < works; time.Sleep(tc.every) {
-				go func() { _ = requests.wait() }()
+				go func() { _ = requests.wait(t.Context()) }()
 			}
 			asked := time.Now()
-			if err := requests.wait(); tc.err == unreachable && err != nil {
+			if err := requests.wait(t.Context()); tc.err == unreachable && err != nil {
 				t.Errorf("%s: a request after the login: %v", tc.name, err)
 			}
 			if took := time.Since(asked); tc.err == unreachable && took > tc.least+changeCheckInterval {
@@ -184,7 +184,7 @@ func TestRequestsWait(t *testing.T) {
 			requests, start := newAppRequests(), time.Now()
 			time.AfterFunc(starts, func() { close(requests.started) })
 			synctest.Wait()
-			err := requests.wait()
+			err := requests.wait(t.Context())
 			if took := time.Since(start); took != want || (err == nil) != (starts <= maxHold) {
 				t.Errorf("client starts after %v: waited %v, error %v", starts, took, err)
 			}

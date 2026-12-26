@@ -324,20 +324,20 @@ func (d *dnsServer) lookUp(ctx context.Context, l lookup, p *progress) {
 
 // waitReady waits until exits can be asked, or ctx is done.
 func (d *dnsServer) waitReady(ctx context.Context) error {
-	if d.WaitReady == nil {
-		return nil
-	}
 	ready := make(chan error, 1)
-	go func() { ready <- d.WaitReady() }() // can take longer than anybody waits for the answer
+	go func() { ready <- d.Server.waitReady(ctx) }() // WaitReady can take longer than anybody waits for the answer
+	var err error
 	select {
-	case err := <-ready:
-		return err
+	case err = <-ready:
 	case <-ctx.Done():
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return fmt.Errorf("the client was not ready within %v", lookupWindow)
-		}
-		return errAppGone
 	}
+	if ctx.Err() == nil {
+		return err
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("the client was not ready within %v", lookupWindow)
+	}
+	return errAppGone
 }
 
 // ask has an exit look something up. If one fails, it asks others.

@@ -856,7 +856,8 @@ func TestEarlyEndOfStreamIsLogged(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			srv.handleOnion(proxy, circpool.Request{Host: "secret.onion", Port: 80})
+			req := circpool.Request{Host: "secret.onion", Port: 80}
+			srv.handleOnion(srv.startReading(proxy, req), req)
 			_ = proxy.Close()
 		}()
 		_, _ = io.Copy(io.Discard, client)

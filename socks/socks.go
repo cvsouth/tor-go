@@ -108,6 +108,11 @@ type Server struct {
 	// application is told that the request has timed out.
 	WaitReady func() error
 
+	// WaitReadyContext, if set, is used instead of WaitReady. ctx is done when the application
+	// has closed its connection, and the function should return then: until it does, the
+	// connection counts as one of those that the server handles at once.
+	WaitReadyContext func(ctx context.Context) error
+
 	Logger *slog.Logger
 
 	refusals warnlimit.Limit
@@ -259,33 +264,55 @@ func (s *Server) handleConn(rawConn net.Conn) {
 		s.logNoRequest("request failed", err)
 		return
 	}
-	if s.WaitReady != nil {
-		err := s.WaitReady()
-		_ = conn.SetDeadline(time.Now().Add(requestTimeout)) // it may have taken that long
-		if err != nil {
-			s.Logger.Debug("request not served", "error", err)
-			sendReply(conn, replyExpired)
-			return
-		}
-	}
 	host, port := splitHostPort(target)
-	if cmd == cmdResolve {
-		s.handleResolve(conn, circpool.Request{Host: host, Isolation: isolation})
-		return
+	req := circpool.Request{Host: host, Isolation: isolation}
+	if cmd == cmdConnect {
+		req.Port = port
 	}
-
-	s.Logger.Debug("CONNECT")
-
-	// A .onion address must never reach an exit relay, which would learn the name.
-	req := circpool.Request{Host: host, Port: port, Isolation: isolation}
-	if onion.IsOnionAddress(host) {
+	isOnion := onion.IsOnionAddress(host)
+	if isOnion {
 		req.Host = strings.TrimRight(host, ".")
-		s.handleOnion(conn, req)
-		return
 	}
 
 	up := s.startReading(conn, req)
 	defer s.untrackUpload(up)
+	err = s.waitReady(up.gone)
+	_ = conn.SetWriteDeadline(time.Now().Add(requestTimeout)) // it may have taken that long
+	if err != nil {
+		up.stop()
+		s.Logger.Debug("request not served", "error", err)
+		sendReply(conn, replyExpired)
+		return
+	}
+	switch {
+	case cmd == cmdResolve:
+		s.handleResolve(up, req)
+	case isOnion: // It must never reach an exit relay, which would learn the name
+		s.handleOnion(up, req)
+	default:
+		s.handleConnect(up, req, target)
+	}
+}
+
+// waitReady waits until the server can act on a request. ctx is done when the application is
+// gone.
+func (s *Server) waitReady(ctx context.Context) (err error) {
+	switch {
+	case s.WaitReadyContext != nil:
+		err = s.WaitReadyContext(ctx)
+	case s.WaitReady != nil:
+		err = s.WaitReady()
+	}
+	if ctx.Err() != nil {
+		return errAppGone
+	}
+	return err
+}
+
+func (s *Server) handleConnect(up *upload, req circpool.Request, target string) {
+	s.Logger.Debug("CONNECT")
+
+	conn := up.conn
 	torStream, reply, err := s.openStream(up.gone, req, target)
 	if err != nil {
 		up.stop()
@@ -488,9 +515,10 @@ func (s *Server) readRequest(conn net.Conn) (cmd byte, target string, err error)
 	return cmd, fmt.Sprintf("%s:%d", host, port), nil
 }
 
-func (s *Server) handleOnion(conn net.Conn, req circpool.Request) {
+func (s *Server) handleOnion(up *upload, req circpool.Request) {
 	s.Logger.Debug(".onion CONNECT")
 
+	conn := up.conn
 	dial := s.OnionDialContext
 	switch {
 	case dial != nil:
@@ -501,12 +529,11 @@ func (s *Server) handleOnion(conn net.Conn, req circpool.Request) {
 			return s.OnionHandler(req.Host, req.Port)
 		}
 	default:
+		up.stop()
 		s.logFailure("onion connect failed", replyHostUnreachable, errors.New("no handler for .onion addresses"))
 		sendReply(conn, replyHostUnreachable)
 		return
 	}
-	up := s.startReading(conn, req)
-	defer s.untrackUpload(up)
 	rwc, err := dial(up.gone, req)
 	if err != nil {
 		up.stop()

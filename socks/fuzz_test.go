@@ -36,10 +36,11 @@ func (c fuzzConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (c fuzzConn) Write(p []byte) (int, error)       { return len(p), nil }
-func (c fuzzConn) SetDeadline(_ time.Time) error     { return nil }
-func (c fuzzConn) SetReadDeadline(_ time.Time) error { return nil }
-func (c fuzzConn) Close() error                      { return nil }
+func (c fuzzConn) Write(p []byte) (int, error)        { return len(p), nil }
+func (c fuzzConn) SetDeadline(_ time.Time) error      { return nil }
+func (c fuzzConn) SetReadDeadline(_ time.Time) error  { return nil }
+func (c fuzzConn) SetWriteDeadline(_ time.Time) error { return nil }
+func (c fuzzConn) Close() error                       { return nil }
 
 func FuzzHandleConn(f *testing.F) {
 	request := func(address string) []byte { return []byte("\x05\x01\x00\x05\x01\x00" + address + "\x00\x50") }
