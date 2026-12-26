@@ -52,16 +52,55 @@ func SelectExit(consensus *directory.Consensus, avoid ...*directory.Relay) (*dir
 }
 
 // SelectExitForPort is SelectExit for a known destination port, which the exit
-// allows. Check directory.Relay.AllowsPort before using that exit for another port.
+// allows. Check SuitsPort before using that exit for another port.
 func SelectExitForPort(consensus *directory.Consensus, port uint16, avoid ...*directory.Relay) (*directory.Relay, error) {
 	return selectExit(consensus, avoid, port)
 }
 
+// longLivedPorts are those whose connections tend to stay open for long. It is the default of
+// LongLivedPorts in C Tor.
+var longLivedPorts = []uint16{21, 22, 706, 1863, 5050, 5190, 5222, 5223, 6523, 6667, 6697, 8300}
+
+// SuitsPort reports whether an exit is good for connections to a port: it allows the port and,
+// if they tend to stay open for long, the relay is a stable one.
+func SuitsPort(exit *directory.Relay, port uint16) bool {
+	return exit.AllowsPort(port) && (exit.Flags.Stable || !slices.Contains(longLivedPorts, port))
+}
+
+// selectExit selects an exit that allows all of the ports. As in C Tor, one that is not fast,
+// or not stable although a port needs that, is better than none.
 func selectExit(consensus *directory.Consensus, avoid []*directory.Relay, ports ...uint16) (*directory.Relay, error) {
-	var candidates []*directory.Relay
-	var weights []int64
+	candidates := exitsForPorts(consensus, avoid, ports)
+	stable := slices.ContainsFunc(ports, func(port uint16) bool { return slices.Contains(longLivedPorts, port) })
+	var good []*directory.Relay
+	for _, r := range candidates {
+		if r.Flags.Fast && (r.Flags.Stable || !stable) {
+			good = append(good, r)
+		}
+	}
+	if len(good) > 0 {
+		candidates = good
+	}
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("no suitable exit relays found for ports %v", ports)
+	}
 
 	weight := consensus.WeightedBandwidth(directory.AsExit)
+	weights := make([]int64, len(candidates))
+	for i, r := range candidates {
+		weights[i] = weight(r)
+	}
+	idx, err := weightedRandom(weights)
+	if err != nil {
+		return nil, err
+	}
+	selected := *candidates[idx]
+	return &selected, nil
+}
+
+// exitsForPorts returns the exits that allow all of the ports, except those near a relay to
+// avoid.
+func exitsForPorts(consensus *directory.Consensus, avoid []*directory.Relay, ports []uint16) (exits []*directory.Relay) {
 	allowed := make(map[string]bool) // by policy: thousands of exits share a few hundred
 
 	for i := range consensus.Relays {
@@ -74,23 +113,11 @@ func selectExit(consensus *directory.Consensus, avoid []*directory.Relay, ports 
 			ok = !slices.ContainsFunc(ports, func(port uint16) bool { return !r.AllowsPort(port) })
 			allowed[r.ExitPolicy] = ok
 		}
-		if !ok || conflictAny(r, avoid) {
-			continue
+		if ok && !conflictAny(r, avoid) {
+			exits = append(exits, r)
 		}
-		candidates = append(candidates, r)
-		weights = append(weights, weight(r))
 	}
-
-	if len(candidates) == 0 {
-		return nil, fmt.Errorf("no suitable exit relays found for ports %v", ports)
-	}
-
-	idx, err := weightedRandom(weights)
-	if err != nil {
-		return nil, err
-	}
-	selected := *candidates[idx]
-	return &selected, nil
+	return exits
 }
 
 // SelectGuard selects a guard relay with Guard+Fast+Running flags, not in the same network range

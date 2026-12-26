@@ -123,6 +123,20 @@ func TestPoolBuilderChoosesExitByPort(t *testing.T) {
 		}
 	}
 
+	// The only exit for SSH is not a stable one, so it has to do for that, but not for IRC.
+	ssh.Flags.Stable, ssh.ExitPolicy = false, "accept 22,6667"
+	consensus.Relays = append(slices.Clone(consensus.Relays[:2]), web, ssh)
+	pb.cb.setConsensus(&consensus)
+	circ, closer, allows, err := pb.BuildExit(22)
+	if err != nil {
+		t.Fatalf("BuildExit(22) with an unstable exit: %v", err)
+	}
+	_ = circ.Destroy()
+	_ = closer.Close()
+	if !allows(22) || allows(6667) {
+		t.Errorf("circuit for port 22 at an unstable exit: allows(22) = %v, allows(6667) = %v", allows(22), allows(6667))
+	}
+
 	if !pb.HasExit(22) || pb.HasExit(25) {
 		t.Errorf("HasExit(22) = %v, HasExit(25) = %v; want true and false", pb.HasExit(22), pb.HasExit(25))
 	}

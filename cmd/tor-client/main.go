@@ -609,7 +609,11 @@ func (pb *poolBuilder) BuildExit(port uint16) (*circuit.Circuit, io.Closer, func
 	}
 	built.Circuit.ExitAllowsIPv6 = exit.AllowsIPv6Port
 	built.Circuit.StartReadLoop()
-	return built.Circuit, built.LinkCloser, exit.AllowsPort, nil
+	allows := func(other uint16) bool {
+		// If only unstable exits allow the port, one of them has to do for it.
+		return port != 0 && other == port || pathselect.SuitsPort(exit, other)
+	}
+	return built.Circuit, built.LinkCloser, allows, nil
 }
 
 func (pb *poolBuilder) HasExit(port uint16) bool {
