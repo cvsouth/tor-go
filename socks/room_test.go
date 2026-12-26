@@ -155,6 +155,41 @@ func TestGoneApplicationsMakeRoom(t *testing.T) {
 	}
 }
 
+// TestGoneApplicationsMakeRoomBeforeStart checks that this is also so for connections that were
+// closed while their requests waited for the server to be ready.
+func TestGoneApplicationsMakeRoomBeforeStart(t *testing.T) {
+	const places = 3
+	defer func(n int) { maxConns = n }(maxConns)
+	maxConns = places
+	ready := make(chan struct{})
+	addr, _ := serve(t, &Server{OnionHandler: echo, WaitReadyContext: func(ctx context.Context) error {
+		select {
+		case <-ready:
+		case <-ctx.Done():
+		}
+		return ctx.Err()
+	}}, nil)
+
+	for _, size := range []int{0, 100_000} {
+		for range places {
+			c, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = c.SetDeadline(time.Now().Add(20 * time.Second))
+			_, _ = fmt.Fprintf(c, "\x05\x01\x00\x05\x01\x00\x03\x0aname.onion\x00\x50%s", make([]byte, size))
+			if _, err := io.ReadFull(c, make([]byte, 2)); err != nil {
+				t.Fatalf("a connection has no place, although others that sent %d bytes are closed: %v", size, err)
+			}
+			_ = c.Close()
+		}
+	}
+	time.AfterFunc(100*time.Millisecond, func() { close(ready) })
+	if _, reply := connect(t, addr, nil, "name.onion", 80); reply != replySuccess {
+		t.Errorf("reply %d to an application that has waited", reply)
+	}
+}
+
 // TestSocketTable checks what the server learns from the system about applications that have
 // sent more than it reads.
 func TestSocketTable(t *testing.T) {

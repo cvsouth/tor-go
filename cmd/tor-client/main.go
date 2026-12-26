@@ -542,8 +542,8 @@ func runSOCKSProxy(
 			conn, err := onions.ConnectContext(ctx, req.Host, req.Port, req.Isolation)
 			return conn, keys.explain(err)
 		},
-		ExtendedErrors: extendedErrors,
-		WaitReady:      requests.wait,
+		ExtendedErrors:   extendedErrors,
+		WaitReadyContext: requests.wait,
 	}
 
 	sigCh := make(chan os.Signal, 1)

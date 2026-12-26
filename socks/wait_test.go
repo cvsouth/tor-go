@@ -126,7 +126,7 @@ func (s *Server) request(req circpool.Request, lookup bool, limit time.Duration)
 	}
 	app, conn := net.Pipe()
 	defer context.AfterFunc(ctx, func() { _ = app.Close() })()
-	go s.handleResolve(conn, req)
+	go s.handleResolve(s.startReading(conn, req), req)
 	reply := make([]byte, 10)
 	_, err := io.ReadFull(app, reply)
 	return err == nil && reply[1] == replySuccess
@@ -333,7 +333,8 @@ func TestResolveGoesOnWithoutAnswer(t *testing.T) {
 		defer pool.Close()
 		server := &Server{Assigner: circpool.NewAssigner(pool), Logger: slog.New(slog.DiscardHandler)}
 		app, conn := net.Pipe()
-		go server.handleResolve(conn, circpool.Request{Host: "a.example"})
+		req := circpool.Request{Host: "a.example"}
+		go server.handleResolve(server.startReading(conn, req), req)
 
 		start := time.Now()
 		reply := make([]byte, 10)

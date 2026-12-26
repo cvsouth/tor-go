@@ -108,7 +108,7 @@ func (s *sleeper) awake() time.Duration {
 
 // connect waits for a consensus as a request does, and reports whether it got a new one.
 func (s *sleeper) connect(onion bool) bool {
-	_ = s.requests.wait()
+	_ = s.requests.wait(context.Background())
 	return directory.ValidateFreshness(s.requests.freshConsensus(s.cb, onion)) == nil
 }
 

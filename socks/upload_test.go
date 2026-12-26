@@ -365,7 +365,10 @@ func TestFailuresDoNotFillLog(t *testing.T) {
 		for time.Since(start) < 150*time.Second {
 			app, conn := net.Pipe()
 			go func() { _, _ = io.Copy(io.Discard, app) }()
-			s.handleOnion(conn, circpool.Request{Host: "a.onion"})
+			req := circpool.Request{Host: "a.onion"}
+			up := s.startReading(conn, req)
+			s.handleOnion(up, req)
+			s.untrackUpload(up)
 			s.logFailure("connect failed", replyRefused, errors.New("refused"))
 			s.logFailure("connect failed", replyFailure, errAppGone)
 			_, _ = conn.Close(), app.Close()

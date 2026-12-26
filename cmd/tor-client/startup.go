@@ -45,13 +45,15 @@ func newAppRequests() *appRequests {
 }
 
 // wait is called for each request. It returns when the client has started, or an error
-// if that takes too long.
-func (r *appRequests) wait() error {
+// if that takes too long or if the application has given up, which ctx tells.
+func (r *appRequests) wait(ctx context.Context) error {
 	r.asked.Store(true)
 	r.refresh.lookNow()
 	select {
 	case <-r.started:
 		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-time.After(maxHold):
 		return errors.New("the client has not started yet")
 	}

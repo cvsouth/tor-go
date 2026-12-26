@@ -17,24 +17,25 @@ import (
 
 // handleResolve answers a RESOLVE request, with which applications such as torsocks
 // look up names through Tor.
-func (s *Server) handleResolve(conn net.Conn, req circpool.Request) {
+func (s *Server) handleResolve(up *upload, req circpool.Request) {
 	s.Logger.Debug("RESOLVE")
 
+	conn := up.conn
 	// torsocks also asks for the addresses of addresses.
 	if addr, err := netip.ParseAddr(strings.Trim(req.Host, "[]")); err == nil {
+		up.stop()
 		s.sendAddr(conn, addr)
 		return
 	}
 	// A .onion name has no address, and must never reach an exit relay.
 	if onion.IsOnionAddress(req.Host) {
+		up.stop()
 		s.logNoRequest("resolve failed", errOnionLookup)
 		sendReply(conn, replyHostUnreachable)
 		return
 	}
 
 	var addr netip.Addr
-	up := s.startReading(conn, req)
-	defer s.untrackUpload(up)
 	reply, err := s.tryCircuits(up.gone, req, func(ctx context.Context, circ *circuit.Circuit) error {
 		addrs, err := stream.ResolveContext(ctx, circ, req.Host)
 		if err != nil {

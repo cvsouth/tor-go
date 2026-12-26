@@ -269,7 +269,7 @@ func TestRefreshConsensusOnRequest(t *testing.T) {
 				return nil, tc.err
 			}, nil, overIPv4(always), requests)
 			for ; ctx.Err() == nil; time.Sleep(tc.every) {
-				_ = requests.wait()
+				_ = requests.wait(t.Context())
 			}
 			synctest.Wait()
 
