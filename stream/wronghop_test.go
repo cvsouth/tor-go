@@ -231,3 +231,21 @@ func TestSetupReplyFromWrongHopFails(t *testing.T) {
 		}
 	}
 }
+
+// Relays can send padding (RELAY_DROP is 10) and messages that this client does not know,
+// from any hop and at any time.
+func TestSetupIgnoresOtherMessages(t *testing.T) {
+	n := newFakeNet(t)
+	c, fc := n.buildCircuit(t, 3)
+	go func() {
+		for hop := range 3 {
+			fc.send(hop, 10, 0, nil)
+			fc.send(hop, 200, 0, []byte("new"))
+		}
+		fc.send(2, circuit.RelayIntroduceAck, 0, []byte("answer"))
+	}()
+	_, cmd, _, data, err := c.ReceiveRelaySetup(5 * time.Second)
+	if err != nil || cmd != circuit.RelayIntroduceAck || string(data) != "answer" {
+		t.Fatalf("got command %d with %q, %v; want the answer", cmd, data, err)
+	}
+}

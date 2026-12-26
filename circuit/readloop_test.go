@@ -602,8 +602,8 @@ func TestReceiveRelaySetupBlocksStartReadLoop(t *testing.T) {
 	}()
 
 	// Feed a cell to unblock ReceiveRelaySetup
-	dataCell := buildRelayCellFromRelay(circID, RelayData, 0, []byte("setup"), nil, 0, kbEncrypt, dbRelay)
-	sigReader.ch <- dataCell
+	answer := buildRelayCellFromRelay(circID, RelayRendezvousEstablished, 0, nil, nil, 0, kbEncrypt, dbRelay)
+	sigReader.ch <- answer
 
 	// ReceiveRelaySetup should complete
 	select {

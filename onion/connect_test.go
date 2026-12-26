@@ -388,6 +388,34 @@ func TestResolveOnionServiceBadHSDir(t *testing.T) {
 	}
 }
 
+// TestResolveOnionServiceLargeDescriptor checks that descriptors have the limit of C Tor.
+func TestResolveOnionServiceLargeDescriptor(t *testing.T) {
+	svc, network, consensus := simulate(t)
+	desc := svc.descriptor(t)
+	size := int64(len(desc))
+	for _, tc := range []struct {
+		desc     string
+		limit    int64 // in the consensus; none if 0
+		tooLarge bool
+	}{
+		{desc, 0, false}, {desc, size + 1, false}, {desc, size, true},
+		{strings.Repeat("x", 49999), 0, false}, {strings.Repeat("x", 50000), 0, true},
+	} {
+		network.hsdir = func(int) string { return tc.desc }
+		consensus.Params = nil
+		if tc.limit > 0 {
+			consensus.Params = map[string]int64{"HSV3MaxDescriptorSize": tc.limit}
+		}
+		_, err := ResolveOnionService(svc.addr, consensus, network)
+		if got := err != nil && strings.Contains(err.Error(), "too large"); got != tc.tooLarge {
+			t.Errorf("%d bytes with the limit %d: %v; want it to be too large: %v", len(tc.desc), tc.limit, err, tc.tooLarge)
+		}
+		if tc.desc == desc && !tc.tooLarge && err != nil {
+			t.Error(err)
+		}
+	}
+}
+
 func TestResolveOnionServiceRandomHSDir(t *testing.T) {
 	svc, _, consensus := simulate(t)
 	desc := svc.descriptor(t)
@@ -434,6 +462,100 @@ func TestConnectOnionServiceRetry(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestConnectOnionServiceIntroduceAck checks that the client does not wait for the service
+// after a malformed INTRODUCE_ACK.
+func TestConnectOnionServiceIntroduceAck(t *testing.T) {
+	for _, tc := range []struct {
+		body  []byte
+		valid bool
+	}{
+		{nil, false},
+		{[]byte{0}, false},
+		{[]byte{0, 0}, false},             // no number of extensions
+		{[]byte{0, 0, 1}, false},          // no extension
+		{[]byte{0, 0, 2, 9, 1, 5}, false}, // only one of two
+		{[]byte{0, 0, 1, 9, 2, 5}, false}, // one that is cut off
+		{[]byte{0, 0, 2, 9, 0, 9, 2, 5, 5}, true},
+	} {
+		t.Run(fmt.Sprintf("%x", tc.body), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				svc, network, consensus := simulateIntros(t, 3)
+				network.introduce = func(n int) simDelivery {
+					if n == 1 && !tc.valid {
+						return simLost
+					}
+					return simDelivered
+				}
+				network.ack = func(n int) [][]byte {
+					if n == 1 {
+						return [][]byte{tc.body}
+					}
+					return [][]byte{{0, 0, 0}}
+				}
+				start := time.Now()
+				conn, err := ConnectOnionService(svc.addr, 80, consensus, network, simLogger)
+				if err != nil {
+					t.Fatalf("ConnectOnionService: %v", err)
+				}
+				if took := time.Since(start); took > 0 {
+					t.Errorf("connected after %v, want no wait", took)
+				}
+				if valid := len(network.intros) == 1; valid != tc.valid {
+					t.Errorf("%d introductions; want only one: %v", len(network.intros), tc.valid)
+				}
+				_ = conn.Close()
+				time.Sleep(circuitLinger) // until the circuit is closed too
+			})
+		})
+	}
+}
+
+// TestConnectOnionServiceWithoutAck checks that the client uses a rendezvous even if the
+// introduction point has not answered.
+func TestConnectOnionServiceWithoutAck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, network, consensus := simulate(t)
+		network.ack = func(int) [][]byte { return nil }
+		start := time.Now()
+		conn, err := ConnectOnionService(svc.addr, 80, consensus, network, simLogger)
+		if err != nil {
+			t.Fatalf("ConnectOnionService: %v", err)
+		}
+		if took := time.Since(start); took > 0 {
+			t.Errorf("connected after %v, want no wait", took)
+		}
+		synctest.Wait() // for what goes on in the background
+		if n := network.openCircuits(); n != 1 {
+			t.Errorf("%d circuits left open, want only the connection's", n)
+		}
+		_ = conn.Close()
+		time.Sleep(circuitLinger) // until the circuit is closed too
+	})
+}
+
+// TestConnectOnionServiceClosesIntroduction checks that the circuit to the introduction
+// point is closed when that has answered, and not only when the service has.
+func TestConnectOnionServiceClosesIntroduction(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, network, consensus := simulate(t)
+		network.introduce = func(int) simDelivery { return simLost }
+		done := make(chan error)
+		go func() {
+			_, err := ConnectOnionService(svc.addr, 80, consensus, network, simLogger)
+			done <- err
+		}()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if n := network.openCircuits(); n != 1 {
+			t.Errorf("%d circuits are open while the client waits for the service, want 1", n)
+		}
+		start := time.Now()
+		if err := <-done; err == nil || time.Since(start) != rendezvous2Timeout-time.Second {
+			t.Errorf("gave up %v later with %v, want %v", time.Since(start), err, rendezvous2Timeout-time.Second)
+		}
+	})
 }
 
 // TestConnectOnionServiceKeepsUnusedRendezvous checks that a rendezvous circuit

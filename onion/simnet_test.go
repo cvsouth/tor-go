@@ -340,6 +340,9 @@ type simNet struct {
 	// introduce returns what becomes of the nth introduction (from 1). If nil,
 	// all are delivered.
 	introduce func(n int) simDelivery
+	// ack returns the bodies of the INTRODUCE_ACKs for the nth introduction (from 1). If
+	// nil, there is one that says whether it was refused.
+	ack func(n int) [][]byte
 	// begin returns the service's reply to the nth BEGIN (from 1): RELAY_CONNECTED,
 	// RELAY_END, or 0 for none. If nil, all streams are connected.
 	begin func(n int) uint8
@@ -555,12 +558,17 @@ func (n *simNet) serveIntro(p *simPeer, in simIntro, m simMessage) error {
 	if n.introduce != nil {
 		outcome = n.introduce(nth)
 	}
+	acks := [][]byte{{0, 0, 0}}
 	if outcome == simRefused {
-		p.send(circuit.RelayIntroduceAck, 0, []byte{0, 1, 0})
-		return nil
+		acks = [][]byte{{0, 1, 0}}
 	}
-	p.send(circuit.RelayIntroduceAck, 0, []byte{0, 0, 0})
-	if outcome == simLost || replay {
+	if n.ack != nil {
+		acks = n.ack(nth)
+	}
+	for _, body := range acks {
+		p.send(circuit.RelayIntroduceAck, 0, body)
+	}
+	if outcome != simDelivered || replay {
 		return nil
 	}
 	if rend == nil {
