@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cvsouth/tor-go/cell"
@@ -668,6 +669,41 @@ func TestIPv6AddressNeedsExitThatAllowsIt(t *testing.T) {
 			t.Errorf("%s: %d exits were asked and %d circuits used, want 1 and %d", host, len(exits), built, want)
 		}
 	}
+}
+
+// withoutIPv6 is a network whose exits only allow IPv4.
+type withoutIPv6 struct{ *fakeNetwork }
+
+func (n withoutIPv6) Build() (*circuit.Circuit, io.Closer, error) {
+	circ, closer, err := n.fakeNetwork.Build()
+	circ.ExitAllowsIPv6 = func(uint16) bool { return false }
+	return circ, closer, err
+}
+
+// TestIPv6DoesNotHideSilence checks that an exit which answers nobody is given up, even if
+// an application asks for IPv6 addresses in between. These do not get as far as the exit.
+func TestIPv6DoesNotHideSilence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		silent := 0 // the first exit that is asked
+		n := newFakeNetwork(func(exit int, _ string) int {
+			if silent == 0 {
+				silent = exit
+			}
+			if exit == silent {
+				return noAnswer
+			}
+			return 0
+		})
+		s := newServer(t, withoutIPv6{n}, io.Discard)
+		for i := range 4 {
+			request(s, "alice", fmt.Sprintf("host%d.example", i), 443, 4*time.Second)
+			request(s, "alice", fmt.Sprintf("[2001:db8::%d]", i+1), 443, 4*time.Second)
+		}
+		request(s, "alice", "last.example", 443, 4*time.Second)
+		if exits := n.exits("last.example:443"); len(exits) != 1 || exits[0] == silent {
+			t.Errorf("exits %v were asked in the end, want one other than %d", exits, silent)
+		}
+	})
 }
 
 func TestRetryWithoutAssigner(t *testing.T) {
