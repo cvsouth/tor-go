@@ -301,7 +301,9 @@ func (p *Pool) take(extra bool, port uint16) *poolEntry {
 			p.signalFiller() // to have it destroyed
 			continue
 		}
-		if !entry.isFor(port) {
+		if !entry.isFor(port) || !extra && entry.port != 0 {
+			// All hosts share those that are not extra. Whoever has asked for an unusual port
+			// may have chosen the exit with it.
 			continue
 		}
 		p.ready = slices.Delete(p.ready, i, i+1)

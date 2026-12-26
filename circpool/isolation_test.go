@@ -364,14 +364,18 @@ func TestLongConnectionsLeaveRoomForOthers(t *testing.T) {
 
 func TestRefusedHostMovesAndOthersStay(t *testing.T) {
 	a := testAssigner(t, &mockBuilder{}, PoolConfig{Size: 2})
-	hostA, hostB, hostC := Request{Host: "a.com"}, Request{Host: "b.com"}, Request{Host: "c.com"}
+	hostA, hostB := Request{Host: "a.com"}, Request{Host: "b.com"}
 	first, second := assign(t, a, hostA), assign(t, a, hostB)
 
 	a.Refused(hostA, first)
 	if got := assign(t, a, hostA); got != second {
 		t.Error("a.com should share the circuit that has not refused it")
 	}
-	if got := assign(t, a, hostC); got != first {
+	stays := false
+	for i := range 50 { // Each has one of the two at random
+		stays = stays || assign(t, a, Request{Host: fmt.Sprintf("other%d.com", i)}) == first
+	}
+	if !stays {
 		t.Error("the circuit that refused a.com should still serve other hosts")
 	}
 
@@ -614,6 +618,7 @@ func TestExitThatDoesNotAnswerIsGivenUp(t *testing.T) {
 		{"several hosts, but another one after most", maxUnanswered, long, "after", false},
 		{"several hosts, for a moment", maxUnanswered, short, "", false},
 		{"few hosts", maxUnanswered - 1, long, "", false},
+		{"one host at several ports", maxUnanswered, long, "", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -636,7 +641,11 @@ func TestExitThatDoesNotAnswerIsGivenUp(t *testing.T) {
 					if i == tt.hosts-1 {
 						answer("after")
 					}
-					a.Unanswered(Request{Host: fmt.Sprint(i, ".com"), Isolation: "alice"}, circ, begun)
+					req := Request{Host: fmt.Sprint(i, ".com"), Isolation: "alice"}
+					if tt.name == "one host at several ports" {
+						req = Request{Host: "a.com", Port: uint16(i + 1), Isolation: "alice"}
+					}
+					a.Unanswered(req, circ, begun)
 				}
 				if givenUp := assign(t, a, other) != circ; givenUp != tt.givenUp {
 					t.Errorf("given up: %v, want %v", givenUp, tt.givenUp)
