@@ -168,7 +168,7 @@ func TestExtraCallGetsCircuitIfAnotherTookIts(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Which call takes a circuit is up to the scheduler, so do it by hand.
-		taken := &poolEntry{circ: newTestPoolCircuit(), createdAt: time.Now()}
+		taken := &poolEntry{circ: newTestPoolCircuit(), firstUsed: time.Now()}
 		p.mu.Lock()
 		p.inUse[taken.circ] = taken
 		p.mu.Unlock()

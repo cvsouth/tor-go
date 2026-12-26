@@ -40,7 +40,7 @@ type ExitBuilder interface {
 // PoolConfig configures the circuit pool.
 type PoolConfig struct {
 	Size       int           // Number of ready circuits to maintain (default 3)
-	MaxAge     time.Duration // Max time a circuit waits in the pool, or is given new streams by an Assigner (default 10 minutes)
+	MaxAge     time.Duration // Max time after its first use that Get returns a circuit again, or an Assigner gives it new streams (default 10 minutes)
 	GetTimeout time.Duration // Max time to wait for a circuit (default 90s)
 
 	// MaxExtra limits the circuits an Assigner keeps or gets on top of Size without a
@@ -77,7 +77,8 @@ type poolEntry struct {
 	closer    io.Closer
 	port      uint16                 // what it was built for, 0 being the web ports
 	allows    func(port uint16) bool // nil if the policy of the exit is not known
-	createdAt time.Time
+	expires   time.Time              // when to give it up if nobody has used it by then
+	firstUsed time.Time              // when it was first checked out, zero if it was not
 }
 
 // serves reports whether the exit allows the port, or both web ports if the port
@@ -104,10 +105,10 @@ func (e *poolEntry) isHealthy(maxAge time.Duration) bool {
 	if !e.circ.AcceptsStreams() {
 		return false
 	}
-	if maxAge > 0 && time.Since(e.createdAt) >= maxAge {
-		return false
+	if e.firstUsed.IsZero() {
+		return time.Now().Before(e.expires)
 	}
-	return true
+	return time.Since(e.firstUsed) < maxAge
 }
 
 // destroy tears down the circuit and closes the link. That takes up to a second if the
@@ -154,8 +155,8 @@ type demand struct {
 }
 
 // Pool maintains a set of pre-built circuits ready for immediate use. It replaces
-// those that die or expire until it has not been used for half an hour to an hour.
-// After that the next use has to wait for a circuit.
+// those that are used or die until it has not been used for half an hour to an hour.
+// Then it closes them, and the next use has to wait for a circuit.
 //
 // Close forcibly destroys all circuits, including those currently checked out
 // via Get. Callers holding such circuits will see errors on subsequent
@@ -307,6 +308,9 @@ func (p *Pool) take(extra bool, port uint16) *poolEntry {
 			continue
 		}
 		p.ready = slices.Delete(p.ready, i, i+1)
+		if entry.firstUsed.IsZero() {
+			entry.firstUsed = time.Now()
+		}
 		if extra {
 			p.extra[entry.circ] = entry
 		} else {
@@ -606,6 +610,10 @@ func (p *Pool) build(port uint16, d *demand) {
 	d.building--
 	d.ended++
 	if err == nil {
+		// As in C Tor, it is not replaced while there still are to be some, and not all are
+		// closed at the same time.
+		left := max(time.Until(p.lastUse.Add(p.readyFor)), 0)
+		entry.expires = time.Now().Add(left + rand.N(left/20+1))
 		p.ready = append(p.ready, entry)
 	}
 	p.cond.Broadcast() // not every call that waits can use it
@@ -624,7 +632,6 @@ func (p *Pool) buildEntry(port uint16) (*poolEntry, error) {
 	} else {
 		entry.circ, entry.closer, err = p.builder.Build()
 	}
-	entry.createdAt = time.Now()
 	return entry, err
 }
 
