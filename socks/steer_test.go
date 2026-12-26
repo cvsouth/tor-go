@@ -177,16 +177,18 @@ func testSteering(t *testing.T, way, isolation, others string) {
 	}
 }
 
-// TestLookupsWorkWhileBrokenExitsStay checks that names are looked up although the next
-// circuit after one that was given up has an exit without a working resolver too, so that
-// it stays for a while.
+// TestLookupsWorkWhileBrokenExitsStay checks that names are looked up although the circuit
+// that takes the place of one that was given up has an exit without a working resolver too,
+// so that it stays for a while.
 func TestLookupsWorkWhileBrokenExitsStay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newFakeNetwork(acceptAll)
-		var broken []int           // the first two that are asked
+		var broken []int           // the first that is asked, and the one that takes its place
 		asked := make(map[int]int) // how often, by exit
 		n.resolve = func(exit int, _ string) []byte {
-			if asked[exit]++; asked[exit] == 1 && len(broken) < 2 {
+			asked[exit]++
+			givenUp := len(broken) == 1 && asked[broken[0]] == 3
+			if asked[exit] == 1 && (len(broken) == 0 || givenUp) {
 				broken = append(broken, exit)
 			}
 			if slices.Contains(broken, exit) {
@@ -203,8 +205,11 @@ func TestLookupsWorkWhileBrokenExitsStay(t *testing.T) {
 		}
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		if first, second := asked[broken[0]], asked[broken[1]]; first != 3 || second != names {
-			t.Errorf("the broken exits were asked %d and %d times, want 3 and %d", first, second, names)
+		if len(broken) != 2 {
+			t.Fatal("no circuit took the place of the first one")
+		}
+		if first, second := asked[broken[0]], asked[broken[1]]; first != 3 || second != names-3 {
+			t.Errorf("the broken exits were asked %d and %d times, want 3 and %d", first, second, names-3)
 		}
 	})
 }

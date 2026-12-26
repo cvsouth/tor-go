@@ -471,6 +471,222 @@ func TestCircuitForPortIsNotForTheWeb(t *testing.T) {
 	})
 }
 
+// TestPageDoesNotChooseExit checks that a web page cannot have the web streams of others go on a
+// circuit that it had added, with a port that hardly any exit but its own allows or by having
+// one added after the other. If there is no reason to leave the circuit that they are on, they
+// stay.
+func TestPageDoesNotChooseExit(t *testing.T) {
+	const port = 6881
+	bank := func(port uint16, isolation string) Request {
+		return Request{Host: "bank.example", Port: port, Isolation: isolation}
+	}
+	for name, try := range map[string]func(t *testing.T, a *Assigner, isolation string) (chosen, stays *circuit.Circuit){
+		"by being first": func(t *testing.T, a *Assigner, isolation string) (chosen, stays *circuit.Circuit) {
+			return assign(t, a, bank(port, isolation)), nil
+		},
+		"by waiting for the other one to expire": func(t *testing.T, a *Assigner, isolation string) (chosen, stays *circuit.Circuit) {
+			assign(t, a, bank(443, isolation))
+			time.Sleep(9 * time.Minute)
+			chosen = assign(t, a, bank(port, isolation))
+			time.Sleep(time.Minute)
+			return chosen, nil
+		},
+		"by having others refuse the host": func(t *testing.T, a *Assigner, isolation string) (chosen, stays *circuit.Circuit) {
+			web := assign(t, a, bank(443, isolation))
+			time.Sleep(9 * time.Minute)
+			a.Refused(bank(443, isolation), web)
+			chosen = assign(t, a, bank(443, isolation))
+			time.Sleep(time.Minute)
+			return chosen, nil
+		},
+		"by a port of the host that is filtered": func(t *testing.T, a *Assigner, isolation string) (chosen, stays *circuit.Circuit) {
+			web := assign(t, a, bank(443, isolation))
+			chosen = assign(t, a, bank(port, isolation))
+			filtered := time.Now()
+			time.Sleep(maxSilence)
+			a.Unanswered(bank(80, isolation), web, filtered)
+			return chosen, web
+		},
+		"by streams that it cancels": func(t *testing.T, a *Assigner, isolation string) (chosen, stays *circuit.Circuit) {
+			web := assign(t, a, bank(443, isolation))
+			chosen = assign(t, a, bank(port, isolation))
+			for range 2 {
+				began := time.Now()
+				time.Sleep(minSilence - time.Second)
+				a.Unanswered(bank(443, isolation), web, began)
+				time.Sleep(maxSilence)
+			}
+			return chosen, web
+		},
+		"after another one was refused": func(t *testing.T, a *Assigner, isolation string) (chosen, stays *circuit.Circuit) {
+			web := assign(t, a, bank(443, isolation))
+			chosen = assign(t, a, bank(port, isolation))
+			a.Refused(bank(443, isolation), web)
+			return chosen, nil
+		},
+	} {
+		for _, isolation := range []string{"", "alice"} {
+			t.Run(fmt.Sprintf("%s/isolation=%q", name, isolation), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					a := testAssigner(t, openBuilder{&exitBuilder{}}, PoolConfig{Size: 1, MaxAge: 10 * time.Minute})
+					time.Sleep(time.Second)
+					chosen, stays := try(t, a, isolation)
+					switch got := assign(t, a, bank(443, isolation)); {
+					case got == chosen:
+						t.Error("the web stream is on the circuit that the page has chosen")
+					case stays != nil && got != stays:
+						t.Error("the web stream has moved")
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestPageDoesNotPickFromStock is TestPageDoesNotChooseExit for a circuit that was ready, and
+// whose exit happens to allow the port. The session gets another one for the web.
+func TestPageDoesNotPickFromStock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := testAssigner(t, &exitBuilder{also: []uint16{6881}}, PoolConfig{Size: 3})
+		time.Sleep(time.Second)
+		chosen := assign(t, a, Request{Host: "page.example", Port: 6881, Isolation: "alice"})
+		if assign(t, a, Request{Host: "bank.example", Port: 443, Isolation: "alice"}) == chosen {
+			t.Error("the web stream is on the circuit for the other port")
+		}
+	})
+}
+
+// wideBuilder has exits for the web that allow port 6881 too, and the other way round.
+type wideBuilder struct{ *exitBuilder }
+
+func (b wideBuilder) BuildExit(port uint16) (*circuit.Circuit, io.Closer, func(uint16) bool, error) {
+	circ, link, _, err := b.exitBuilder.BuildExit(port)
+	return circ, link, func(p uint16) bool { return p == 6881 || p == 80 || p == 443 }, err
+}
+
+// TestLeftoverCircuitIsNotShared is about a circuit that was built for a port, but whose call
+// has got one for the web sooner. The next call for the port must not make it one of those
+// that all hosts share.
+func TestLeftoverCircuitIsNotShared(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		builder := wideBuilder{&exitBuilder{delays: map[uint16]time.Duration{0: time.Second, 6881: 3 * time.Second}}}
+		a := testAssigner(t, builder, PoolConfig{Size: 3})
+		assign(t, a, Request{Host: "page1.example", Port: 6881})
+		time.Sleep(10 * time.Second)
+		if builder.builtForOthers() != 1 {
+			t.Fatal("no circuit is left over")
+		}
+		assign(t, a, Request{Host: "page2.example", Port: 6881})
+		for i := range 30 {
+			circ := assign(t, a, Request{Host: fmt.Sprintf("host%d.example", i), Port: 443})
+			a.mu.Lock()
+			if port := a.find(circ).port; port != 0 {
+				t.Errorf("host %d is on a circuit that was built for port %d", i, port)
+			}
+			a.mu.Unlock()
+		}
+	})
+}
+
+// TestPageDoesNotSteerHosts checks that the hosts of a page have no influence on which of the
+// shared circuits those of others go on.
+func TestPageDoesNotSteerHosts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := testAssigner(t, &exitBuilder{}, PoolConfig{Size: 3})
+		time.Sleep(time.Second)
+		wanted := assign(t, a, Request{Host: "page.example", Port: 443})
+		for i := range 100 { // They are all on the other two, or share those
+			page := Request{Host: fmt.Sprintf("page%d.example", i), Port: 443, Avoid: []*circuit.Circuit{wanted}}
+			assign(t, a, page)
+		}
+		refused := Request{Host: "refused.example", Port: 443}
+		a.mu.Lock()
+		for u := range a.circuits {
+			u.refused[refused.destination()] = true
+		}
+		a.mu.Unlock()
+		added := assign(t, a, refused)
+		hosts := 0
+		for i := range 300 {
+			switch assign(t, a, Request{Host: fmt.Sprintf("host%d.example", i), Port: 443}) {
+			case wanted:
+				hosts++
+			case added:
+				t.Fatal("a host is on the circuit that was added for another one")
+			}
+		}
+		if hosts < 50 || hosts > 150 { // 6 standard deviations from 100
+			t.Errorf("%d of 300 hosts are on the circuit that has the fewest, want about 100", hosts)
+		}
+	})
+}
+
+// TestWebDoesNotWaitForOtherPorts checks that a web stream does not wait for a circuit for
+// another port, which can take long or never come.
+func TestWebDoesNotWaitForOtherPorts(t *testing.T) {
+	for _, isolation := range []string{"", "alice"} {
+		synctest.Test(t, func(t *testing.T) {
+			a := testAssigner(t, &exitBuilder{broken: []uint16{22}}, PoolConfig{Size: 3, GetTimeout: 90 * time.Second})
+			time.Sleep(time.Second)
+			go func() { _, _ = a.Assign(Request{Host: "a.com", Port: 22, Isolation: isolation}) }()
+			time.Sleep(time.Second)
+			start := time.Now()
+			assign(t, a, Request{Host: "a.com", Port: 443, Isolation: isolation})
+			if took := time.Since(start); took > 0 {
+				t.Errorf("isolation %q: the web stream has waited for %v", isolation, took)
+			}
+			time.Sleep(90 * time.Second) // until the other call is over
+		})
+	}
+}
+
+// TestSessionAsksForManyPortsAtOnce checks that circuits which are being built count too when
+// it is about how many a session can have without a budget.
+func TestSessionAsksForManyPortsAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		builder := &exitBuilder{delays: make(map[uint16]time.Duration)}
+		for i := range uint16(20) {
+			builder.delays[1000+i] = time.Second
+		}
+		a := testAssigner(t, builder, PoolConfig{Size: 1})
+		for i := range uint16(20) {
+			go func() { _, _ = a.Assign(Request{Host: "a.com", Port: 1000 + i, Isolation: "alice"}) }()
+		}
+		time.Sleep(10 * time.Second)
+		if n, most := builder.builtForOthers(), freeCircuits+addBurst; n > most {
+			t.Errorf("%d circuits were built, want at most %d", n, most)
+		}
+	})
+}
+
+// TestBudget checks that no time gets lost, whenever a budget is asked.
+func TestBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var b budget
+		take := func() (n int) {
+			for b.take() {
+				n++
+			}
+			return n
+		}
+		if n := take(); n != addBurst {
+			t.Errorf("%d at once, want %d", n, addBurst)
+		}
+		n := 0
+		for range 40 {
+			time.Sleep(addInterval * 3 / 4)
+			n += take()
+		}
+		if n != 30 {
+			t.Errorf("%d in 30 intervals", n)
+		}
+		time.Sleep(24 * time.Hour)
+		if n := take(); n != addBurst {
+			t.Errorf("%d at once after a day, want %d", n, addBurst)
+		}
+	})
+}
+
 // TestSessionWithSeveralPorts checks what circuits a session has that uses other ports next to
 // the web: one for the web, and one for the others if they fit on it. The one for the web is
 // not replaced by the other when it has expired.
@@ -515,7 +731,10 @@ func TestRefusalConcernsOnePort(t *testing.T) {
 		})
 		ssh := Request{Host: "a.com", Port: 22, Isolation: isolation}
 		web := Request{Host: "a.com", Port: 443, Isolation: isolation}
-		first := assign(t, a, ssh)
+		first := assign(t, a, web)
+		if assign(t, a, ssh) != first {
+			t.Errorf("isolation %q: SSH is not on the circuit whose exit allows it", isolation)
+		}
 
 		// The policy summary allows port 22, but not at this address.
 		a.Refused(ssh, first)
