@@ -150,16 +150,20 @@ func (b *chaosBuilder) use(a *Assigner, circ *circuit.Circuit, d time.Duration) 
 	circ.UnregisterStream(id)
 }
 
-// open returns how many circuits the client has open.
-func (b *chaosBuilder) open() (n int) {
+// open returns how many circuits the client has open that were used, and how many others.
+func (b *chaosBuilder) open() (used, unused int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for circ := range b.circuits {
-		if isCircuitHealthy(circ) {
-			n++
+	for circ, c := range b.circuits {
+		switch {
+		case !isCircuitHealthy(circ):
+		case c.firstUse.IsZero():
+			unused++
+		default:
+			used++
 		}
 	}
-	return n
+	return used, unused
 }
 
 // stream opens a random stream the way the SOCKS server does, on up to three
@@ -246,8 +250,13 @@ func TestAssignerChaos(t *testing.T) {
 
 			// What is no longer used must be closed, and new streams must still work.
 			time.Sleep(12 * time.Minute) // a little more than MaxAge and idleGrace
-			if n := b.open(); n > size {
-				t.Errorf("%d circuits are open long after the last stream, want at most %d", n, size)
+			if used, _ := b.open(); used > 0 {
+				t.Errorf("%d circuits are open long after the last stream on them", used)
+			}
+			// Some were built for streams that did not wait until the end. They are for others.
+			time.Sleep(2*readyTime + readyTime/10)
+			if _, unused := b.open(); unused > 0 {
+				t.Errorf("%d circuits are ready long after the last stream", unused)
 			}
 			a.mu.Lock()
 			if n := len(a.waiting); n > 0 {
@@ -269,8 +278,8 @@ func TestAssignerChaos(t *testing.T) {
 					t.Errorf("the link of a circuit was closed %d times", c.closed)
 				}
 			}
-			if n := b.open(); n > 0 {
-				t.Errorf("%d circuits are open after Close", n)
+			if used, unused := b.open(); used+unused > 0 {
+				t.Errorf("%d circuits are open after Close", used+unused)
 			}
 		})
 	}
