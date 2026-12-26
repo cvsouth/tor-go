@@ -187,6 +187,45 @@ func TestSelectExitByPort(t *testing.T) {
 	}
 }
 
+// TestSelectExitPrefersGoodOnes checks that connections which tend to stay open for long get a
+// stable exit, and all of them a fast one, unless there is none.
+func TestSelectExitPrefersGoodOnes(t *testing.T) {
+	unstable := testRelay(1, huge, directory.RelayFlags{Exit: true})
+	unstable.Flags.Fast, unstable.Flags.Stable = true, false
+	good := testRelay(2, 1, directory.RelayFlags{Exit: true})
+	good.Flags.Fast, good.Flags.Stable = true, true
+	slow := testRelay(3, 16*huge, directory.RelayFlags{Exit: true})
+	slow.Flags.Fast, slow.Flags.Stable = false, true
+	for _, exit := range []*directory.Relay{&unstable, &good, &slow} {
+		exit.ExitPolicy = "accept 1-65535"
+	}
+
+	c := &directory.Consensus{Relays: []directory.Relay{unstable, good, slow}}
+	for port, want := range map[uint16]*directory.Relay{22: &good, 6697: &good, 23: &unstable, 443: &unstable} {
+		if exit, err := SelectExitForPort(c, port); err != nil || exit.Identity != want.Identity {
+			t.Errorf("SelectExitForPort(%d) = %v, %v; want relay %d", port, exit, err, want.Identity[0])
+		}
+		if !SuitsPort(&good, port) || SuitsPort(&unstable, port) != (want == &unstable) {
+			t.Errorf("port %d: wrong exits suit it", port)
+		}
+	}
+	if exit, err := SelectExit(c); err != nil || exit.Identity != unstable.Identity {
+		t.Errorf("SelectExit = %v, %v; want the fast exit with the most bandwidth", exit, err)
+	}
+
+	for _, only := range []directory.Relay{unstable, slow} {
+		c := &directory.Consensus{Relays: []directory.Relay{only}}
+		if exit, err := SelectExitForPort(c, 22); err != nil || exit.Identity != only.Identity {
+			t.Errorf("SelectExitForPort(22) = %v, %v; want the only exit there is", exit, err)
+		}
+	}
+
+	good.ExitPolicy = "reject 22"
+	if SuitsPort(&good, 22) {
+		t.Error("an exit suits a port that it does not allow")
+	}
+}
+
 func TestSelectExit(t *testing.T) {
 	c := testConsensus()
 
